@@ -43,6 +43,9 @@ const server = http.createServer((req, res) => {
       res.writeHead(status, { "Content-Type": "application/json", ...headers });
       res.end(JSON.stringify(obj));
     };
+    if (req.method === "GET" && req.url === "/v1/models") {
+      return json(200, { data: [{ id: "vendor/z" }, { id: "a" }, { id: "a" }, {}] });
+    }
     const ok = (content = "OK") => json(200, { choices: [{ message: { content } }], usage: { total_tokens: 3 } });
     switch (behavior) {
       case "normal": return ok("hello");
@@ -120,6 +123,13 @@ async function rejects(p) {
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
+test("model discovery works before a model is configured and uses the active credentials", async () => {
+  reset("normal", { model: "", extraHeaders: { "X-Project": "reader" } });
+  assert.deepEqual([...await LLM.listModels()], ["a", "vendor/z"]);
+  assert.equal(requests[0].headers.authorization, "Bearer sk-test");
+  assert.equal(requests[0].headers["x-project"], "reader");
+});
+
 test("isConfigured", () => {
   assert.equal(LLM.isConfigured({ baseURL: "http://x", model: "m" }), true);
   assert.equal(LLM.isConfigured({ baseURL: "", model: "m" }), false);
@@ -174,6 +184,22 @@ test("terminal translation tool uses JSON after a provider rejects named tool_ch
   assert.equal(requests.length, 3);
   assert.equal("tool_choice" in requests[2].body, false);
 });
+test("PDF translation honours selected temperature, model and JSON mode", async () => {
+  vm.runInContext(fs.readFileSync(path.join(scripts, "services/translationLayout.js"), "utf8"), ctx);
+  for (const jsonMode of ["json_schema", "json_object", "none"]) {
+    reset("normal", {model:"my-model", temperature:0.37, jsonMode});
+    await sandbox.DeepRead.TranslationLayout.requestUnits([{id:"0",source_text:"Source"}], {
+      request: LLM.complete, targetLang:"zh"
+    });
+    const body = requests[0].body;
+    assert.equal(body.model,"my-model");
+    assert.equal(body.temperature,0.37);
+    assert.equal(body.response_format?.type, jsonMode === "none" ? undefined : jsonMode);
+    if (jsonMode === "json_schema") assert.ok(body.response_format.json_schema.schema.properties.translations);
+    assert.equal(body.tool_choice, undefined);
+  }
+});
+
 
 test("complete: strips <think>", async () => {
   reset("think");
@@ -212,11 +238,12 @@ test("jsonMode downgrade all the way to none", async () => {
 });
 
 test("low translation effort falls back once on an incompatible reasoning endpoint", async () => {
+  // Reasoning-capable endpoints may also accept the user-selected temperature.
   reset("reasoning400",{model:"gpt-6.1-sol"});
   const options={messages:msgs,reasoningEffort:"low",responseFormat:schemaFormat};
   assert.equal((await LLM.complete(options)).content,"hello");
   assert.equal(requests[0].body.reasoning_effort,"low");
-  assert.equal(requests[0].body.temperature,undefined);
+  assert.equal(requests[0].body.temperature,.5);
   assert.equal(requests[1].body.reasoning_effort,undefined);
   await LLM.complete(options);
   assert.equal(requests.length,3);

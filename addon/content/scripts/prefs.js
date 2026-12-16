@@ -30,7 +30,7 @@ DeepRead.prefs = {
       }
     }
     return {
-      baseURL: String(this.get("llm.baseURL") || "").trim().replace(/\/+$/, ""),
+      baseURL: String(this.get("llm.baseURL") || "").trim().replace(/\/+$/, "").replace(/\/chat\/completions$/i, ""),
       apiKey: String(this.get("llm.apiKey") || "").trim(),
       model: String(model || "").trim(),
       jsonMode: this.get("llm.jsonMode") || "json_object",
@@ -59,7 +59,9 @@ DeepRead.prefs = {
 
   parserConfig() {
     return {
-      provider: this.get("parser.provider") || "builtin",
+      provider: this.get("parser.provider") || "paddleocr",
+      paddleToken: String(this.get("parser.paddleToken") || "").trim(),
+      paddleModel: String(this.get("parser.paddleModel") || "").trim() || "PaddleOCR-VL-1.8",
       mineruToken: String(this.get("parser.mineruToken") || "").trim(),
       mineruModel: this.get("parser.mineruModel") || "pipeline",
       mineruLanguage: this.get("parser.mineruLanguage") || "en",

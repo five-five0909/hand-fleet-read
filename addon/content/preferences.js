@@ -1,5 +1,5 @@
 /*
- * DeepRead preferences pane script (runs in the preferences window scope).
+ * hand-fleet-read preferences pane script (runs in the preferences window scope).
  * License: AGPL-3.0-or-later
  */
 (function () {
@@ -19,18 +19,6 @@
     return document.getElementById(id);
   }
 
-  function setField(id, prefKey, value) {
-    var el = $(id);
-    if (el) {
-      el.value = value;
-    }
-    try {
-      Zotero.Prefs.set(PREFIX + prefKey, value, true);
-    } catch (e) {
-      Zotero.debug("[DeepRead] pref set failed: " + e);
-    }
-  }
-
 
   var PRESET_NAMES = {
     deepseek: "DeepSeek",
@@ -47,7 +35,6 @@
     ["baseURL", "llm.baseURL", "deepread-pref-llm-baseurl"],
     ["apiKey", "llm.apiKey", "deepread-pref-llm-apikey"],
     ["model", "llm.model", "deepread-pref-llm-model"],
-    ["chatModel", "llm.chatModel", "deepread-pref-llm-chatmodel"],
     ["jsonMode", "llm.jsonMode", "deepread-pref-llm-jsonmode"],
     ["temperature", "llm.temperature", "deepread-pref-llm-temperature"],
     ["concurrency", "llm.concurrency", "deepread-pref-llm-concurrency"],
@@ -69,7 +56,7 @@
     try {
       Zotero.Prefs.set(PREFIX + key, value, true);
     } catch (e) {
-      Zotero.debug("[DeepRead] pref set failed: " + e);
+      Zotero.debug("[hand-fleet-read] pref set failed: " + e);
     }
   }
 
@@ -143,19 +130,66 @@
     if (name) name.value = p.name || "";
   }
 
-  // Copy the flat prefs (just edited) into the active profile.
-  function syncActiveFromFlat() {
-    var p = activeProfile();
-    if (!p) return;
-    var preset = $("deepread-pref-llm-preset");
-    var cur = readFlatProfile();
-    cur.preset = (preset && preset.value) || cur.preset;
-    PROFILE_FIELDS.forEach(function (f) {
-      p[f[0]] = cur[f[0]];
+  var modelRequest = 0;
+  function resetModels() {
+    modelRequest++;
+    var list = $("deepread-pref-model-list");
+    list.hidden = true;
+    list.textContent = "";
+    $("deepread-pref-model-fetch").disabled = false;
+    $("deepread-pref-model-status").textContent = "";
+  }
+
+  function markModel(value) {
+    var list = $("deepread-pref-model-list");
+    var previous = list.querySelector('[aria-pressed="true"]');
+    if (previous) previous.setAttribute("aria-pressed", "false");
+    for (var item of list.children) {
+      if (item.value === value) {
+        item.setAttribute("aria-pressed", "true");
+        return item;
+      }
+    }
+  }
+
+  function wireModelList() {
+    var button = $("deepread-pref-model-fetch");
+    var list = $("deepread-pref-model-list");
+    var status = $("deepread-pref-model-status");
+    var tr = Zotero.DeepRead.bilingual;
+    button.addEventListener("command", async function () {
+      resetModels();
+      var request = modelRequest;
+      button.disabled = true;
+      status.textContent = tr("正在获取模型…", "Fetching models…");
+      try {
+        var ids = await Zotero.DeepRead.LLM.listModels();
+        if (request !== modelRequest) return;
+        var rows = document.createDocumentFragment();
+        for (var id of ids) {
+          var option = document.createElementNS("http://www.w3.org/1999/xhtml", "button");
+          option.type = "button";
+          option.value = option.textContent = id;
+          option.setAttribute("aria-pressed", "false");
+          rows.appendChild(option);
+        }
+        list.appendChild(rows);
+        status.textContent = tr("点击模型名即可保存", "Select a model to save it") + " (" + ids.length + ")";
+        list.hidden = false;
+        (markModel(activeProfile().model) || list.firstElementChild)?.focus();
+      } catch (e) {
+        if (request === modelRequest) status.textContent = tr("未获取到模型，可手动输入 ID。", "Enter the model ID manually. ") + e.message;
+      } finally {
+        if (request === modelRequest) button.disabled = false;
+      }
     });
-    p.preset = cur.preset;
-    saveProfiles();
-    renderProfiles();
+    list.addEventListener("click", function (event) {
+      var option = event.target.closest("button");
+      if (!option || option.parentElement !== list) return;
+      var model = $("deepread-pref-llm-model");
+      model.value = option.value;
+      model.dispatchEvent(new Event("input", { bubbles: true }));
+    });
   }
 
   function renderCards(container, items, activeValue, onPick) {
@@ -205,6 +239,8 @@
     var p = null;
     profiles.forEach(function (x) { if (x.id === id) p = x; });
     if (!p) return;
+    resetModels();
+    $("deepread-pref-llm-status").value = "";
     activeId = id;
     applyProfileToFlat(p);
     saveProfiles();
@@ -214,17 +250,23 @@
 
   function addProfile(copyName) {
     var base = activeProfile() || readFlatProfile();
-    var p = JSON.parse(JSON.stringify(base));
+    var p = copyName ? { ...base } : {
+      preset: "custom", baseURL: "", apiKey: "", model: "", extraHeaders: "",
+      jsonMode: "json_object", temperature: "0.6", concurrency: 8
+    };
     p.id = newId();
-    p.name = (base.name || "默认") + (copyName ? " 2" : " ＋");
+    var label = copyName ? base.name || base.model : Zotero.DeepRead.bilingual("新配置", "New profile");
+    p.name = label;
+    for (var i = 2; profiles.some(x => x.name === p.name); i++) p.name = label + " " + i;
     profiles.push(p);
     switchProfile(p.id);
     var nameEl = $("deepread-pref-profile-name");
-    if (nameEl && nameEl.focus) nameEl.focus();
+    if (nameEl) { nameEl.focus(); nameEl.select(); }
   }
 
   function deleteProfile() {
     if (profiles.length <= 1) return;
+    if (!window.confirm(Zotero.DeepRead.bilingual("删除此配置？", "Delete this profile?") + "\n" + activeProfile().name)) return;
     profiles = profiles.filter(function (p) { return p.id !== activeId; });
     switchProfile(profiles[0].id);
   }
@@ -249,14 +291,27 @@
         renderProfiles();
       });
     }
-    var schedule = function () { setTimeout(syncActiveFromFlat, 80); };
-    PROFILE_FIELDS.forEach(function (f) {
-      var el = $(f[2]);
-      if (!el) return;
-      ["input", "change", "command"].forEach(function (ev) { el.addEventListener(ev, schedule); });
+    PROFILE_FIELDS.forEach(function ([key, pref, id]) {
+      var el = $(id);
+      function commit() {
+        var p = activeProfile();
+        var value = key === "concurrency" ? Math.min(64, Math.max(1, Math.floor(Number(el.value) || 8))) : el.value;
+        if (value === p[key]) return;
+        setPref(pref, value);
+        p[key] = value;
+        if (key === "baseURL") $("deepread-pref-llm-preset").value = p.preset = guessPreset();
+        if (["baseURL", "apiKey", "extraHeaders"].includes(key)) resetModels();
+        if (key === "model") {
+          markModel(value);
+          renderProfiles();
+        }
+        $("deepread-pref-llm-status").value = "";
+        saveProfiles();
+      }
+      el.addEventListener(key === "jsonMode" ? "command" : "input", commit);
+      el.addEventListener("change", commit);
     });
-    var preset = $("deepread-pref-llm-preset");
-    if (preset) preset.addEventListener("command", schedule);
+    wireModelList();
   }
 
   // ---- channel 2: parser cards ----
@@ -271,7 +326,7 @@
       updateProviderVisibility();
     };
     bindStaticCards(box, select);
-    markCards(box, getPref("parser.provider", "builtin"));
+    markCards(box, getPref("parser.provider", "paddleocr"));
   }
 
   function markCards(box, value) {
@@ -311,11 +366,12 @@
         provider = Zotero.Prefs.get(PREFIX + "parser.provider", true);
       } catch (e) {}
     }
-    var known = ["builtin", "grobid", "mineru", "selfhost"];
-    if (known.indexOf(provider) < 0) provider = "builtin";
+    var known = ["builtin", "grobid", "mineru", "selfhost", "paddleocr"];
+    if (known.indexOf(provider) < 0) provider = "paddleocr";
     var cards = $("deepread-pref-parser-cards");
     if (cards) markCards(cards, provider);
     var blocks = {
+      paddleocr: "deepread-pref-parser-paddleocr",
       builtin: "deepread-pref-parser-builtin",
       grobid: "deepread-pref-parser-grobid",
       mineru: "deepread-pref-parser-mineru",
@@ -339,7 +395,7 @@
         status.value = text;
       };
       if (!target || typeof target.testConnection !== "function") {
-        setStatus("error", "DeepRead is not loaded");
+        setStatus("error", "hand-fleet-read is not loaded");
         return;
       }
       btn.disabled = true;
@@ -359,149 +415,37 @@
     });
   }
 
-  function wireUpdate() {
-    var versionLabel = $("deepread-pref-update-version");
-    var button = $("deepread-pref-update-check");
-    var status = $("deepread-pref-update-status");
-    var releases = $("deepread-pref-update-releases");
-    var deepread = Zotero.DeepRead;
-    if (versionLabel) versionLabel.value = deepread ? deepread.version : "?";
-    if (releases) {
-      releases.addEventListener("click", function (event) {
-        event.preventDefault();
-        Zotero.launchURL((deepread && deepread.Updater && deepread.Updater.RELEASES_URL) || "https://github.com/solsongli/deepread/releases");
-      });
+  function wirePrompts() {
+    var group = $("deepread-pref-prompts");
+    var fields = $("deepread-pref-prompt-fields");
+    var editor = $("deepread-pref-prompt-text");
+    var status = $("deepread-pref-prompt-status");
+    var tr = Zotero.DeepRead.bilingual;
+    var current;
+    function select(key) {
+      current = key;
+      markCards(group, key);
+      fields.hidden = key === "standard";
+      editor.value = Zotero.DeepRead.TranslationPrompts.template(key);
+      status.textContent = "";
     }
-    if (!button || !status) return;
-    button.addEventListener("command", async function () {
-      var updater = Zotero.DeepRead && Zotero.DeepRead.Updater;
-      if (!updater) {
-        status.value = "DeepRead is not loaded";
-        status.className = "deepread-pref-status error";
-        return;
-      }
-      button.disabled = true;
-      try {
-        await updater.checkAndInstall(function (state, text) {
-          status.value = text;
-          status.setAttribute("value", text);
-          status.className = "deepread-pref-status" + (state === "ok" ? " ok" : state === "error" ? " error" : "");
-        });
-      }
-      finally {
-        button.disabled = false;
-      }
+    bindStaticCards(group, function (key) {
+      setPref("translation.promptPreset", key);
+      select(key);
     });
-  }
-
-  function wireSlider(id, valueId, prefKey, min, max, unit) {
-    var input = $(id);
-    var label = $(valueId);
-    if (!input) return;
-    var clamp = function (v) {
-      v = Math.round(Number(v));
-      if (!isFinite(v)) v = min;
-      return Math.min(max, Math.max(min, v));
-    };
-    var show = function (v) {
-      if (label) {
-        label.value = v + " " + unit;
-        label.setAttribute("value", v + " " + unit);
-      }
-    };
-    var current = min;
-    try {
-      current = clamp(Zotero.Prefs.get(PREFIX + prefKey, true));
-    } catch (e) {}
-    input.value = String(current);
-    show(current);
-    var onInput = function () {
-      var v = clamp(input.value);
-      show(v);
-      try {
-        Zotero.Prefs.set(PREFIX + prefKey, v, true);
-      } catch (e) {
-        Zotero.debug("[DeepRead] pref set failed: " + e);
-      }
-    };
-    input.addEventListener("input", onInput);
-    input.addEventListener("change", onInput);
-  }
-
-  var HL_DEFAULT = ["#3b82f6", "#ef4444"];
-  var HL_PALETTE = ["#22c55e", "#f59e0b", "#a855f7", "#ec4899", "#14b8a6", "#6366f1"];
-
-  function normColors(list) {
-    var out = [];
-    (Array.isArray(list) ? list : []).forEach(function (c) {
-      var s = String(c || "").trim().toLowerCase();
-      if (/^#[0-9a-f]{3}$/.test(s)) s = "#" + s[1] + s[1] + s[2] + s[2] + s[3] + s[3];
-      if (/^#[0-9a-f]{6}$/.test(s) && out.length < 6) out.push(s);
+    editor.addEventListener("input", function () {
+      var text = editor.value;
+      setPref("translation.prompt." + current, text.trim() ? text : "");
+      status.textContent = !text.trim() ? tr("空白时使用预设", "Empty: preset in use")
+        : text.includes("${sourceText}") ? tr("已保存", "Saved")
+        : tr("已保存，原文将自动附在末尾", "Saved. Source text will be appended.");
     });
-    return out;
-  }
-
-  function readColors() {
-    var list = [];
-    try {
-      list = normColors(JSON.parse(String(getPref("highlight.colors", "[]")) || "[]"));
-    } catch (e) {}
-    return list.length ? list : HL_DEFAULT.slice();
-  }
-
-  function writeColors(list) {
-    var c = normColors(list);
-    setPref("highlight.colors", JSON.stringify(c.length ? c : HL_DEFAULT));
-  }
-
-  function wireHighlight() {
-    var box = $("deepread-pref-hl-colors");
-    if (!box) return;
-    function render() {
-      var colors = readColors();
-      while (box.firstChild) box.removeChild(box.firstChild);
-      colors.forEach(function (c, i) {
-        var inp = document.createElementNS("http://www.w3.org/1999/xhtml", "input");
-        inp.type = "color";
-        inp.className = "deepread-hl-swatch";
-        inp.value = c;
-        var save = function () {
-          var cur = readColors();
-          cur[i] = inp.value;
-          writeColors(cur);
-        };
-        inp.addEventListener("input", save);
-        inp.addEventListener("change", save);
-        box.appendChild(inp);
-      });
-      var add = $("deepread-pref-hl-add");
-      var rem = $("deepread-pref-hl-remove");
-      if (add) add.disabled = colors.length >= 6;
-      if (rem) rem.disabled = colors.length <= 1;
-    }
-    var add = $("deepread-pref-hl-add");
-    if (add) add.addEventListener("command", function () {
-      var cur = readColors();
-      if (cur.length >= 6) return;
-      var next = HL_PALETTE.filter(function (c) { return cur.indexOf(c) < 0; })[0] || "#22c55e";
-      cur.push(next);
-      writeColors(cur);
-      render();
+    $("deepread-pref-prompt-reset").addEventListener("command", function () {
+      if (!window.confirm(tr("恢复此模板并丢弃修改？", "Discard changes to this preset?"))) return;
+      setPref("translation.prompt." + current, "");
+      select(current);
     });
-    var rem = $("deepread-pref-hl-remove");
-    if (rem) rem.addEventListener("command", function () {
-      var cur = readColors();
-      if (cur.length <= 1) return;
-      cur.pop();
-      writeColors(cur);
-      render();
-    });
-    var reset = $("deepread-pref-hl-reset");
-    if (reset) reset.addEventListener("command", function () {
-      writeColors(HL_DEFAULT);
-      render();
-    });
-    render();
+    select(getPref("translation.promptPreset", "standard"));
   }
 
   function init() {
@@ -513,16 +457,25 @@
     if (preset) {
       preset.value = guessPreset();
       preset.addEventListener("command", function () {
+        var profile = activeProfile();
+        profile.preset = preset.value;
         var p = PRESETS[preset.value];
-        if (!p) return; // custom: leave fields alone
-        setField("deepread-pref-llm-baseurl", "llm.baseURL", p[0]);
-        setField("deepread-pref-llm-model", "llm.model", p[1]);
+        if (p) {
+          if (profile.baseURL !== p[0]) {
+            profile.apiKey = "";
+            profile.extraHeaders = "";
+          }
+          profile.baseURL = p[0];
+          profile.model = p[1];
+          switchProfile(profile.id);
+        } else saveProfiles();
       });
     }
 
 
     wireProfiles();
     wireParserCards();
+    wirePrompts();
 
     var provider = $("deepread-pref-parser-provider");
     if (provider) {
@@ -533,12 +486,6 @@
     // Menulist value is synced from the pref slightly after load.
     setTimeout(updateProviderVisibility, 0);
     setTimeout(updateProviderVisibility, 300);
-
-    wireUpdate();
-    wireSlider("deepread-pref-card-width", "deepread-pref-card-width-value", "view.railWidth", 200, 520, "px");
-    wireSlider("deepread-pref-card-fontsize", "deepread-pref-card-fontsize-value", "view.cardFontSize", 10, 18, "px");
-
-    wireHighlight();
 
     wireTest("deepread-pref-llm-test", "deepread-pref-llm-status", function () {
       return Zotero.DeepRead && Zotero.DeepRead.LLM;

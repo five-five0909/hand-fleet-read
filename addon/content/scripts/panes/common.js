@@ -1,183 +1,11 @@
 /*
- * Item-pane sections shown in reader tabs (Summary / AI Outline / AI Chat) and shared helpers.
- * Each section body is bound to the Session of the reader tab it belongs to and re-renders
- * whenever that session changes.
+ * Sanitized markdown and math for translated text.
  *
  * License: AGPL-3.0-or-later
  */
 /* global DeepRead, Zotero, Services, Cc, Ci */
 
 (function () {
-  const bodies = new WeakMap(); // body element → { kind, session, unsubscribe }
-  const paneIDs = {};
-  const renderers = {}; // kind → (ctx) => void, registered by the pane files
-
-  function readerForBody(body) {
-    const win = body.ownerGlobal;
-    const tabID = win?.Zotero_Tabs?.selectedID;
-    const reader = tabID && Zotero.Reader.getByTabID(tabID);
-    return reader && reader.type === "pdf" ? reader : null;
-  }
-
-  function unmount(body) {
-    const state = bodies.get(body);
-    if (state) {
-      state.unsubscribe?.();
-      bodies.delete(body);
-    }
-  }
-
-  function mount(kind, body) {
-    const reader = readerForBody(body);
-    const session = reader ? DeepRead.Session.forReader(reader) : null;
-    const previous = bodies.get(body);
-    if (previous && previous.session === session) {
-      render(body);
-      return;
-    }
-    unmount(body);
-    const state = { kind, session, unsubscribe: null };
-    bodies.set(body, state);
-    if (session) {
-      state.unsubscribe = session.on((event) => {
-        if (!body.isConnected) {
-          unmount(body);
-          return;
-        }
-        if (event !== "notify") render(body, event);
-      });
-      session.init();
-    }
-    render(body);
-  }
-
-  function render(body, event = "change") {
-    const state = bodies.get(body);
-    if (!state) return;
-    const doc = body.ownerDocument;
-    try {
-      renderers[state.kind]?.({ body, doc, session: state.session, event, h: (...args) => DeepRead.util.h(doc, ...args) });
-    }
-    catch (e) {
-      DeepRead.log(`render ${state.kind} failed: ${e}`, e?.stack || "");
-    }
-  }
-
-  DeepRead.Panes = {
-    renderers,
-    paneIDs,
-
-    registerAll(pluginID) {
-      const icon = (name) => `chrome://deepread/content/icons/${name}.svg`;
-      const common = (kind) => ({
-        pluginID,
-        onItemChange: ({ tabType, setEnabled }) => setEnabled(tabType === "reader"),
-        onRender: ({ body }) => mount(kind, body),
-        onDestroy: ({ body }) => unmount(body),
-      });
-
-      paneIDs.summary = Zotero.ItemPaneManager.registerSection({
-        paneID: "deepread-summary",
-        header: { l10nID: "deepread-pane-summary-header", icon: icon("summary") },
-        sidenav: { l10nID: "deepread-pane-summary-sidenav", icon: icon("summary") },
-        sectionButtons: [{
-          type: "regenerate",
-          icon: "chrome://zotero/skin/16/universal/refresh.svg",
-          l10nID: "deepread-section-button-regenerate",
-          onClick: ({ body }) => {
-            const session = bodies.get(body)?.session;
-            session?.regenerateSummary().catch((e) => DeepRead.Panes.reportError(session, e));
-          },
-        }],
-        ...common("summary"),
-      });
-
-      paneIDs.outline = Zotero.ItemPaneManager.registerSection({
-        paneID: "deepread-outline",
-        header: { l10nID: "deepread-pane-outline-header", icon: icon("outline") },
-        sidenav: { l10nID: "deepread-pane-outline-sidenav", icon: icon("outline") },
-        sectionButtons: [{
-          type: "regenerate",
-          icon: "chrome://zotero/skin/16/universal/refresh.svg",
-          l10nID: "deepread-section-button-regenerate",
-          onClick: ({ body }) => {
-            const session = bodies.get(body)?.session;
-            session?.generateOutline().catch((e) => DeepRead.Panes.reportError(session, e));
-          },
-        }],
-        ...common("outline"),
-      });
-
-      paneIDs.questions = Zotero.ItemPaneManager.registerSection({
-        paneID: "deepread-questions",
-        header: { l10nID: "deepread-pane-questions-header", icon: icon("questions") },
-        sidenav: { l10nID: "deepread-pane-questions-sidenav", icon: icon("questions") },
-        sectionButtons: [{
-          type: "regenerate",
-          icon: "chrome://zotero/skin/16/universal/refresh.svg",
-          l10nID: "deepread-section-button-regenerate",
-          onClick: ({ body }) => {
-            const session = bodies.get(body)?.session;
-            session?.generateQuestions().catch((e) => DeepRead.Panes.reportError(session, e));
-          },
-        }],
-        ...common("questions"),
-      });
-
-      paneIDs.chat = Zotero.ItemPaneManager.registerSection({
-        paneID: "deepread-chat",
-        header: { l10nID: "deepread-pane-chat-header", icon: icon("chat") },
-        sidenav: { l10nID: "deepread-pane-chat-sidenav", icon: icon("chat") },
-        sectionButtons: [{
-          type: "clear",
-          icon: "chrome://zotero/skin/16/universal/trash.svg",
-          l10nID: "deepread-section-button-clear-chat",
-          onClick: ({ body }) => DeepRead.ChatPane.clear(bodies.get(body)?.session),
-        }],
-        ...common("chat"),
-      });
-    },
-
-    /** Open the context pane of the reader's window and scroll to one of our sections. */
-    reveal(reader, kind) {
-      try {
-        const win = reader._window || Zotero.getMainWindow();
-        if (win.ZoteroContextPane?.collapsed) win.ZoteroContextPane.collapsed = false;
-        const paneID = paneIDs[kind];
-        const details = win.ZoteroContextPane?.sidenav?.container;
-        if (paneID && details?.scrollToPane) details.scrollToPane(paneID, "smooth");
-      }
-      catch (e) {
-        DeepRead.log("reveal failed", String(e));
-      }
-    },
-
-    reportError(session, error) {
-      const message = DeepRead.util.formatError(error);
-      DeepRead.log("pane action failed", message);
-      session?._notify(message, "error");
-      if (error?.configError) DeepRead.openPreferences();
-    },
-
-    progressBar(h, percent) {
-      const bar = h("div", { class: "dr-progress" }, h("div", { class: "dr-progress-fill" }));
-      bar.firstChild.style.width = `${Math.max(2, Math.min(100, percent || 0))}%`;
-      return bar;
-    },
-
-    noReader(h) {
-      return h("div", { class: "dr-muted" }, DeepRead.bilingual("在 PDF 阅读器中可用", "Available in the PDF reader"));
-    },
-  };
-
-  DeepRead.openPreferences = function () {
-    try {
-      Zotero.Utilities.Internal.openPreferences(DeepRead.prefPaneID);
-    }
-    catch (e) {
-      DeepRead.log("openPreferences failed", String(e));
-    }
-  };
 
   /* ---------------- Markdown + math rendering ---------------- */
 
@@ -223,7 +51,7 @@
           .replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) => stash(tex, true))
           .replace(/\\\[([\s\S]+?)\\\]/g, (_, tex) => stash(tex, true))
           .replace(/\\\(([\s\S]+?)\\\)/g, (_, tex) => stash(tex, false))
-          .replace(/(^|[^\\$\w])\$(?!\s)([^\n$]+?)(?<!\s)\$(?!\d)/g, (_, pre, tex) => pre + stash(tex, false));
+          .replace(/(?<![\\$])\$(?![\s$])((?:\\\$|[^\n$])+?)(?<!\s)\$(?!\d)/g, (_, tex) => stash(tex, false));
         // The PDF translator returns explicit style runs. CommonMark can pair
         // different runs across Chinese words and punctuation, particularly
         // around the protected panel labels in “**⟦D1⟧**和**⟦D2⟧**”.

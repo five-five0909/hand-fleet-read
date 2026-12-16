@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Publish a DeepRead release so installed copies update themselves.
+// Publish a hand-fleet-read release.
 //
 //   npm run release -- 0.3.2        (or without a version to release the manifest's current version)
 //
@@ -59,7 +59,7 @@ fs.writeFileSync(readmePath, fs.readFileSync(readmePath, "utf8").replace(/当前
 // 2. tests + build
 run("npm", ["test"]);
 run("node", ["scripts/build.mjs"]);
-const xpiName = `deepread-${version}.xpi`;
+const xpiName = `hand-fleet-read-${version}.xpi`;
 const xpiPath = path.join(root, "build", xpiName);
 const hash = crypto.createHash("sha256").update(fs.readFileSync(xpiPath)).digest("hex");
 
@@ -67,19 +67,19 @@ const hash = crypto.createHash("sha256").update(fs.readFileSync(xpiPath)).digest
 if (out("git", ["status", "--porcelain"])) {
   run("git", ["commit", "-am", `Release ${tag}`]);
 }
-run("git", ["tag", "-a", tag, "-m", `DeepRead ${tag}`]);
+run("git", ["tag", "-a", tag, "-m", `hand-fleet-read ${tag}`]);
 run("git", ["push", "origin", "main", tag]);
 const notesFile = path.join(root, "build", `notes-${version}.md`);
 fs.writeFileSync(notesFile, [
-  `DeepRead ${tag}`,
+  `hand-fleet-read ${tag}`,
   "",
   ...changelogSection(version),
   "安装 / Install: Zotero → 工具 / Tools → 插件 / Plugins → ⚙ → 从文件安装附加组件 / Install Add-on From File → 选择 / choose `" + xpiName + "`.",
-  "已安装的 DeepRead 会自动更新到此版本 / Installed copies update automatically.",
+  "Zotero 双栏对照阅读 / Parallel PDF reading for Zotero",
   "",
   `SHA-256: \`${hash}\``,
 ].join("\n"));
-run("gh", ["release", "create", tag, xpiPath, "--repo", REPO, "--title", `DeepRead ${tag}`, "--notes-file", notesFile, "--generate-notes"]);
+run("gh", ["release", "create", tag, xpiPath, "--repo", REPO, "--title", `hand-fleet-read ${tag}`, "--notes-file", notesFile, "--generate-notes"]);
 
 // 4. point update.json at the new XPI
 const updatePath = "update.json";

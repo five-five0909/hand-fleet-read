@@ -93,13 +93,15 @@ pipeline._generateSummaryAndTranslationByPage = async () => [a, b];
 const output = await pipeline.llmRequest([a, b]);
 assert.equal(output[1].continuation.lead, "p_0_4");
 assert.equal(output[0].continuation.translation, "一份跨页的连贯译文。");
-let finish, writes = 0;
-D.LLM = { isConfigured: () => true, complete: () => new Promise((resolve) => { finish = resolve; }) };
-D.Store = { savePaper: async () => { writes++; } };
-session.data = { hierarchicalData: compact.map((page) => ({ ...page, paragraphs: page.paragraphs.map((p) => ({ ...p, continuation: null, continuationChecked: false })) })) };
-const pending = session.mergeContinuationTranslations();
-session.data = { hierarchicalData: [] }; // cleared/reparsed while the model was running
-finish({ content: '{"groups":[]}' });
-assert.equal(await pending, 0);
-assert.equal(writes, 0, "a stale completion must not overwrite newer or cleared results");
+// A legacy paper with unfinished continuations must still open without model work.
+let requests = 0;
+D.LLM = { isConfigured: () => true, complete: async () => { requests++; } };
+D.Store = { getPaper: async () => ({ hierarchical_data: compact }), hasComparisonData: async () => true };
+const reader = { _internalReader: { _primaryView: {} } };
+const reopened = new D.Session(reader);
+Object.defineProperty(reopened, "key", { value: "legacy" });
+reopened.overlay.attach = () => {};
+await reopened.init();
+assert.equal(reopened.data.hierarchicalData, compact);
+assert.equal(requests, 0, "opening an existing translation is local only");
 console.log("continuations: page/figure detection, joint request, rejection, abort, source geometry, persistence and single display passed");

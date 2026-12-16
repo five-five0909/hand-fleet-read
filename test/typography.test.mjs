@@ -9,7 +9,12 @@ for (const name of ["services/typography", "pipeline/summaryManager", "pipeline/
 }
 const D = scope.DeepRead;
 vm.runInContext(fs.readFileSync(new URL("../addon/content/lib/marked/marked.js", import.meta.url), "utf8"), scope);
-D.Markdown._libs = { marked: scope.marked };
+vm.runInContext(fs.readFileSync(new URL("../addon/content/lib/katex/katex.min.js", import.meta.url), "utf8"), scope);
+D.Markdown._libs = { marked: scope.marked, katex: scope.katex };
+const mathHTML = D.Markdown.toHTML(String.raw`Value$Y_i(1)$ and \(\frac{a}{b}\) $$\begin{array}{lc} A & 1 \\ B & 2 \end{array}$$`, true);
+assert.equal((mathHTML.match(/class="katex"/g) || []).length, 3);
+assert.match(mathHTML, /katex-display/);
+assert.doesNotMatch(mathHTML, /katex-error/);
 const captionHTML = D.Markdown.toHTML("图 1：**HY-World 的多样化应用。**我们的框架统一了*世界生成*与*世界重建*。", true);
 assert.match(captionHTML, /<strong>HY-World 的多样化应用。<\/strong>我们的框架统一了<em>世界生成<\/em>与<em>世界重建<\/em>/u);
 assert.match(D.Markdown.toHTML("**⟦D3⟧**和**⟦D4⟧**分别展示了均值和标准差。", true),

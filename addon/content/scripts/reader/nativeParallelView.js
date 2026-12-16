@@ -174,6 +174,7 @@
       const previous = viewers[this.visibleSide()];
       this.layoutAnchor ||= { anchor: position(previous), scale: previous.currentScaleValue };
       this.mode = mode;
+      this.reader.queueAuto();
       this.driver = this.visibleSide();
       this.internal._lastViewPrimary = this.driver === 0;
       this.revealedPassage = null;
@@ -238,7 +239,10 @@
         }
         this.mount(s);
       }
-      this.active = index;
+      if (this.active !== index) {
+        this.active = index;
+        this.reader.queueAuto();
+      }
       if (
         !this.reader.book &&
         !this.reader.exportJob &&
@@ -375,8 +379,11 @@
           "Read the entire passage in Full passages on this page"
         );
       }
-      s.more.hidden = !s.page.supplements.length;
-      s.more.textContent = tr("完整译文", "Full passages") + " (" + s.page.supplements.length + ")";
+      const pending = s.page.units.filter(u => !u.translation).length;
+      const count = s.page.supplements.length + pending;
+      s.more.hidden = !count;
+      s.more.textContent = pending ? tr("查看待译/完整译文", "Pending / full passages") + " (" + count + ")"
+        : tr("完整译文", "Full passages") + " (" + count + ")";
     }
     accept(page) {
       const surface = this.pages.get(page.index);

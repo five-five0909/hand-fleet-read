@@ -5,9 +5,41 @@ import assert from 'node:assert/strict';
 const scope = vm.createContext({ DeepRead: { bilingual: (zh) => zh } });
 const load = (file) => vm.runInContext(readFileSync(new URL('../addon/content/' + file, import.meta.url), 'utf8'), scope);
 load('lib/retainpdf/rendering/rects.js');
+load('scripts/services/textLayerParser.js');
 for (const name of ['services/typography','services/translationLayout','services/parallelSentences','services/continuations','reader/overlay','services/parallelInline','services/parallelVisual','services/parallelFrames','services/parallelPage']) load('scripts/' + name + '.js');
 const D = scope.DeepRead;
 D.ParallelTypeset = { engine: () => scope.RetainPdfRendering };
+{
+  const left = "Federated learning enables collaborative";
+  const right = "training of neural network models. It operates by transmitting local gradients to a server for aggregation.";
+  const line = (str, x, y) => [...str].map((u,i) => ({ u, rect:[x+i*4,y,x+i*4+4,y+9], fontName:"Times",fontSize:9, baseline:y+1,
+    lineBreakAfter:i===str.length-1, paragraphBreakAfter:i===str.length-1 && y!==650 }));
+  const chars = [...line(left,30,220), ...line(right.slice(0,right.indexOf(" by transmitting")),325,650), ...line(right.slice(right.indexOf("by transmitting")),325,639)];
+  const pg = {index:0,view:[0,0,612,792],chars};
+  const frame = {type:"text",id:2,page_idx:0,bbox:[48,710,310,725],text:left};
+  const scan = {type:"text",id:3,page_idx:0,bbox:[510,400,900,450],text:"Scanned prose without PDF glyphs."};
+  for (const text of [left, left+" "+right]) {
+    const repaired=D.TextLayerParser.repairColumns([{...frame,text},scan],pg);
+    assert.ok(repaired.includes(scan));
+    const planned=D.ParallelPage.plan({...pg,items:repaired,language:"zh",paragraphs:[]});
+    const head=planned.filter(u=>u.source.startsWith("training of neural"));
+    assert.equal(head.length,1);
+    assert.ok(head[0].placed && head[0].rect[0]>=325);
+    assert.ok(planned.some(u=>u.source===left && u.placed));
+  }
+  const table={type:"table",bbox:[510,100,980,230]};
+  assert.equal(D.TextLayerParser.repairColumns([frame,table],pg).length,2);
+{
+  const text = "tinguishability between malicious and honest gradients, particularly in Non-IID scenarios.";
+  const row = [...text].map((u,i)=>({u,rect:[330+i*3,650,333+i*3,660],fontName:"Times-Bold",fontSize:10,baseline:652,lineBreakAfter:i===text.length-1,paragraphBreakAfter:i===text.length-1}));
+  const page={index:1,view:[0,0,612,792],chars:row};
+  const found=D.TextLayerParser.uncoveredLines(page,[],[]);
+  assert.equal(found.length,1);
+  assert.equal(found[0].text,text);
+  assert.equal(D.TextLayerParser.uncoveredLines(page,[{source:text,rect:[330,650,600,660],rects:[[330,650,600,660]]}],[]).length,0);
+  assert.equal(D.TextLayerParser.uncoveredLines(page,[],[{type:"equation",bbox:[500,100,990,220]}]).length,0);
+}
+}
 {
   const S = D.ParallelSentences;
   const text = "See Fig. 3 and Chen et al. (2020) for details. Eq. 2 uses 0.5 as the scale. Data is at https://example.org/site. The link is public.";
@@ -576,6 +608,12 @@ cachedCopy[0].translation=copy.source;
 const copiedRecords=D.ParallelPage.records(cachedCopy);
 cachedCopy[0].translation='';
 D.ParallelPage.hydrate(cachedCopy,copiedRecords);
+{
+  const long = {source:"The training of neural network models requires each participating client to transmit local gradients to the server rather than sending the raw data for centralized processing.", language:"zh",role:"text", translation:"模型训练。"};
+  const records = D.ParallelPage.records([long]);
+  D.ParallelPage.hydrate([long],records);
+  assert.equal(long.translation,"", "a cached summary must remain pending on reopen");
+}
 assert.equal(cachedCopy[0].translation,'','a cached source-language echo is pending on reopening the reader');
 
 const atY=(value,x,y,opts={})=>at(value,x,y).map((c,i)=>({...c,...opts,lineBreakAfter:i===value.length-1}));

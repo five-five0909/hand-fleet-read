@@ -5,6 +5,22 @@
 .deepread-pref-row { margin-block: 3px; }
 .deepread-pref-row > label { min-width: 120px; }
 .deepread-pref-input { flex: 1; min-width: 0; }
+#deepread-pref-model-list:not([hidden]) {
+  display: block; min-width: 0; max-height: 12em; overflow-y: auto;
+#deepread-pref-prompts .deepread-card { flex: 1 1 auto; min-width: 0; }
+#deepread-pref-prompts [aria-checked="true"] { font-weight: 600; }
+#deepread-pref-prompt-text { box-sizing: border-box; width: 100%; padding: 8px; resize: vertical; font: 13px/1.5 monospace; }
+  margin-inline-start: 120px; border: 1px solid ThreeDShadow; border-radius: 5px;
+}
+#deepread-pref-model-list > button {
+  display: block; width: 100%; padding: 6px 10px; border: 0; margin: 0;
+  color: inherit; background: transparent; text-align: start; font: inherit;
+  overflow-wrap: anywhere; white-space: normal; cursor: pointer;
+}
+#deepread-pref-model-list > button:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+#deepread-pref-model-list > button[aria-pressed="true"] { background: Highlight; color: HighlightText; }
+#deepread-pref-model-list > button:focus-visible { outline: 2px solid AccentColor; outline-offset: -2px; }
+#deepread-pref-model-status { overflow-wrap:anywhere; margin-inline-start:120px; }
 .deepread-pref-slider { flex: 1; min-width: 0; max-width: 260px; }
 .deepread-pref-slider-value { min-width: 56px; margin-inline-start: 8px; }
 .deepread-pref-indent { margin-inline-start: 24px; margin-top: -2px; }

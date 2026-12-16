@@ -120,7 +120,9 @@ DeepRead.LLM = (function () {
     const headers = buildHeaders(config);
     const modelKey = `${config.baseURL}\n${config.model}`;
     const terminalTool = body.tool_choice?.type === "function" && !!responseFormat;
-    let retryAsJSON = false;
+    // PDF translation has a complete schema. Honour the selected response mode
+    // without forcing a tool call that would bypass response_format.
+    let retryAsJSON = responseFormat?.type === "json_schema";
     let mode = effectiveMode(config);
     let netRetries = 0;
     let rateRetries = 0;
@@ -185,6 +187,12 @@ DeepRead.LLM = (function () {
       cleanup();
 
       const status = failure.status;
+      if ((status === 400 || status === 422) && payload.temperature !== undefined &&
+          /temperature/i.test(failure.body || "")) {
+        delete body.temperature;
+        DeepRead.log("Model rejected temperature; retrying without it");
+        continue;
+      }
       if ((status === 400 || status === 422) && payload.reasoning_effort &&
           /reasoning[ _-]?effort/i.test(failure.body || "")) {
         unsupportedEffort.add(modelKey);
@@ -240,7 +248,6 @@ DeepRead.LLM = (function () {
     }
     if (reasoningEffort && /^(?:gpt-(?:5|6)(?:[-.]|$)|o[134](?:[-.]|$))/i.test(config.model)) {
       body.reasoning_effort = reasoningEffort;
-      delete body.temperature;
     }
     return body;
   }
@@ -374,6 +381,27 @@ DeepRead.LLM = (function () {
     });
   }
 
+  async function listModels(config) {
+    const c = cfgOf(config);
+    if (!/^https?:\/\//i.test(c.baseURL)) throw new Error("Base URL: https://…/v1");
+    const ctrl = new AbortController();
+    const timeout = setTimeout(() => ctrl.abort(), 15000);
+    try {
+      const response = await fetch(c.baseURL + "/models", {
+        headers: buildHeaders(c), signal: ctrl.signal, redirect: "error", credentials: "omit"
+      });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const body = await response.json();
+      const rows = Array.isArray(body) ? body : body.data;
+      const ids = (Array.isArray(rows) ? rows : []).map(row => typeof row === "string" ? row : row?.id)
+        .filter(id => typeof id === "string" && id.trim());
+      if (!ids.length) throw new Error("GET /models: no model IDs");
+      return [...new Set(ids)].sort();
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   async function testConnection(config) {
     try {
       const c = cfgOf(config);
@@ -394,5 +422,5 @@ DeepRead.LLM = (function () {
     }
   }
 
-  return { complete, stream, testConnection, isConfigured, _modeCache: modeCache };
+  return { complete, stream, testConnection, listModels, isConfigured, _modeCache: modeCache };
 })();

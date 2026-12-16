@@ -3,7 +3,7 @@
  * are exercised. Only the translation provider is replaced for this fixture. */
 E2E.run = async function () {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  for (let i = 0; i < 200 && !Zotero.DeepRead?.Panes?.paneIDs?.chat; i++) await wait(60);
+  for (let i = 0; i < 200 && !Zotero.DeepRead?.prefPaneID; i++) await wait(60);
   const D = Zotero.DeepRead,
     win = Zotero.getMainWindow(),
     doc = win.document;
@@ -121,8 +121,7 @@ E2E.run = async function () {
         control.page.imageCandidates.some(candidate=>candidate.panels?.length===3)
     );
     const toggleFigures = async checked => {
-      control.exportControl.value = "options";
-      control.exportControl.dispatchEvent(new control.doc.defaultView.Event("change",{bubbles:true}));
+      control.exportControl.click();
       const options = control.optionsDialog, figure = options.querySelector('[name="figure-text"]');
       figure.checked = checked;
       figure.dispatchEvent(new control.doc.defaultView.Event("change",{bubbles:true}));

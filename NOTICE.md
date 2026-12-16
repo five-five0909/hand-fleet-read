@@ -1,5 +1,9 @@
 # NOTICE
 
+## hand-fleet-read
+
+This Zotero add-on is a modified version of DeepRead by solsongli. It retains the upstream AGPL-3.0-or-later license and notices below. The current feature set is described in [README.md](README.md).
+
 ## DeepRead
 
 DeepRead is licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later). See [LICENSE](LICENSE).

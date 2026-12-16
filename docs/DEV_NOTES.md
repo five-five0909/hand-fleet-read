@@ -1,4 +1,38 @@
-# DeepRead — developer notes and module contracts
+> 安装约束：Zotero 10.0.10 要求 `applications.zotero` 包含 `id`、`strict_max_version` 和 `update_url`。手动更新版使用保留的 `.invalid` 域名，不指向原作者的更新源。不要直接运行历史发布脚本，它仍指向上游仓库。
+
+# hand-fleet-read · 开发说明
+
+运行时从 `addon/bootstrap.js` 加载 `addon/content/scripts/index.js`。实际装载的模块以 `MODULES` 为准。保留内部命名空间 `DeepRead`、旧插件 ID、偏好键和数据库名，避免用户升级后丢失配置。工具栏只注册双栏对照，旧的精读流水线、侧栏与划词功能不再注册。
+
+## SQLite 数据结构
+
+`services/store.js` 通过 Zotero.DBConnection 打开 `deepread.sqlite`。对照数据使用 `comparison_cache`，主键为 `(attachment_key, slot)`，另有 `fingerprint` 和 JSON 文本 `payload`。附件键由库 ID、下划线和附件 key 拼成。读取还要求 PDF.js 指纹相同。指纹不在主键里，同一附件同一槽位再次写入会替换原记录，不保存 PDF 的多个版本。没有指纹时，页面译文只在内存中合并。
+
+| slot | 内容 |
+| --- | --- |
+| `page:<index>:<language>[:profile:<hash>]` | 从 0 开始的物理页译文；隔离模式带配置摘要。旧版为记录数组，重译后为带 generation 和 translations 的对象 |
+| `terms:v1:<language>[:profile:<hash>]` | 全文术语，按目标语言和可选配置摘要区分 |
+| `backup:page:<index>:<language>[:profile:<hash>]` | 最近一次重译前的非空页面记录；手动恢复后移除 |
+| `parse:<layoutKey>` | 全文版面与回退状态 |
+| `range-parse:<layoutKey>:<index>` | 选页解析结果，已映射回原文页序 |
+| `mineru-download:<first>:<count>` | 可恢复下载的 MinerU 任务信息 |
+
+`RangeParser.layoutKey` 对 PaddleOCR 使用服务名和编码后的识别模型名，其余服务使用提供方名称。默认译文槽位不区分翻译模型。启用缓存隔离后，接口地址、模型、温度、JSON 模式和提示词参与摘要；API Key 不参与。切换解析器本身不创建独立的翻译版本。
+
+## 保存与恢复
+
+1. `reader/parallelReader.js` 加载页面和已有记录。`services/parallelPage.js` 用原文、样式、位置和列表标记识别段落，再校验模型输入、受保护标记与上下文。旧数据仅在可校验时迁移。
+2. `ParallelReader.checkpoint` 将已接受的记录交给 `Store.mergeComparisonTranslations`。事务内重新读取页面，按 identity 合并；旧版人工校译优先。中止不回滚已提交的批次。
+3. 重译前可按页保存最新备份；恢复时创建新 generation 并拒绝迟到的旧请求。开启配置隔离后译文与术语槽位带模型、接口、温度和提示词的摘要；不包含 API Key。解析缓存仍共享。
+4. `papers.user_state.translationScope` 保存图内文字、表格翻译开关。API Key 与 OCR Token 存储在 Zotero 偏好设置中，不应出现在示例、日志或测试夹具里。
+
+构建用 `npm run build`。安装和缓存验证见[测试说明](../test/README.md)。
+
+---
+
+## 上游历史记录
+
+以下保留原始设计和实验记录，涉及已移除的界面、旧版命令或旧版测试，不代表当前版本。现行功能以[使用说明](../README.md)和上文为准。
 
 The independent 1:1 page reader uses `DeepRead.ParallelPage`, `ParallelTypeset`, and `ParallelReader`. The RetainPDF line breaker and fit primitives load on demand. Each rendered sheet shares one PDF.js viewport and raster. A canceled request cannot mark a partially translated page as complete. The `comparison_cache` table is keyed per attachment and slot, checked against the PDF fingerprint. The guided-reading agent was removed in v1.5.0. Existing SQLite columns and exported Zotero notes are not dropped during upgrades.
 

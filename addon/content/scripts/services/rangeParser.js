@@ -1,6 +1,9 @@
 /* Parse selected pages in original page coordinates. AGPL-3.0-or-later */
 (function () {
   const tr = (zh, en) => DeepRead.bilingual(zh, en);
+  function layoutKey(cfg = DeepRead.prefs.parserConfig()) {
+    return cfg.provider === "paddleocr" ? "paddleocr:" + encodeURIComponent(cfg.paddleModel) : cfg.provider;
+  }
   const prefix = (provider) => "range-parse:" + provider + ":";
   async function load(key, fingerprint, provider) {
     if (!fingerprint) return new Map();
@@ -11,8 +14,10 @@
     );
     const pages = new Map();
     for (const row of rows) {
+      if (!row.slot.startsWith(start)) continue;
       const index = Number(row.slot.slice(start.length));
       const page = JSON.parse(row.payload);
+      if (provider.startsWith("paddleocr:") && page?.fallback) continue;
       if (Number.isInteger(index) && Array.isArray(page?.items)) pages.set(index, page);
     }
     return pages;
@@ -90,6 +95,9 @@
             }
           });
         } else {
+          if (cfg.provider === "paddleocr") throw new Error(tr(
+            "无法提取选定页面，未上传 PDF。请检查文件权限或选择内置解析。",
+            "Could not extract selected pages. No PDF uploaded. Check permissions or select built-in parsing."));
           parsed = { ...(await DeepRead.TextLayerParser.parse({ pdfApp: local, signal })), fallback: true };
           if (!parsed.contentList.length)
             throw new Error(
@@ -116,7 +124,7 @@
           await DeepRead.Store.saveComparisonData(
             session.key,
             page.fingerprint,
-            prefix(cfg.provider) + index,
+            prefix(layoutKey(cfg)) + index,
             result
           );
           cache.set(index, result);
@@ -128,5 +136,5 @@
       }
     }
   }
-  DeepRead.RangeParser = { load, fill, parse };
+  DeepRead.RangeParser = { layoutKey, load, fill, parse };
 })();

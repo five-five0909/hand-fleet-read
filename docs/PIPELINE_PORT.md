@@ -1,4 +1,6 @@
-# Reader pipeline: provenance and original integration
+# hand-fleet-read · 上游流水线移植记录
+
+本文仅记录代码来源。当前对照翻译不运行旧版精读流水线。参见[开发说明](DEV_NOTES.md)。
 
 This document records the initial integration of Vibero-derived code. The instructions and source slices below
 describe that historical work, not a requirement that current implementations remain unchanged. DeepRead has since

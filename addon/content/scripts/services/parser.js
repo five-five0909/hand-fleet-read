@@ -1,5 +1,5 @@
 /*
- * PDF structure parsing via MinerU.
+ * PDF structure parsing via local text, GROBID, PaddleOCR or MinerU.
  *  - provider "mineru":   official mineru.net precise-parsing API v4 (user's own token)
  *  - provider "selfhost": MinerU FastAPI `mineru-api` (POST /file_parse) or a compatible deployment
  * Result: { resultDir, contentList, markdown }.
@@ -31,18 +31,22 @@ DeepRead.Parser = {
   isConfigured(config) {
     const cfg = config || DeepRead.prefs.parserConfig();
     if (cfg.provider === "builtin") return true;
+    if (cfg.provider === "paddleocr") return !!cfg.paddleToken;
     if (cfg.provider === "grobid") return !!cfg.grobidURL;
     if (cfg.provider === "selfhost") return !!cfg.selfHostURL;
     return !!cfg.mineruToken;
   },
 
-  /** Providers that build the content list in-process ("builtin") or from a local service ("grobid"). */
+  /** Parsers returning page items directly rather than a result archive. */
   async _parseToContentList(ctx, pdfApp) {
     const { cfg, filePath, resultDir, status, signal } = ctx;
     let result;
     if (cfg.provider === "builtin") {
       if (!pdfApp) throw new Error(DeepRead.bilingual("内置解析需要在阅读器中打开 PDF", "The built-in parser needs the PDF open in the reader"));
       result = await DeepRead.TextLayerParser.parse({ pdfApp, onStatus: (s) => status(s.phase || "running", s.message, s), signal });
+    }
+    else if (cfg.provider === "paddleocr") {
+      result = await DeepRead.PaddleOCR.parse(ctx);
     }
     else {
       result = await DeepRead.GrobidParser.parse({ filePath, config: cfg, onStatus: (s) => status(s.phase || "running", s.message, s), signal });
@@ -72,6 +76,7 @@ DeepRead.Parser = {
     };
     this._throwIfAborted(signal);
     if (!this.isConfigured(cfg)) {
+      if (cfg.provider === "paddleocr") throw new Error(DeepRead.bilingual("请填写 PaddleOCR 的 AI Studio Token，或选择内置文字层", "Enter the PaddleOCR AI Studio token or select built-in parsing"));
       throw new Error(DeepRead.bilingual("PDF 解析服务未配置", "PDF parser is not configured"));
     }
     const resultDir = await DeepRead.Store.resultDirFor(attachmentKey);
@@ -79,7 +84,7 @@ DeepRead.Parser = {
 
     const ctx = { cfg, filePath, attachmentKey, resultDir, status, signal, resumeDownload,
       firstPage:pdfApp?.firstPhysicalPage || 0, pageCount:pdfApp?.pdfDocument?.numPages };
-    if (cfg.provider === "builtin") return await this._parseToContentList(ctx, pdfApp);
+    if (cfg.provider === "builtin" || cfg.provider === "paddleocr") return this._parseToContentList(ctx, pdfApp);
     try {
       if (cfg.provider === "grobid") return await this._parseToContentList(ctx, pdfApp);
       let origin;
@@ -115,6 +120,7 @@ DeepRead.Parser = {
       if (cfg.provider === "builtin") {
         return { ok: true, message: DeepRead.bilingual("内置解析无需联网或服务，可直接使用", "The built-in parser needs no service — ready to use") };
       }
+      if (cfg.provider === "paddleocr") return await DeepRead.PaddleOCR.testConnection(cfg);
       if (cfg.provider === "grobid") {
         if (!cfg.grobidURL) return { ok: false, message: DeepRead.bilingual("请填写 GROBID 服务地址", "Enter the GROBID service URL") };
         return await DeepRead.GrobidParser.testConnection(cfg);

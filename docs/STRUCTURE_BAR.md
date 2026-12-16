@@ -1,4 +1,12 @@
-# Structure bar layout and navigation
+# hand-fleet-read · 目录与页码
+
+本版使用 Zotero 原生目录和页码框，不加载额外的章节条。
+
+---
+
+## 上游历史记录
+
+以下保留原始设计和实验记录，涉及已移除的界面、旧版命令或旧版测试，不代表当前版本。现行功能以[使用说明](../README.md)和上文为准。
 
 `addon/content/scripts/reader/structureBar.js` owns the navigation strip in the
 reader iframe. It continues to derive sections from the parser's content list;

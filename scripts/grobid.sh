@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DeepRead helper: run a lightweight (CRF-only, CPU) GROBID server in Docker, bound to 127.0.0.1:8070.
+# hand-fleet-read helper: run a lightweight (CRF-only, CPU) GROBID server in Docker, bound to 127.0.0.1:8070.
 # Usage: scripts/grobid.sh start|stop|status
 # License: AGPL-3.0-or-later
 set -euo pipefail
@@ -30,7 +30,7 @@ case "${1:-}" in
     alive || { echo; echo "Not ready yet; check: docker logs $NAME"; exit 1; }
     echo "Memory: the CRF-only image typically uses ~1-2 GB RAM at idle/under load (more with many parallel PDFs)."
     echo "Set a cap with: docker update --memory 3g --memory-swap 3g $NAME"
-    echo "Set DeepRead's parser.grobidURL to ${URL}."
+    echo "Set hand-fleet-read's parser.grobidURL to ${URL}."
     ;;
   stop)
     docker stop "$NAME" >/dev/null 2>&1 && echo "Stopped $NAME." || echo "$NAME is not running."

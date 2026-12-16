@@ -12,7 +12,7 @@ E2E.run = async function () {
     E2E.result.steps.push({ name, ok: !!ok });
     if (!ok) throw Error(name);
   }
-  await wait(() => Zotero.DeepRead?.Panes?.paneIDs?.chat, "plugin");
+  await wait(() => Zotero.DeepRead?.prefPaneID, "plugin");
   const D = Zotero.DeepRead;
   D.prefs.set("parser.provider", "builtin");
   D.prefs.set("llm.concurrency", 6);
@@ -62,7 +62,7 @@ E2E.run = async function () {
     inFlight = 0,
     peak = 0,
     resume;
-  const gate = new Promise((resolve) => {
+  let gate = new Promise((resolve) => {
     resume = resolve;
   });
   D.LLM.complete = async (args) => {
@@ -93,8 +93,27 @@ E2E.run = async function () {
       calls === 0 && internal._state.splitType === "vertical"
     );
     await D.Store.saveComparisonData(s.key, c.page.fingerprint, "terms:v1:zh", []);
+    c.pageButton.click();
+    await wait(() => inFlight > 0, "page translation starts");
+    check("page progress counts source units", !c.progress.hidden && c.progress.max === c.page.units.length);
+    resume();
+    await wait(() => !c.page.busy && c.page.units.every(u => u.translation), "page button finishes");
+    const firstCalls = calls;
+    c.autoButton.click();
+    left.currentPageNumber = 3;
+    await wait(() => c.pageIndex === 2 && right.currentPageNumber === 3 && !c.page.busy &&
+      c.page.units.length && c.page.units.every(u => u.translation), "follow current page");
+    check("auto translates the new visible page", calls > firstCalls && c.progress.hidden);
+    const followCalls = calls;
+    left.currentPageNumber = 1;
+    await wait(() => c.pageIndex === 0, "return to cached first page");
+    await sleep(700);
+    check("cached page incurs no extra requests", calls === followCalls);
+    c.autoButton.click();
+    gate = new Promise(resolve => { resume = resolve; });
     const translation = c.translateBook();
     await wait(() => inFlight === 6, "six page requests run together");
+    check("document progress counts pages", !c.progress.hidden && c.progress.max === 13);
     check("whole translation can fill the configured request budget across short pages", peak === 6);
     left.currentPageNumber = 5;
     await wait(
@@ -107,6 +126,7 @@ E2E.run = async function () {
     );
     resume();
     const result = await translation;
+    check("document progress clears when finished", c.progress.hidden);
     await wait(
       () => c.pageIndex === 4 && c.target.stage.querySelector(".dr-parallel-text"),
       "new translations arrive in the visible native page"
@@ -177,6 +197,15 @@ E2E.run = async function () {
     const dims = c.surface.page;
     const htmlDoc = c.surface.doc,
       frag = htmlDoc.createDocumentFragment();
+    const display = D.Markdown.render(htmlDoc, String.raw`$$\begin{aligned}A &= B+C \\ &= D+E\end{aligned}$$`);
+    const mathBox = htmlDoc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+    mathBox.className = "dr-parallel-text";
+    mathBox.style.cssText = "width:320px;height:180px;visibility:hidden";
+    c.target.stage.append(mathBox);
+    D.ParallelTypeset.draw(mathBox, { size:10, rects:[], language:"zh" }, display, 10);
+    const aligned = mathBox.querySelector(".katex-display .katex .mtable");
+    check("display math survives PDF line layout", aligned && aligned.getBoundingClientRect().height > 0);
+    mathBox.remove();
     frag.append("⟦D0⟧");
     const copied = D.ParallelInk.materialize(
       htmlDoc,

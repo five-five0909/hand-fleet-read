@@ -13,7 +13,7 @@ E2E.run = async function () {
     }
     throw Error("Timed out waiting for page selection");
   };
-  await wait(() => Zotero.DeepRead?.Panes?.paneIDs?.chat);
+  await wait(() => Zotero.DeepRead?.prefPaneID);
   const D = Zotero.DeepRead;
   D.prefs.set("parser.provider", "mineru");
   D.prefs.set("cards.autoExplain", false);
@@ -90,8 +90,7 @@ E2E.run = async function () {
   const button = doc.querySelector(".dr-parallel-button");
   let c;
   function options() {
-    c.exportControl.value = "options";
-    c.exportControl.dispatchEvent(event());
+    c.exportControl.click();
     return c.optionsDialog;
   }
   function set(panel, name, value) {
@@ -256,11 +255,13 @@ E2E.run = async function () {
       check("fresh requests cover both old translations and only save the passages accepted in this run",
         sent.some(s => s.includes("Layout comparison")) && sent.some(s => s.includes("estimate")) &&
           partial.translations.length === 1 && partial.translations[0].text === "本轮新版标题" &&
-          c.page.units.some(u => !u.translation) && !c.translateButton.hidden &&
+          c.page.units.some(u => !u.translation) && !c.exportControl.disabled &&
           !(await D.Store.comparisonData(s.key, fp, "terms:v1:zh")));
       check("a previous run cannot add cached translations to a restarted page",
         !(await D.Store.mergeComparisonTranslations(s.key, fp, "page:0:zh", cached, cached)) &&
           JSON.stringify(await record(0)) === JSON.stringify(partial));
+      const backup = await D.Store.comparisonData(s.key, fp, "backup:page:0:zh");
+      check("retranslation retains the prior page as a recoverable backup", JSON.stringify(backup) === JSON.stringify(cached));
       panel.querySelector('[name="close"]').click();
       await wait(() => !c.optionsDialog);
       c.close(false);
@@ -276,13 +277,25 @@ E2E.run = async function () {
         resumed.push(...rows.map(row => row.source_text));
         return { content: JSON.stringify({ translations: rows.map(row => ({ id: row.id, translation: "本轮续译正文。" })) }) };
       };
-      c.translateButton.click();
-      await wait(() => !c.page.busy);
+      panel = options();
+      panel.querySelector('[name="translate"]').click();
+      await wait(() => !panel.querySelector("fieldset").disabled);
       const finished = await record(0);
       check("continuing uses only the new run, reuses parsing and preserves pages outside the selection",
         resumed.length > 0 && resumed.every(s => !s.includes("Layout comparison")) &&
           finished.generation === partial.generation && finished.translations.some(row => row.text === "本轮续译正文。") &&
           parsed.length === 2 && !(await record(1)) && JSON.stringify(await record(2)) === JSON.stringify(otherPage));
+      const restored = await D.Store.restoreComparisonBackup(s.key, fp, "page:0:zh");
+      check("restoring preserves old translations and invalidates late replies",
+        JSON.stringify(restored.translations) === JSON.stringify(cached.translations ?? cached) &&
+        !(await D.Store.mergeComparisonTranslations(s.key, fp, "page:0:zh", finished.translations, finished)) &&
+        !(await D.Store.comparisonData(s.key, fp, "backup:page:0:zh")));
+      const isolated = ":profile:test";
+      await D.Store.saveComparisonData(s.key, fp, "page:0:zh" + isolated, [{identity:"isolated",text:"独立译文"}]);
+      await D.Store.restartComparisonTranslations(s.key, fp, "zh", [0], isolated, true);
+      check("model-specific retranslation does not change the shared version",
+        JSON.stringify(await record(0)) === JSON.stringify(restored) &&
+        (await D.Store.comparisonData(s.key, fp, "backup:page:0:zh" + isolated))[0].text === "独立译文");
     } finally {
       D.LLM.complete = intercepted;
       s.data = previousData;

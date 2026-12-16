@@ -283,6 +283,7 @@
     }
     const style = doc.defaultView.getComputedStyle(box);
     const simple =
+      !fragment.querySelector(".katex-display, math[display='block']") &&
       (!type || fragment.querySelectorAll("p").length<2) &&
       ![...fragment.querySelectorAll("*")].some(
         (el) =>

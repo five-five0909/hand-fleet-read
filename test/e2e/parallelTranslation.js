@@ -5,7 +5,7 @@ E2E.run = async function () {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const check = (name, ok) => { E2E.result.steps.push({ name, ok: !!ok }); if (!ok) throw new Error(name); };
   async function until(fn) { for (let i = 0; i < 200; i++) { if (fn()) return; await sleep(30); } throw new Error('Timed out waiting for the comparison view'); }
-  await until(() => Zotero.DeepRead?.Panes?.paneIDs?.chat);
+  await until(() => Zotero.DeepRead?.prefPaneID);
   const D = Zotero.DeepRead, win = Zotero.getMainWindow(); win.resizeTo(1450, 980);
   D.prefs.set('parser.provider', 'mineru'); D.prefs.set('cards.autoExplain', false);
   D.prefs.set('view.guided', true); // A saved preference from an older XPI must not resurrect the feature.
@@ -84,12 +84,17 @@ E2E.run = async function () {
   };
   let c;
   try {
-    check('guide module, button and agent runner are removed on upgrade', !D.GuidePanel && !D.AgentRunner && !s.runGuide && !D.Modules.get('guided') && !doc.querySelector('.dr-guide-button'));
+    check('only comparison is offered even with saved assistant preferences', !D.Panes && !D.Selection && doc.querySelectorAll('.deepread-toolbar button').length === 1);
     check('normal toolbar entry is available before deep reading', !!button && !s.hasResults && !button.disabled);
     button.click(); await until(() => s.comparison?.page?.units); c = s.comparison;
-    check('opening a paper does not start paid work', calls === 0 && parseCalls === 0 && !c.translateButton.hidden);
-    c.translateButton.click(); await until(() => c.page?.units?.every((u) => u.translation)); await until(() => !c.page.busy);
-    check('normal page action translates without summaries or paragraph cards', parseCalls === 1 && calls > 0 && !s.hasResults && !s.explaining.size);
+    check('opening a paper does not start paid work', calls === 0 && parseCalls === 0 && !c.exportControl.disabled);
+    c.exportControl.click();
+    const options = c.optionsDialog;
+    options.querySelector('[name="translate"]').click();
+    await until(() => !options.querySelector('fieldset').disabled && c.page?.units?.every(u => u.translation));
+    options.close();
+    await until(() => !c.optionsDialog);
+    check('normal page action translates without summaries or paragraph cards', parseCalls === 1 && calls > 0 && !s.hasResults && !s.rail);
     const actions = [...c.target.stage.querySelectorAll('.dr-parallel-text')];
     const list = actions.filter((box) => box.textContent.startsWith('•'));
     check('two list items occupy distinct original frames', list.length === 2 && parseFloat(list[1].style.top) > parseFloat(list[0].style.top) + 25);
@@ -362,74 +367,6 @@ E2E.run = async function () {
         rows.length === 2 && rows[0].startsWith("[1]") && rows[1].startsWith("[2]"));
       box.remove();
     }
-    {
-      const complete = D.LLM.complete, stream = D.LLM.stream, paint = c.paint;
-      const exchange = [];
-      let repainted = 0;
-      try {
-        c.paint = function () { repainted++; return paint.call(this); };
-        D.LLM.complete = async (opts) => {
-          exchange.push(opts);
-          return { raw: { choices: [{ message: { content: null, tool_calls: [
-            { id: "font", type: "function", function: { name: "pdf_fonts", arguments: '{"role":"body"}' } },
-            { id: "layout", type: "function", function: { name: "pdf_layout", arguments: '{"mode":"apply"}' } }
-          ] } }] } };
-        };
-        D.LLM.stream = async (opts) => {
-          exchange.push(opts);
-          opts.onDelta("已重排。", "已重排。");
-        };
-        await D.ChatPane.send(s, "对照译文用了什么字体？请重排当前译页。");
-        const results = (exchange[1]?.messages || []).filter(m => m.role === "tool");
-        const fonts = JSON.parse(results[0]?.content || "{}");
-        const layout = JSON.parse(results[1]?.content || "{}");
-        if (s.chat.error) throw new Error(s.chat.error);
-        check("paper chat sends the question and two local tools without full paper text",
-          exchange.length === 2 && exchange[0].tools?.length === 2 && exchange[0].messages.length === 1 &&
-          !exchange[0].system.includes("# Paper full text"));
-        check("font tool returns the font currently used for body text", fonts.styles?.body?.pt === paperStyle.body.size);
-        check("layout tool repaints only the active translated page and the answer is shown",
-          layout.page === 1 && layout.applied && repainted > 0 && s.chat.messages.at(-1).content === "已重排。");
-      } finally {
-        D.LLM.complete = complete;
-        D.LLM.stream = stream;
-        c.paint = paint;
-      }
-      check("a paper question about a layout model keeps normal reading context",
-        !D.PaperTools.select("论文如何训练 layout 模型？", true).length);
-    }
-    {
-      const complete = D.LLM.complete, stream = D.LLM.stream;
-      const flagged = c.page.units.find(u => u.tokens?.length);
-      const missing = c.page.units.find(u => u !== flagged);
-      const old = [flagged.translation, missing.translation];
-      let audit;
-      try {
-        flagged.translation = "译文中的公式已丢失。";
-        missing.translation = "";
-        D.LLM.complete = async opts => {
-          check("translation check is discoverable as a read-only tool in the chat",
-            opts.tools.length === 1 && opts.tools[0].function.name === "pdf_check_translation");
-          return { raw: { choices: [{ message: { tool_calls: [
-            { id: "check", type: "function", function: { name: "pdf_check_translation", arguments: "{}" } }
-          ] } }] } };
-        };
-        D.LLM.stream = async opts => {
-          audit = JSON.parse(opts.messages.at(-1).content);
-          opts.onDelta("检查完成。", "检查完成。");
-        };
-        await D.ChatPane.send(s, "检查当前页译文有没有漏译。");
-        check("translation audit uses the local pending and placeholder checks",
-          audit?.page === 1 && audit.pending === 1 && audit.flagged === 1 &&
-          audit.issues.some(row => row.code === "placeholders") &&
-          audit.issues.some(row => row.code === "missing") &&
-          flagged.translation === "译文中的公式已丢失。" && missing.translation === "");
-      } finally {
-        [flagged.translation, missing.translation] = old;
-        D.LLM.complete = complete;
-        D.LLM.stream = stream;
-      }
-    }
     check("bundled serif and sans-serif typefaces are loaded for translation and export",
       typesetDoc.fonts.check('400 12px "DeepRead Song"',"论文") &&
       typesetDoc.fonts.check('700 12px "DeepRead Hei"',"论文"));
@@ -469,11 +406,11 @@ E2E.run = async function () {
     await shot('parallel-layout.png');
     const initialCalls = calls;
     c.close(false); button.click(); await until(() => s.comparison.root && s.comparison.page?.units);
-    check('finished page reloads completely from SQLite', calls === initialCalls && c.translateButton.hidden && c.page.units.every((u) => u.translation));
+    check('finished page reloads completely from SQLite', calls === initialCalls && c.page.units.every((u) => u.translation));
     await c.showPage(1);
     check('rotation and crop box come from the original PDF', c.page.width === 560 && c.page.height === 512 && c.page.view[0]===20);
     fail = true; await c.translatePage(); fail = false;
-    check('a reply with no valid IDs leaves the page retryable and uncached', !c.translateButton.hidden && !(await D.Store.comparisonData(s.key,c.page.fingerprint,'page:1:zh')));
+    check('a reply with no valid IDs leaves the page retryable and uncached', !c.exportControl.disabled && !(await D.Store.comparisonData(s.key,c.page.fingerprint,'page:1:zh')));
     stall = true; const canceled = c.translateBook(); await until(() => pendingReplies.length); c.bookButton.click(); pendingReplies.splice(0).forEach(resolve => resolve()); await canceled; stall = false;
     check('stopping a book run discards a late reply', !c.book && !(await D.Store.comparisonData(s.key,c.page.fingerprint,'page:1:zh')));
     const before = calls; await c.translateBook();
@@ -495,7 +432,10 @@ E2E.run = async function () {
     check('Chinese, Latin and inline math keep one thin space while punctuation stays attached',
       inline.textContent==="比较\u2009x\u2009时，x。使用\u2009MPC\u2009方法。");
     const beforeBookSave=calls;
-    check('both page and full bilingual exports are available in the reader', [...c.exportControl.options].some(o=>o.value==='dual-page') && [...c.exportControl.options].some(o=>o.value==='dual-all'));
+    c.exportControl.click();
+    check('page and full bilingual exports are available', c.optionsDialog.querySelector('[name="layout"]').value === 'parallel' && c.optionsDialog.querySelector('[name="scope"]').value === 'current' && c.optionsDialog.querySelector('[name="scope"] option[value="all"]'));
+    c.optionsDialog.close();
+    await until(() => !c.optionsDialog);
     const bilingualFile=PathUtils.join(E2E.env('DEEPREAD_E2E_SHOTS'),'bilingual-book.pdf');
     check('bilingual export restores the page and uses only the existing translations',
       await c.savePDF('dual-all',bilingualFile) && c.pageIndex===2 && calls===beforeBookSave);
@@ -547,70 +487,6 @@ E2E.run = async function () {
     const doc2=c.native.right.pdfViewer;
     check("the original and translated panes remain real PDF pages after reopening",c.target.stage.closest(".page")===Components.utils.unwaiveXrays(doc2.getPageView(0).div));
     const key=s.key, fingerprint=c.page.fingerprint;
-    const reviewCalls = calls;
-    function review() {
-      c.exportControl.value = "review";
-      c.exportControl.dispatchEvent(new doc.defaultView.Event("change",{bubbles:true}));
-      return c.reviewDialog;
-    }
-    const cachedLead = () => c.page.units.find(u => u.source.includes("Closed-loop actions"));
-    const previous = D.ParallelPage.records([cachedLead()])[0];
-    const editable = () => c.page.units.filter(u => u.translation && !u.verbatim);
-    const edit = (dialog,name) => dialog.querySelector(`[name="${name}"]`);
-    function editPassage(dialog) {
-      const picker=edit(dialog,"passage");
-      picker.value=String(editable().indexOf(cachedLead()));
-      picker.dispatchEvent(new doc.defaultView.Event("change"));
-      return edit(dialog,"translation");
-    }
-    let dialog=review(), draft=editPassage(dialog);
-    check("the translation review opens with the existing passage", dialog.open && draft.value===previous.text);
-    draft.value="省略了原稿的强调。";
-    draft.dispatchEvent(new doc.defaultView.Event("input"));
-    edit(dialog,"save-translation").click();
-    await until(()=>/粗体|bold/iu.test(dialog.querySelector('[role="status"]').textContent));
-    check("the manual editor protects source emphasis",cachedLead().translation===previous.text);
-    const revision=previous.text.replace("缓存的闭环动作","手工校译闭环动作");
-    draft.value=revision;
-    draft.dispatchEvent(new doc.defaultView.Event("input"));
-    edit(dialog,"save-translation").click();
-    await until(()=>cachedLead().manual && !c.page.busy);
-    check("manual editing reflows only the current page from the local cache",calls===reviewCalls &&
-      cachedLead().translation===revision && c.target.stage.textContent.includes("手工校译闭环动作"));
-    await D.Store.mergeComparisonTranslations(key,fingerprint,"page:0:zh",[previous],c.page.saved);
-    const afterEdit=await D.Store.comparisonData(key,fingerprint,"page:0:zh");
-    check("an automatic result cannot overwrite a manual edit",(afterEdit.translations??afterEdit)
-      .some(row=>row.identity===previous.identity && row.manual && row.text===revision));
-    dialog.close();
-    await until(()=>!c.reviewDialog);
-    c.close(false);
-    await c.open(button);
-    await c.showPage(0);
-    const revisedFile=PathUtils.join(E2E.env("DEEPREAD_E2E_SHOTS"),"reviewed-page.pdf");
-    const savedRevision=await c.savePDF("page",revisedFile);
-    const revisedItem=await Zotero.Attachments.importFromFile({
-      file:Zotero.File.pathToFile(revisedFile),libraryID:Zotero.Libraries.userLibraryID
-    });
-    const revisedText=(await Zotero.PDFWorker.getFullText(revisedItem.id)).text.replace(/\s+/gu,"");
-    check("a new PDF export contains the saved revision as searchable text",
-      savedRevision && revisedText.includes("手工校译闭环动作") && calls===reviewCalls);
-    dialog=review();
-    draft=editPassage(dialog);
-    check("manual edits persist over deep-read cached text after reopening",draft.value===revision && !edit(dialog,"undo").disabled);
-    edit(dialog,"undo").click();
-    await until(()=>cachedLead().translation===previous.text && !c.page.busy);
-    check("undo restores the previous translation without an AI request",calls===reviewCalls && !cachedLead().manual &&
-      c.target.stage.textContent.includes("缓存的闭环动作"));
-    dialog.querySelector("details").open=true;
-    edit(dialog,"term-source").value="Closed-loop actions";
-    edit(dialog,"term-target").value="闭环控制动作";
-    edit(dialog,"save-term").click();
-    const pinned=await c.paperTerms(c.page,c.controller.signal,false);
-    check("terms saved in the review dialog reach the current PDF translation glossary",calls===reviewCalls &&
-      D.ParallelTerms.constrain({...cachedLead(),translation:""},pinned).work.tokens.some(t=>t.display==="闭环控制动作"));
-    edit(dialog,"remove-term").click();
-    dialog.close();
-    await until(()=>!c.reviewDialog);
     await s.clearResults(); check('clearing the paper closes the comparison and removes its page cache', !c.root && !(await D.Store.comparisonData(key,fingerprint,'page:0:zh')));
   }
   finally { if (c?.root) c.close(false); D.LLM.complete=originalLLM; D.Parser.parsePDF=originalParser; }

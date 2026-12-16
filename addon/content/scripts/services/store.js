@@ -180,22 +180,41 @@ DeepRead.Store = {
       [key, fingerprint, slot, JSON.stringify(data)]);
   },
 
-  async savePaperTerms(key, fingerprint, language, terms) {
-    const slot = "terms:v1:"+language;
+  async savePaperTerms(key, fingerprint, language, terms, suffix = "") {
+    const slot = "terms:v1:"+language+suffix;
     await this.db.queryAsync("INSERT OR IGNORE INTO comparison_cache (attachment_key, fingerprint, slot, payload) VALUES (?, ?, ?, ?)",
       [key, fingerprint, slot, JSON.stringify(terms)]);
     return this.comparisonData(key,fingerprint,slot);
   },
 
-  async restartComparisonTranslations(key, fingerprint, language, indices) {
+  async restartComparisonTranslations(key, fingerprint, language, indices, suffix = "", backup = false) {
     const state = { generation: crypto.randomUUID(), translations: [] };
     if (fingerprint) await this.db.executeTransaction(async () => {
-      for (const index of indices)
-        await this.saveComparisonData(key, fingerprint, `page:${index}:${language}`, state);
+      for (const index of indices) {
+        const slot = `page:${index}:${language}${suffix}`;
+        if (backup) {
+          const old = await this.comparisonData(key, fingerprint, slot);
+          if ((old?.translations ?? old ?? []).length) await this.saveComparisonData(key, fingerprint, "backup:" + slot, old);
+        }
+        await this.saveComparisonData(key, fingerprint, slot, state);
+      }
       await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=? AND fingerprint=? AND slot=?",
-        [key, fingerprint, "terms:v1:" + language]);
+        [key, fingerprint, "terms:v1:" + language + suffix]);
     });
     return state;
+  },
+
+  async restoreComparisonBackup(key, fingerprint, slot) {
+    let restored = null;
+    await this.db.executeTransaction(async () => {
+      const backup = await this.comparisonData(key, fingerprint, "backup:" + slot);
+      if (!backup) return;
+      // A new generation rejects late results from any in-flight reader.
+      restored = {generation:crypto.randomUUID(), translations:backup.translations ?? backup};
+      await this.saveComparisonData(key, fingerprint, slot, restored);
+      await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=? AND fingerprint=? AND slot=?", [key,fingerprint,"backup:"+slot]);
+    });
+    return restored;
   },
 
   async mergeComparisonTranslations(key, fingerprint, slot, accepted, previous, { review = false } = {}) {

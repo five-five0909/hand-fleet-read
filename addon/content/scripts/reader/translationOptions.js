@@ -8,7 +8,7 @@
       current = reader.pageIndex;
     const el = (tag, cls, value) => DeepRead.util.h(doc, tag, { class: cls }, value);
     const panel = (reader.optionsDialog = el("dialog", "dr-translation-options"));
-    const heading = el("h2", "", retranslate ? tr("重新翻译", "Retranslate") : tr("选页与导出", "Pages and export"));
+    const heading = el("h2", "", retranslate ? tr("重新翻译", "Retranslate") : tr("页码与导出", "Pages and export"));
     panel.setAttribute("aria-label", heading.textContent);
     const fields = el("fieldset", "");
     const row = (label, control) => {
@@ -80,7 +80,10 @@
       translate = button("translate", tr("翻译所选页", "Translate selected pages")),
       save = button("save", tr("导出已有译文", "Export translated pages"));
     layout.parentElement.hidden = destination.parentElement.hidden = redoLabel.hidden = save.hidden = retranslate;
-    panel.append(heading, fields, status, actions);
+    const progress = el("progress", "dr-translation-progress");
+    progress.hidden = true;
+    progress.setAttribute("aria-label", tr("翻译进度", "Translation progress"));
+    panel.append(heading, fields, progress, status, actions);
     reader.root.append(panel);
     let busy = false,
       observer;
@@ -99,7 +102,9 @@
       try {
         const indices = pages();
         status.textContent = tr("已选 ", "Selected ") + indices.length + tr(" 页", " pages");
-        if (redo.checked) status.textContent += tr("。译文从头生成。", ". Generate new translations from scratch.");
+        if (redo.checked) status.textContent += DeepRead.prefs.get("cache.backupOnRetranslate") !== false
+          ? tr("。开始前备份旧译文，可从对照工具栏恢复本页。", ". Previous translations are backed up for page restoration.")
+          : tr("。旧译文将被清除，且不会备份。", ". Previous translations will be cleared without backup.");
         range.removeAttribute("aria-invalid");
         translate.disabled = save.disabled = false;
       } catch (error) {
@@ -141,7 +146,10 @@
     panel.addEventListener("close", () => {
       observer?.disconnect();
       panel.remove();
-      if (reader.optionsDialog === panel) reader.optionsDialog = null;
+      if (reader.optionsDialog === panel) {
+        reader.optionsDialog = null;
+        reader.queueAuto();
+      }
       if (reader.root) (retranslate ? reader.retranslateButton : reader.exportControl).focus({ preventScroll: true });
     });
     async function run(exporting) {

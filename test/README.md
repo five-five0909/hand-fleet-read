@@ -1,6 +1,25 @@
-# Offline test tooling
+# hand-fleet-read 测试说明
 
-Run the whole DeepRead pipeline inside Zotero without real MinerU / LLM services. Node built-ins and Python 3 stdlib only.
+在项目根目录运行。以下 Node 测试无需真实密钥。
+
+```bash
+node test/parallelPage.test.mjs
+node test/parallelTerms.test.mjs
+node test/pageRange.test.mjs
+node test/continuations.test.mjs
+node test/llm.test.mjs
+```
+
+这些测试分别覆盖页面缓存恢复与失效、术语、页序与模拟 OCR、旧记录打开时不调用模型、模型列表与翻译请求。它们不能证明 XPI 能在 Zotero 中安装，也不能证明真实模型或特定论文不会漏译。
+
+## 安装与持久化验收
+
+1. 运行 `npm run build`，在隔离的 Zotero 配置中从文件安装新 XPI，核对名称、版本、启用状态及设置入口。不要只验 ZIP 完整性。
+2. 翻译一页，关闭并重新打开同一附件。确认译文恢复且模型调用计数不变。退出 Zotero 再启动，检查同一页。
+3. 中途停止后正常续译，确认已保存内容可用。换目标语言和附件，确认不会串用。切回原语言和附件，再核对原译文。
+4. 仅在测试附件上重译一页，检查备份、恢复、新旧请求隔离、相邻页和导出。开启缓存隔离后更换模型或提示词并重新打开对照，检查不同版本不会串用。
+
+原生脚本需要 Zotero，设置 `ZOTERO_BIN` 指向可执行程序。脚本使用隔离配置，须依次运行。下方用例使用模拟服务：`parallelTranslation` 检查译文重开与导出，`pageSelection` 检查选页重译、备份恢复和迟到请求，`nativeComparison` 检查双栏与跟随翻译。
 
 ## Self-contained reading fixtures
 
@@ -16,7 +35,9 @@ Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/nativeComparison.js` to exercis
 
 For the packaged offline OCR worker, run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/rasterLabels.js`. The test draws a small raster chart, checks real OCR and the legend cache, compares its data pixels and reads the translated labels back from the exported PDF.
 
-Current layout and reading-flow regressions generate their own small PDFs locally:
+## 上游历史测试
+
+以下命令包含已移除的精读、卡片和侧栏场景，仅供对照旧版，不是本版安装验收步骤。
 
 ```bash
 npm test
@@ -88,7 +109,7 @@ node test/fake-openai.mjs [--port 18766] [--no-json-schema] [--delay-ms N]
   `(p. 2)` (SSE when `stream: true`). `--no-json-schema` answers 400 (mentioning `response_format`) to `json_schema`
   requests, to test the fallback; `--delay-ms` delays each response. One log line per request.
 
-## 3. DeepRead settings
+## 3. 上游测试服务配置
 
 - LLM: base URL `http://127.0.0.1:18766/v1`, model `fake`, API key anything.
 - Parser, self-hosted: provider `selfhost`, URL `http://127.0.0.1:18765`.

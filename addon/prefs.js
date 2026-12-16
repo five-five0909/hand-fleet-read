@@ -10,7 +10,9 @@ pref("extensions.zotero.deepread.llm.extraHeaders", "");
 pref("extensions.zotero.deepread.llm.profiles", "[]");
 pref("extensions.zotero.deepread.llm.activeProfile", "");
 
-pref("extensions.zotero.deepread.parser.provider", "builtin");
+pref("extensions.zotero.deepread.parser.provider", "paddleocr");
+pref("extensions.zotero.deepread.parser.paddleToken", "");
+pref("extensions.zotero.deepread.parser.paddleModel", "PaddleOCR-VL-1.8");
 pref("extensions.zotero.deepread.parser.mineruToken", "");
 pref("extensions.zotero.deepread.parser.mineruBaseURL", "https://mineru.net");
 pref("extensions.zotero.deepread.parser.mineruModel", "pipeline");
@@ -25,6 +27,13 @@ pref("extensions.zotero.deepread.parser.grobidURL", "http://127.0.0.1:8070");
 
 pref("extensions.zotero.deepread.language", "zh");
 pref("extensions.zotero.deepread.translation.glossary", "[]");
+pref("extensions.zotero.deepread.cache.separateModels", false);
+pref("extensions.zotero.deepread.cache.backupOnRetranslate", true);
+pref("extensions.zotero.deepread.translation.promptPreset", "standard");
+pref("extensions.zotero.deepread.translation.prompt.academic", "");
+pref("extensions.zotero.deepread.translation.prompt.faithful", "");
+pref("extensions.zotero.deepread.translation.prompt.fluent", "");
+pref("extensions.zotero.deepread.translation.prompt.custom", "");
 pref("extensions.zotero.deepread.filterAuthorBlocks", true);
 pref("extensions.zotero.deepread.view.marginCards", true);
 pref("extensions.zotero.deepread.view.structureBar", true);

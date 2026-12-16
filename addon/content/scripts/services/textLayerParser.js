@@ -560,6 +560,103 @@
     return { contentList, markdown: toMarkdown(contentList) };
   }
 
+  // Keep OCR as the source of truth for scans, math and artwork. A cloud block
+  // can absorb a continuation in another column, or omit it entirely. Recover
+  // only physical prose whose glyphs have no independent OCR frame.
+  function repairColumns(items, page) {
+    if (!page.chars.length) return items;
+    const stats = bodyStats([{ chars: page.chars }]);
+    const blocks = splitBlocks(buildLines(page.chars, stats), page.index, page.view);
+    const key = text => text.normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    const area = (a,b) => Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0])) *
+      Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]));
+    const frames = items.filter(item => item.bbox).map(item => ({item, text:key(item.text || "")}));
+    const result = items.slice();
+    for (const block of blocks) {
+      if (block.mathFrac > .25 || block.size < stats.bodySize * .82 || block.footnote ||
+          CAPTION_RE.test(block.text) || (block.text.match(/\p{L}{2,}/gu) || []).length < 6) continue;
+      const bbox = toBBox([block.x0,block.y0,block.x1,block.y1], page.view);
+      const width = block.x1 - block.x0;
+      if (!blocks.some(b => b.x1 < block.x0 && b.y1 < block.y0 &&
+          b.x1-b.x0 >= width * .55 && b.n >= 20 && b.mathFrac < .25)) continue;
+      const text = key(block.text);
+      if (text.length < 32) continue;
+      const overlaps = frames.filter(f => area(f.item.bbox,bbox) > .08 * area(bbox,bbox));
+      if (overlaps.some(f => f.item.type !== "text" || f.item.text_level || f.item.text?.includes("$"))) continue;
+      // Restore a short OCR box if the printed lines have matching boundaries.
+      if (overlaps.length === 1) {
+        const {item, text:ocr} = overlaps[0];
+        if (ocr.length >= 32 && text.startsWith(ocr.slice(0,14)) && text.endsWith(ocr.slice(-14)) &&
+            Math.abs(ocr.length-text.length) < text.length * .08 && !/[\\]/u.test(item.text)) {
+          const at = result.indexOf(item);
+          if (at >= 0 && (text !== ocr || area(item.bbox,bbox) < area(bbox,bbox) * .95)) result[at] = {...item,bbox,text:block.text};
+          continue;
+        }
+      }
+      const owners = frames.filter(f => f.item.type === "text" && f.text.endsWith(text));
+      if (owners.length > 1) continue;
+      const owner = owners[0];
+      if (owner && owner.text === text && overlaps.includes(owner)) continue;
+      if (overlaps.some(f => f !== owner)) continue;
+      if (owner && owner.item.text_level) continue;
+      const recovered = {type:"text",page_idx:page.index,bbox,text:block.text,id:"pdf-prose:" + page.index + ":" + block.lines[0].baseline + ":" + block.x0};
+      if (owner) {
+        const index = result.indexOf(owner.item);
+        if (index < 0) continue;
+        if (owner.text === text) {
+          result[index] = {...owner.item,bbox};
+          continue;
+        }
+        // Split a merged OCR string only when both halves have exact physical anchors.
+        const prefix = owner.text.slice(0,-text.length);
+        const left = blocks.filter(b => b.x1 < block.x0 && b.y1 < block.y0 && key(b.text) === prefix);
+        if (left.length !== 1 || /[$\\]/u.test(owner.item.text)) continue;
+        const b = left[0];
+        const leftBox = toBBox([b.x0,b.y0,b.x1,b.y1],page.view);
+        if (!area(leftBox,owner.item.bbox)) continue;
+        result.splice(index,1,{...owner.item,text:b.text,bbox:leftBox},recovered);
+      } else {
+        // Never duplicate a paragraph that was split across smaller OCR boxes.
+        if (frames.some(f => f.text.includes(text))) continue;
+        if (result.some(it => it.bbox && area(it.bbox,bbox) > 0)) continue;
+        const next = result.findIndex(item => item.bbox && item.bbox[1] >= bbox[3] &&
+          item.bbox[0] < bbox[2] && item.bbox[2] > bbox[0]);
+        result.splice(next < 0 ? result.length : next,0,recovered);
+      }
+    }
+    return result;
+  }
+
+  // Find long physical prose lines omitted by OCR. Never infer text for image-only scans.
+  function uncoveredLines(page, units, items) {
+    if (!page.chars?.length) return [];
+    const stats = bodyStats([{chars:page.chars}]);
+    const lines = buildLines(page.chars, stats);
+    const sources = units.filter(u => u.rect && u.source && !u.verbatim);
+    const protectedBoxes = items.filter(i => i.bbox && !["text", "list", "title"].includes(i.type))
+      .map(i => i.bbox);
+    const covered = (x,y,r,pad=1) => r && x>=r[0]-pad && x<=r[2]+pad && y>=r[1]-pad && y<=r[3]+pad;
+    const output = [];
+    for (const line of lines) {
+      if (line.mathFrac > .25 || line.size < stats.bodySize*.8) continue;
+      const letters = line.chars.filter(c => c.rect && /[A-Za-z]/u.test(c.u || ""));
+      if (letters.length < 24) continue;
+      const raw = joinText([line]);
+      if ((raw.match(/[A-Za-z]{2,}/g) || []).length < 4) continue;
+      const box = toBBox([line.x0,line.y0,line.x1,line.y1],page.view);
+      if (protectedBoxes.some(r => covered((box[0]+box[2])/2,(box[1]+box[3])/2,r,0))) continue;
+      const missing = letters.filter(c => !sources.some(u => (u.rects || []).some(r =>
+        covered((c.rect[0]+c.rect[2])/2,(c.rect[1]+c.rect[3])/2,r))));
+      if (missing.length / letters.length < .8) continue;
+      // A partial overlap with another prose frame is ambiguous; report it, do not erase it.
+      const overlaps = sources.some(u => u.rects?.some(r => r[0] < line.x1 && r[2] > line.x0 && r[1] < line.y1 && r[3] > line.y0));
+      output.push({type:"text", page_idx:page.index, bbox:box, text:raw,
+        id:"uncovered:"+page.index+":"+Math.round(line.x0*10)+":"+Math.round(line.baseline*10),
+        inlineGlyphs:line.chars, auditAmbiguous:overlaps});
+    }
+    return output;
+  }
+
   function comparisonLayout(items, page) {
     // Retain explicit item boundaries that a flat PDF text layer can lose.
     if (items.some(item => item.type === "list" && Array.isArray(item.list_items) && item.list_items.length > 1))
@@ -731,5 +828,5 @@
       ...items.slice(heading+2)
     ];
   }
-  DeepRead.TextLayerParser = { parse, buildContentList, comparisonLayout, restoreCachedParagraphs, toMarkdown };
+  DeepRead.TextLayerParser = { parse, buildContentList, comparisonLayout, repairColumns, uncoveredLines, restoreCachedParagraphs, toMarkdown };
 })();

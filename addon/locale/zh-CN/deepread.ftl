@@ -1,4 +1,4 @@
-## DeepRead - 简体中文
+## hand-fleet-read - 简体中文
 
 deepread-toolbar-run = AI 精读
 
@@ -35,7 +35,9 @@ deepread-pref-test =
 deepread-pref-llm-preset = 服务预设
 deepread-pref-llm-preset-custom =
     .label = 自定义
-deepread-pref-llm-preset-hint = 选择预设会自动填入接口地址和模型名，随后请填写 API Key。支持任何 OpenAI 兼容接口。
+deepread-pref-llm-preset-hint = 添加空白配置，或复制当前配置（含密钥）。选择预设后填入密钥，获取模型或手动输入模型 ID。修改自动保存。
+deepread-pref-model-fetch =
+    .label = 获取模型
 deepread-pref-llm-baseurl = 接口地址
 deepread-pref-llm-apikey = API Key
 deepread-pref-llm-model = 模型
@@ -62,7 +64,7 @@ deepread-pref-parser-provider-mineru =
     .label = MinerU 官方 API
 deepread-pref-parser-provider-selfhost =
     .label = 自建 / 第三方 MinerU 兼容服务
-deepread-pref-parser-builtin-hint = 直接使用 PDF 自带的文字层识别段落、标题、图表和公式，速度快、免费、不上传文件。适合大多数电子版论文；扫描版 PDF 没有文字层，无法使用精读功能。复杂表格和公式较多时可改用 GROBID 或 MinerU。
+deepread-pref-parser-builtin-hint = 从本地 PDF 文字层提取正文，无需上传文件。扫描件请改用支持 OCR 的解析服务。
 deepread-pref-parser-grobid-hint = GROBID 是专为学术论文设计的开源解析服务，仅需 CPU 和约 1–2 GB 内存。用 Docker 启动：在插件源码目录运行 scripts/grobid.sh start。
 deepread-pref-parser-grobid-url = 服务地址
 deepread-pref-parser-mineru-hint = 请在 https://mineru.net/apiManage 申请 Token。
@@ -104,6 +106,12 @@ deepread-pref-cards-translationopen =
     .label = 卡片中的译文默认展开
 deepread-pref-chat-maxcontext = 对话最大上下文字符数
 
+deepread-cache-title = 缓存
+deepread-cache-separate =
+    .label = 按翻译模型和提示词分开缓存
+deepread-cache-backup =
+    .label = 重新翻译前备份旧译文
+deepread-cache-hint = 修改缓存模式后请重新打开对照；备份仅保留最近一次重译前的版本。
 deepread-pref-privacy-title = 隐私
 deepread-pref-privacy-note = API Key 保存在本机的 Zotero 设置中；PDF 内容只会发送到您在此处配置的服务。
 
@@ -116,8 +124,8 @@ deepread-pref-update-hint = 插件每天会自动检查一次更新。
 deepread-pref-update-releases = 查看更新日志
 
 # --- v0.8 settings pane ---
-deepread-pref-llm-title = ① 精读 API
-deepread-pref-llm-hint = 用于翻译、卡片讲解、AI 对话。可保存多套服务，点选卡片即可一键切换。
+deepread-pref-llm-title = ① 翻译 API
+deepread-pref-llm-hint = 打开对照时只读取本地译文。主动翻译时，所需文本会发送到所选服务。
 deepread-pref-profile-add =
     .label = + 添加
 deepread-pref-profile-copy =
@@ -127,7 +135,9 @@ deepread-pref-profile-delete =
 deepread-pref-profile-name = 配置名称
 deepread-pref-current = 当前
 deepread-pref-parser-title = ② 文档解析
-deepread-pref-parser-hint = 决定如何把 PDF 切成段落、标题、图表和公式。外部服务（MinerU、GROBID）失败时，会自动改用内置文字层。
+deepread-pref-parser-hint = 默认使用 PaddleOCR-VL，需要 AI Studio Token。识别失败会提示错误；不上传文件请选择内置文字层。
+deepread-pref-paddle-desc = 百度 AI Studio 云端识别，适合扫描件。翻译时上传选中页或全文。
+deepread-pref-paddle-test = 测试连接会提交一页合成 PDF，可能消耗识别额度，不会上传当前文献。
 deepread-pref-card-parser-mineru-title = MinerU 官方 API
 deepread-pref-card-parser-mineru-desc = 云端解析，版面、公式、表格最准；需要 Token，PDF 会上传到 mineru.net
 deepread-pref-card-parser-selfhost-title = 自建 MinerU
@@ -154,6 +164,15 @@ deepread-pref-mod-lookup-hint = 悬停查证：鼠标停在引用和图表引用
 deepread-pref-mod-questions =
     .label = 问题导向
 deepread-pref-mod-questions-hint = 问题导向：精读后给出 5 个阅读问题，可加自己的问题；答案挂到卡片和结构条
+deepread-pref-prompt-title = 翻译提示词
+deepread-pref-prompt-standard = 默认 · 原版对照
+deepread-pref-prompt-academic = 学术精译 · LaTeX 与表格
+deepread-pref-prompt-faithful = 忠实直译
+deepread-pref-prompt-fluent = 自然流畅
+deepread-pref-prompt-custom = 自定义
+deepread-pref-prompt-help = 自动保存。变量：源语言、目标语言、原文。修改仅影响新译文，已有内容请用「重新翻译」。长模板会增加每批请求的用量。  { "${langFrom}" } / { "${langTo}" } / { "${sourceText}" }
+deepread-pref-prompt-reset = 
+    .label = 恢复此模板
 deepread-pref-reading-title = 阅读
 deepread-pref-cards-keepopen =
     .label = 卡片保持展开（点击别处不会收起）

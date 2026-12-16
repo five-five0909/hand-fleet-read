@@ -1,4 +1,4 @@
-// Packages addon/ into build/deepread-<version>.xpi (contents of addon/ at the zip root).
+// Packages addon/ into build/hand-fleet-read-<version>.xpi (contents of addon/ at the zip root).
 // Requires the system `zip` CLI. Run with: npm run build
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -10,11 +10,15 @@ const addonDir = join(root, "addon");
 const manifestPath = join(addonDir, "manifest.json");
 if (!existsSync(manifestPath)) throw new Error(`build: missing ${manifestPath}`);
 
-const { version } = JSON.parse(readFileSync(manifestPath, "utf8"));
+const { version, applications } = JSON.parse(readFileSync(manifestPath, "utf8"));
 if (!version) throw new Error("build: addon/manifest.json has no version");
+// Zotero requires these even when the build has no automatic update channel.
+for (const key of ["id", "strict_max_version", "update_url"]) {
+  if (!applications?.zotero?.[key]) throw new Error(`build: missing applications.zotero.${key}`);
+}
 
 const buildDir = join(root, "build");
-const outPath = join(buildDir, `deepread-${version}.xpi`);
+const outPath = join(buildDir, `hand-fleet-read-${version}.xpi`);
 mkdirSync(buildDir, { recursive: true });
 // zip updates existing archives in place; start from scratch so no stale entries survive.
 rmSync(outPath, { force: true });

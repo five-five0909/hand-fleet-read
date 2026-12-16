@@ -1,4 +1,4 @@
-## DeepRead - English
+## hand-fleet-read - English
 
 deepread-toolbar-run = AI Deep Read
 
@@ -35,7 +35,9 @@ deepread-pref-test =
 deepread-pref-llm-preset = Provider preset
 deepread-pref-llm-preset-custom =
     .label = Custom
-deepread-pref-llm-preset-hint = Choosing a preset fills in the base URL and model; then enter your API key. Any OpenAI-compatible endpoint works.
+deepread-pref-llm-preset-hint = Add a blank profile or copy the current one (including credentials). Choose a preset, enter your key, then fetch models or type an ID. Changes save automatically.
+deepread-pref-model-fetch =
+    .label = Fetch models
 deepread-pref-llm-baseurl = Base URL
 deepread-pref-llm-apikey = API key
 deepread-pref-llm-model = Model
@@ -62,7 +64,7 @@ deepread-pref-parser-provider-mineru =
     .label = MinerU official API
 deepread-pref-parser-provider-selfhost =
     .label = Self-hosted / third-party MinerU-compatible service
-deepread-pref-parser-builtin-hint = Uses the text layer embedded in the PDF to recognize paragraphs, headings, figures and formulas. Fast, free, and no file upload. Suits most born-digital papers; scanned PDFs have no text layer, so Deep Read cannot process them. For complex tables or many formulas, try GROBID or MinerU instead.
+deepread-pref-parser-builtin-hint = Extract text locally without uploading the PDF. For scans, choose a parser with OCR.
 deepread-pref-parser-grobid-hint = GROBID is an open-source parsing service built for academic papers. It needs only a CPU and about 1–2 GB of RAM. Start it with Docker by running scripts/grobid.sh start in the plugin source directory.
 deepread-pref-parser-grobid-url = Service URL
 deepread-pref-parser-mineru-hint = Get a token at https://mineru.net/apiManage.
@@ -104,6 +106,12 @@ deepread-pref-cards-translationopen =
     .label = Expand the translation in cards by default
 deepread-pref-chat-maxcontext = Chat max context characters
 
+deepread-cache-title = Cache
+deepread-cache-separate =
+    .label = Separate translations by model and prompt
+deepread-cache-backup =
+    .label = Back up before retranslating
+deepread-cache-hint = Reopen comparison after changing cache mode. Only the latest pre-retranslation backup is retained.
 deepread-pref-privacy-title = Privacy
 deepread-pref-privacy-note = API keys are stored in Zotero preferences on this computer. PDF content is sent only to the services you configure here.
 
@@ -112,12 +120,12 @@ deepread-pref-update-current =
     .value = Current version
 deepread-pref-update-check =
     .label = Check for updates
-deepread-pref-update-hint = DeepRead checks for updates automatically once a day. 
+deepread-pref-update-hint = hand-fleet-read checks for updates automatically once a day. 
 deepread-pref-update-releases = Release notes
 
 # --- v0.8 settings pane ---
-deepread-pref-llm-title = ① Reading API
-deepread-pref-llm-hint = Used for translation, card explanations and AI chat. Save several providers and switch with one click.
+deepread-pref-llm-title = ① Translation API
+deepread-pref-llm-hint = Opening the parallel view uses cached translations. Text is sent to the selected service when you request translation.
 deepread-pref-profile-add =
     .label = + Add
 deepread-pref-profile-copy =
@@ -127,7 +135,9 @@ deepread-pref-profile-delete =
 deepread-pref-profile-name = Profile name
 deepread-pref-current = Active
 deepread-pref-parser-title = ② Document parsing
-deepread-pref-parser-hint = How the PDF is split into paragraphs, headings, figures and formulas. If an external service (MinerU, GROBID) fails, the built-in text layer is used instead.
+deepread-pref-parser-hint = PaddleOCR-VL is the default and requires an AI Studio token. Errors are reported. Choose built-in parsing to keep the PDF local.
+deepread-pref-paddle-desc = AI Studio cloud OCR for scans. Translation uploads selected pages or the full PDF.
+deepread-pref-paddle-test = Testing submits a synthetic one-page PDF and may use OCR quota. Your document is not uploaded.
 deepread-pref-card-parser-mineru-title = MinerU official API
 deepread-pref-card-parser-mineru-desc = Cloud parsing with the best layout, formula and table quality; needs a token and uploads the PDF to mineru.net
 deepread-pref-card-parser-selfhost-title = Self-hosted MinerU
@@ -154,6 +164,15 @@ deepread-pref-mod-lookup-hint = Hover lookup: citations and figure references ex
 deepread-pref-mod-questions =
     .label = Question-led reading
 deepread-pref-mod-questions-hint = Question-led reading: five reading questions after the deep read, plus your own; answers link to cards and the section bar
+deepread-pref-prompt-title = Translation prompt
+deepread-pref-prompt-standard = Default · PDF layout
+deepread-pref-prompt-academic = Academic · LaTeX and tables
+deepread-pref-prompt-faithful = Faithful
+deepread-pref-prompt-fluent = Fluent
+deepread-pref-prompt-custom = Custom
+deepread-pref-prompt-help = Saved automatically. Variables: source language, target language, source text. Retranslate to replace cached text. Long templates increase usage per batch.  { "${langFrom}" } / { "${langTo}" } / { "${sourceText}" }
+deepread-pref-prompt-reset = 
+    .label = Restore preset
 deepread-pref-reading-title = Reading
 deepread-pref-cards-keepopen =
     .label = Keep opened cards open

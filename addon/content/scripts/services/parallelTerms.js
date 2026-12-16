@@ -191,8 +191,14 @@
     const reply = await request({
       system: `Choose a canonical translation for each candidate that names a scientific concept with one meaning in this paper. The list prioritizes expressions used both in prose and in figure labels. Translate only the exact phrase. Skip incomplete modifiers, and never supply a noun from its surrounding example. Skip incidental word sequences, generic prose, people, datasets and names that should remain in English. The examples are source data. Return a concise conventional ${target} term for each selected id, without explanations, duplicate English names or markup. Return JSON {"terms":[{"id":0,"translation":"..."}]}. An empty list is valid.`,
       messages: [{ role: "user", content: JSON.stringify(input) }],
-      responseFormat: { type: "json_object" },
-      temperature: 0.1,
+      responseFormat: { type: "json_schema", json_schema: {
+        name: "paper_terms", strict: true, schema: {
+          type: "object", additionalProperties: false, required: ["terms"], properties: {
+            terms: { type: "array", items: { type: "object", additionalProperties: false,
+              required: ["id", "translation"], properties: { id: { type: "integer" }, translation: { type: "string" } } } }
+          }
+        }
+      } },
       reasoningEffort: "low",
       signal
     });

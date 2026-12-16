@@ -1454,8 +1454,8 @@
         u.termBase = cached.replaces;
         continue;
       }
-      if (u.translation && DeepRead.ParallelInline.valid(u,u.translation)) {
-        if (cached?.replaces === u.translation && cached.contract === contract(u) && DeepRead.ParallelInline.valid(u,cached.text)) {
+      if (u.translation && !translationIssue(u, u.translation)) {
+        if (cached?.replaces === u.translation && cached.contract === contract(u) && !translationIssue(u, cached.text)) {
           u.termBase=u.translation;
           u.translation=cached.text;
         }
@@ -1474,6 +1474,7 @@
       }
       else if (!cached.contract) u.translation=DeepRead.ParallelInline.fromLegacy(u,cached.text);
       else u.translation=migrateInlineMath(u,cached);
+      if (u.translation && translationIssue(u, u.translation)) u.translation = "";
     }
     for (const u of units) {
       if (!u.panelCaption || u.translation || u.tokens?.length || !u.rect) continue;

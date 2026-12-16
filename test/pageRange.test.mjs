@@ -115,3 +115,53 @@ for (const url of [cdn + "/result.zip", cdn + ".example.invalid/result.zip"]) {
 }
 assert.deepEqual(retries.map(r => r.mode), [3, undefined]);
 console.log("Only the official MinerU result CDN retries with secure DNS");
+
+Object.assign(scope, { Blob, FormData, URL });
+vm.runInContext(readFileSync(new URL("../addon/content/scripts/services/paddleOCR.js", import.meta.url), "utf8"), scope);
+const ocr = scope.DeepRead.PaddleOCR;
+const cfg = { provider: "paddleocr", paddleToken: "test-token", paddleModel: "custom-vl" };
+const ocrPage = (text) => ({ markdown: { text }, prunedResult: {
+  width: 200, height: 400, parsing_res_list: [{ block_label: "text", block_content: text, block_bbox: [10, 80, 160, 200] }]
+} });
+const signed = "https://example.invalid/results";
+let polls = 0;
+scope.fetch = async (url, options) => {
+  if (url === signed) {
+    assert.equal(options.headers, undefined, "do not forward OCR credentials to storage");
+    return new Response(["first", "second"].map(text => JSON.stringify({result:{layoutParsingResults:[ocrPage(text)]}})).join("\n"));
+  }
+  assert.equal(options.headers.Authorization, "bearer test-token");
+  if (options.method === "POST") {
+    assert.equal(options.body.get("model"), "custom-vl");
+    assert.equal(options.body.get("file").type, "application/pdf");
+    return Response.json({code:0, data:{jobId:"abc"}});
+  }
+  assert.ok(url.endsWith("/jobs/abc"));
+  return Response.json({code:0, data: ++polls === 1 ? {state:"running"} : {state:"done",resultUrl:{jsonUrl:signed}}});
+};
+parser._sleep = async () => {};
+const input = {cfg, bytes:new Uint8Array([1]), pageCount:2, status() {}};
+const recognized = await ocr.parse(input);
+assert.equal(recognized.markdown, "first\n\nsecond");
+assert.deepEqual(json(range.remap(recognized.contentList, [2, 3])).map(i=>[i.page_idx,i.bbox]), [[2,[50,200,800,500]],[3,[50,200,800,500]]]);
+await assert.rejects(ocr.parse({...input,pageCount:3}), /page count mismatch/);
+await assert.rejects(ocr.parse({...input,signal:AbortSignal.abort()}), {name:"AbortError"});
+console.log("PaddleOCR: upload, polling, storage isolation, layout, page count and cancellation passed");
+vm.runInContext(readFileSync(new URL("../addon/content/scripts/prefs.js", import.meta.url), "utf8"), scope);
+const D = scope.DeepRead;
+const settings = new Map();
+D.prefs.get = key => settings.get(key);
+assert.equal(D.prefs.parserConfig().provider,"paddleocr");
+settings.set("parser.paddleModel","custom-vl");
+settings.set("parser.paddleToken","test-token");
+D.Store = {resultDirFor:async()=>"scratch"};
+parser._emptyDir=async()=>{};
+let builtinCalls=0;
+D.TextLayerParser={parse:async()=>{builtinCalls++;return {contentList:[]}}};
+scope.fetch=async()=>new Response("", {status:403});
+await assert.rejects(parser.parsePDF({pdfApp:{},filePath:"sample.pdf"}),/PaddleOCR HTTP 403/);
+assert.equal(builtinCalls,0);
+settings.set("parser.provider","builtin");
+await assert.rejects(parser.parsePDF({pdfApp:{}}),/No content/);
+assert.equal(builtinCalls,1);
+console.log("Explicit provider overrides default; Paddle errors do not switch providers");

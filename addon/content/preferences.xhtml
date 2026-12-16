@@ -6,21 +6,6 @@
 	</linkset>
 
 	<vbox class="main-section">
-		<!-- Version & updates -->
-		<groupbox aria-labelledby="deepread-pref-update-title">
-			<label><html:h2 id="deepread-pref-update-title" data-l10n-id="deepread-pref-update-title"/></label>
-			<hbox align="center" class="deepread-pref-row">
-				<label data-l10n-id="deepread-pref-update-current"/>
-				<label id="deepread-pref-update-version" value=""/>
-				<button id="deepread-pref-update-check" data-l10n-id="deepread-pref-update-check"/>
-				<label id="deepread-pref-update-status" class="deepread-pref-status" value=""/>
-			</hbox>
-			<html:div class="deepread-pref-hint">
-				<html:span data-l10n-id="deepread-pref-update-hint"/>
-				<html:a id="deepread-pref-update-releases" href="#" data-l10n-id="deepread-pref-update-releases"/>
-			</html:div>
-		</groupbox>
-
 		<!-- Channel 1: reading API -->
 		<groupbox aria-labelledby="deepread-pref-llm-title">
 			<label><html:h2 id="deepread-pref-llm-title" data-l10n-id="deepread-pref-llm-title"/></label>
@@ -64,11 +49,10 @@
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-model" control="deepread-pref-llm-model"/>
 				<html:input id="deepread-pref-llm-model" type="text" class="deepread-pref-input" preference="extensions.zotero.deepread.llm.model"/>
+				<button id="deepread-pref-model-fetch" data-l10n-id="deepread-pref-model-fetch"/>
 			</hbox>
-			<hbox align="center" class="deepread-pref-row">
-				<label data-l10n-id="deepread-pref-llm-chatmodel" control="deepread-pref-llm-chatmodel"/>
-				<html:input id="deepread-pref-llm-chatmodel" type="text" class="deepread-pref-input" data-l10n-id="deepread-pref-llm-chatmodel-input" preference="extensions.zotero.deepread.llm.chatModel"/>
-			</hbox>
+			<html:div id="deepread-pref-model-list" role="group" aria-labelledby="deepread-pref-model-status" hidden="true"/>
+			<html:div id="deepread-pref-model-status" class="deepread-pref-hint" role="status"/>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-jsonmode" control="deepread-pref-llm-jsonmode"/>
 				<menulist id="deepread-pref-llm-jsonmode" native="true" preference="extensions.zotero.deepread.llm.jsonMode">
@@ -89,7 +73,7 @@
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-extraheaders" control="deepread-pref-llm-extraheaders"/>
-				<html:input id="deepread-pref-llm-extraheaders" type="text" class="deepread-pref-input" placeholder="{&quot;X-Title&quot;: &quot;DeepRead&quot;}" preference="extensions.zotero.deepread.llm.extraHeaders"/>
+				<html:input id="deepread-pref-llm-extraheaders" type="text" class="deepread-pref-input" placeholder="{&quot;X-Title&quot;: &quot;hand-fleet-read&quot;}" preference="extensions.zotero.deepread.llm.extraHeaders"/>
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
 				<button id="deepread-pref-llm-test" data-l10n-id="deepread-pref-test"/>
@@ -102,6 +86,11 @@
 			<label><html:h2 id="deepread-pref-parser-title" data-l10n-id="deepread-pref-parser-title"/></label>
 			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-parser-hint"/>
 			<html:div id="deepread-pref-parser-cards" class="deepread-cards" role="radiogroup">
+				<html:div class="deepread-card" role="radio" tabindex="0" data-value="paddleocr">
+					<html:span class="deepread-card-title">PaddleOCR-VL</html:span>
+					<html:span class="deepread-card-desc" data-l10n-id="deepread-pref-paddle-desc"/>
+					<html:span class="deepread-card-badge" data-l10n-id="deepread-pref-current"/>
+				</html:div>
 				<html:div class="deepread-card" role="radio" tabindex="0" data-value="mineru">
 					<html:span class="deepread-card-title" data-l10n-id="deepread-pref-card-parser-mineru-title"/>
 					<html:span class="deepread-card-desc" data-l10n-id="deepread-pref-card-parser-mineru-desc"/>
@@ -125,6 +114,7 @@
 			</html:div>
 			<menulist id="deepread-pref-parser-provider" native="true" hidden="true" preference="extensions.zotero.deepread.parser.provider">
 				<menupopup>
+					<menuitem label="PaddleOCR-VL" value="paddleocr"/>
 					<menuitem data-l10n-id="deepread-pref-parser-provider-builtin" value="builtin"/>
 					<menuitem data-l10n-id="deepread-pref-parser-provider-grobid" value="grobid"/>
 					<menuitem data-l10n-id="deepread-pref-parser-provider-mineru" value="mineru"/>
@@ -132,6 +122,17 @@
 				</menupopup>
 			</menulist>
 
+			<vbox id="deepread-pref-parser-paddleocr" hidden="true">
+				<hbox align="center" class="deepread-pref-row">
+					<label value="AI Studio Token" control="deepread-pref-paddle-token"/>
+					<html:input id="deepread-pref-paddle-token" type="password" autocomplete="off" class="deepread-pref-input" preference="extensions.zotero.deepread.parser.paddleToken"/>
+				</hbox>
+				<hbox align="center" class="deepread-pref-row">
+					<label data-l10n-id="deepread-pref-llm-model" control="deepread-pref-paddle-model"/>
+					<html:input id="deepread-pref-paddle-model" type="text" class="deepread-pref-input" placeholder="PaddleOCR-VL-1.8" preference="extensions.zotero.deepread.parser.paddleModel"/>
+				</hbox>
+				<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-paddle-test"/>
+			</vbox>
 			<vbox id="deepread-pref-parser-builtin">
 				<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-parser-builtin-hint"/>
 			</vbox>
@@ -190,22 +191,27 @@
 			</hbox>
 		</groupbox>
 
-		<!-- Feature modules -->
-		<groupbox aria-labelledby="deepread-pref-modules-title">
-			<label><html:h2 id="deepread-pref-modules-title" data-l10n-id="deepread-pref-modules-title"/></label>
-			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-modules-hint"/>
-			<checkbox id="deepread-pref-mod-margincards" data-l10n-id="deepread-pref-mod-margincards" preference="extensions.zotero.deepread.view.marginCards"/>
-			<html:div class="deepread-pref-hint deepread-pref-indent" data-l10n-id="deepread-pref-mod-margincards-hint"/>
-			<checkbox id="deepread-pref-view-translation" data-l10n-id="deepread-pref-view-translation" preference="extensions.zotero.deepread.view.translationPopup"/>
-			<checkbox id="deepread-pref-mod-structurebar" data-l10n-id="deepread-pref-mod-structurebar" preference="extensions.zotero.deepread.view.structureBar"/>
-			<checkbox id="deepread-pref-mod-figurecards" data-l10n-id="deepread-pref-mod-figurecards" preference="extensions.zotero.deepread.view.figureCards"/>
-			<checkbox id="deepread-pref-mod-skim" data-l10n-id="deepread-pref-mod-skim" preference="extensions.zotero.deepread.view.skim"/>
-			<html:div class="deepread-pref-hint deepread-pref-indent" data-l10n-id="deepread-pref-mod-skim-hint"/>
-			<checkbox id="deepread-pref-mod-lookup" data-l10n-id="deepread-pref-mod-lookup" preference="extensions.zotero.deepread.view.lookup"/>
-			<html:div class="deepread-pref-hint deepread-pref-indent" data-l10n-id="deepread-pref-mod-lookup-hint"/>
-			<checkbox id="deepread-pref-mod-questions" data-l10n-id="deepread-pref-mod-questions" preference="extensions.zotero.deepread.view.questions"/>
-			<html:div class="deepread-pref-hint deepread-pref-indent" data-l10n-id="deepread-pref-mod-questions-hint"/>
-			<label class="deepread-pref-subtitle"><html:h3 data-l10n-id="deepread-pref-reading-title"/></label>
+		<groupbox aria-labelledby="deepread-pref-prompt-title">
+			<label><html:h2 id="deepread-pref-prompt-title" data-l10n-id="deepread-pref-prompt-title"/></label>
+			<html:div id="deepread-pref-prompts" class="deepread-cards" role="radiogroup" aria-labelledby="deepread-pref-prompt-title">
+				<html:div class="deepread-card" role="radio" tabindex="0" data-value="standard" data-l10n-id="deepread-pref-prompt-standard"/>
+				<html:div class="deepread-card" role="radio" tabindex="0" data-value="academic" data-l10n-id="deepread-pref-prompt-academic"/>
+				<html:div class="deepread-card" role="radio" tabindex="0" data-value="faithful" data-l10n-id="deepread-pref-prompt-faithful"/>
+				<html:div class="deepread-card" role="radio" tabindex="0" data-value="fluent" data-l10n-id="deepread-pref-prompt-fluent"/>
+				<html:div class="deepread-card" role="radio" tabindex="0" data-value="custom" data-l10n-id="deepread-pref-prompt-custom"/>
+			</html:div>
+			<vbox id="deepread-pref-prompt-fields" hidden="true">
+				<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-prompt-help"/>
+				<html:textarea id="deepread-pref-prompt-text" rows="10" spellcheck="false" aria-labelledby="deepread-pref-prompt-title"/>
+				<hbox align="center">
+					<button id="deepread-pref-prompt-reset" data-l10n-id="deepread-pref-prompt-reset"/>
+					<html:span class="deepread-pref-hint" id="deepread-pref-prompt-status" role="status"/>
+				</hbox>
+			</vbox>
+		</groupbox>
+
+		<groupbox aria-labelledby="deepread-pref-reading-title">
+			<label><html:h2 id="deepread-pref-reading-title" data-l10n-id="deepread-pref-reading-title"/></label>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-language" control="deepread-pref-language"/>
 				<menulist id="deepread-pref-language" native="true" preference="extensions.zotero.deepread.language">
@@ -222,47 +228,13 @@
 					</menupopup>
 				</menulist>
 			</hbox>
-			<checkbox id="deepread-pref-filter-author" data-l10n-id="deepread-pref-filter-author" preference="extensions.zotero.deepread.filterAuthorBlocks"/>
-			<checkbox id="deepread-pref-view-highlights" data-l10n-id="deepread-pref-view-highlights" preference="extensions.zotero.deepread.view.highlights"/>
-			<checkbox id="deepread-pref-view-hovercards" data-l10n-id="deepread-pref-view-hovercards" preference="extensions.zotero.deepread.view.hoverCards"/>
-			<hbox align="center" class="deepread-pref-row">
-				<label data-l10n-id="deepread-pref-card-width" control="deepread-pref-card-width"/>
-				<html:input id="deepread-pref-card-width" class="deepread-pref-slider" type="range" min="200" max="520" step="10"/>
-				<label id="deepread-pref-card-width-value" class="deepread-pref-slider-value" value=""/>
-			</hbox>
-			<hbox align="center" class="deepread-pref-row">
-				<label data-l10n-id="deepread-pref-card-fontsize" control="deepread-pref-card-fontsize"/>
-				<html:input id="deepread-pref-card-fontsize" class="deepread-pref-slider" type="range" min="10" max="18" step="1"/>
-				<label id="deepread-pref-card-fontsize-value" class="deepread-pref-slider-value" value=""/>
-			</hbox>
-			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-card-size-hint"/>
-			<hbox align="center" class="deepread-pref-row">
-				<label data-l10n-id="deepread-pref-card-layout" control="deepread-pref-card-layout"/>
-				<menulist id="deepread-pref-card-layout" native="true" preference="extensions.zotero.deepread.view.railLayout">
-					<menupopup>
-						<menuitem data-l10n-id="deepread-pref-card-layout-split" value="split"/>
-						<menuitem data-l10n-id="deepread-pref-card-layout-right" value="right"/>
-					</menupopup>
-				</menulist>
-			</hbox>
-			<checkbox id="deepread-pref-cards-autoexplain" data-l10n-id="deepread-pref-cards-autoexplain" preference="extensions.zotero.deepread.cards.autoExplain"/>
-			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-cards-autoexplain-hint"/>
-			<checkbox id="deepread-pref-cards-keepopen" data-l10n-id="deepread-pref-cards-keepopen" preference="extensions.zotero.deepread.cards.keepOpen"/>
-			<checkbox id="deepread-pref-cards-groupparagraphs" data-l10n-id="deepread-pref-cards-groupparagraphs" preference="extensions.zotero.deepread.cards.groupParagraphs"/>
-			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-cards-groupparagraphs-hint"/>
-			<hbox align="center" class="deepread-pref-row">
-				<label data-l10n-id="deepread-pref-hl-title"/>
-				<html:div id="deepread-pref-hl-colors" class="deepread-hl-colors"/>
-				<button id="deepread-pref-hl-add" data-l10n-id="deepread-pref-hl-add"/>
-				<button id="deepread-pref-hl-remove" data-l10n-id="deepread-pref-hl-remove"/>
-				<button id="deepread-pref-hl-reset" data-l10n-id="deepread-pref-hl-reset"/>
-			</hbox>
-			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-hl-hint"/>
-			<checkbox id="deepread-pref-cards-translationopen" data-l10n-id="deepread-pref-cards-translationopen" preference="extensions.zotero.deepread.cards.translationOpen"/>
-			<hbox align="center" class="deepread-pref-row">
-				<label data-l10n-id="deepread-pref-chat-maxcontext" control="deepread-pref-chat-maxcontext"/>
-				<html:input id="deepread-pref-chat-maxcontext" type="number" min="1000" step="1000" size="10" preference="extensions.zotero.deepread.chat.maxContextChars"/>
-			</hbox>
+		</groupbox>
+
+		<groupbox aria-labelledby="deepread-cache-title">
+			<label><html:h2 id="deepread-cache-title" data-l10n-id="deepread-cache-title"/></label>
+			<checkbox id="deepread-cache-separate" preference="extensions.zotero.deepread.cache.separateModels" data-l10n-id="deepread-cache-separate"/>
+			<checkbox id="deepread-cache-backup" preference="extensions.zotero.deepread.cache.backupOnRetranslate" data-l10n-id="deepread-cache-backup"/>
+			<html:div class="deepread-pref-hint" data-l10n-id="deepread-cache-hint"/>
 		</groupbox>
 
 		<!-- Privacy -->

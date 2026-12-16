@@ -110,4 +110,24 @@ assert.deepEqual(plain(cached), plain(restored));
 const compact = D.Session.compactHierarchicalData([{ pageIndex: 0, paragraphs: [{ paragraphIndex: 0, translationLayout: translated, translationLayoutVersion: 1 }] }]);
 assert.equal(compact[0].paragraphs[0].translationLayout.units[1].marker, "•");
 assert.equal(compact[0].paragraphs[0].translationLayoutVersion, 1);
+for (const file of ["pipeline/languages", "services/translationPrompts"]) {
+  vm.runInContext(fs.readFileSync(new URL(`../addon/content/scripts/${file}.js`, import.meta.url), "utf8"), ctx);
+}
+const prefs = new Map([["translation.promptPreset", "academic"]]);
+D.prefs = { get: key => prefs.get(key) };
+const special = [{ id: "0:u0", source_text: "The result of our experiment is consistent with the following equation: $$x$$ ${langTo}" }];
+let payload;
+const capture = async options => { payload = options; return {content: JSON.stringify({translations:[output[1]]})}; };
+await T.requestUnits(special, { targetLang: "zh", request: capture });
+const academic = payload.messages[0].content;
+assert.ok(academic.includes("from English into Simplified Chinese"));
+assert.ok(academic.includes("\\begin{array}") && academic.includes("$$x$$ ${langTo}"));
+assert.ok(academic.includes(JSON.stringify(special)));
+assert.equal(payload.tools[0].function.name, "submit_pdf_translation");
+prefs.set("translation.promptPreset", "custom");
+prefs.set("translation.prompt.custom", "Use plain language for ${langTo}.");
+await T.requestUnits(batch, {targetLang: "zh", repair: true, request: capture});
+assert.ok(payload.messages[0].content.startsWith("Use plain language for Simplified Chinese"));
+assert.ok(payload.messages[0].content.endsWith(JSON.stringify(batch)));
+assert.ok(payload.system.includes("⟦D"));
 console.log("translationLayout: list markers, paragraph boundaries, soft wraps, unit identity, translations and persistence passed");

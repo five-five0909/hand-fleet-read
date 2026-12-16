@@ -1,6 +1,5 @@
 /*
- * One Session per open PDF reader: loads cached results, runs the pipeline, owns the overlay,
- * and notifies panes/toolbar through a tiny listener API.
+ * Per-reader PDF adapter and cached translation state.
  *
  * License: AGPL-3.0-or-later
  */
@@ -133,39 +132,11 @@
 
     constructor(reader) {
       this.reader = reader;
-      this.status = "idle"; // idle | loading | running | ready | error
-      this.progress = { percent: 0, message: "" };
-      this.error = null;
-      this.data = null; // { hierarchicalData, articleSummary, blockMapping, sections, markdown, contentList, resultDir }
-      this.userState = { pointImportance: {} };
-      this.chat = null; // loaded lazily by the chat pane
-      this.pendingQuotes = [];
-      this.outlineStatus = "idle"; // idle | running | error
-      this.summaryStatus = "idle";
+      this.status = "idle";
+      this.data = null;
+      this.userState = {};
       this._listeners = new Set();
-      this._abort = null;
       this.overlay = new DeepRead.Overlay(this);
-      this.rail = DeepRead.Rail ? new DeepRead.Rail(this) : null;
-      this.structureBar = DeepRead.StructureBar ? new DeepRead.StructureBar(this) : null;
-      this.figureGuides = {}; // figure id → { title, steps: [{ text, panel }] }
-      this.questions = null; // { items: [{ id, question, answer, keys, custom?, at }], at } — question-led reading
-      // paragraph key → { text, role, at, members?, title? }: the "AI 讲解" shown as the card body. A card that
-      // covers several consecutive paragraphs is stored on its first (lead) key with `members`; the other
-      // members only hold { lead, role, at }.
-      this.explanations = {};
-      this.explaining = new Set(); // keys being generated
-      this._explainAbort = null;
-      this.on((event) => {
-        if (event === "explanations" && this.overlay.options.highlights) this.overlay.renderAllPages();
-        if (event === "change" || event === "explanations") this._skim = null;
-        if (event === "change" || event === "explanations" || event === "figures" || event === "figure-notes" || event === "questions") this.rail?.refresh();
-        if (event === "questions" || event === "skim") this.structureBar?.refresh();
-        if (event === "skim" || (event === "explanations" && this.skimDepth !== "full")) {
-          this.overlay.renderAllPages();
-          this.rail?.refresh();
-        }
-        if (event === "change") this.structureBar?.refresh();
-      });
     }
 
     get item() {
@@ -208,6 +179,9 @@
         this._initPromise = this._init().catch((e) => {
           DeepRead.log("session init failed", String(e));
           this._initPromise = null;
+          this.status = "error";
+          this._emit();
+          throw e;
         });
       }
       return this._initPromise;
@@ -229,55 +203,24 @@
       if (stored?.hierarchical_data) {
         this.data = {
           hierarchicalData: stored.hierarchical_data,
-          articleSummary: stored.article_summary,
-          blockMapping: stored.block_mapping,
-          sections: stored.sections,
-          markdown: stored.markdown || "",
           contentList: stored.content_list,
           resultDir: stored.result_dir,
           language: stored.language,
         };
         this.explanations = stored.explanations || {};
-        this.figureGuides = stored.figure_guides || {};
-        this.questions = stored.questions || null;
         this.status = "ready";
       }
       else {
         this.status = "idle";
       }
+      if (this.destroyed) return;
       this.overlay.attach(view);
-      this.applyModules({ refresh: false });
-      if (this.data) this.overlay.setData(this.data.hierarchicalData);
-      this.rail?.attach(view);
-      this.structureBar?.attach(view);
-      this.lookup = DeepRead.Lookup ? new DeepRead.Lookup(this) : null;
-      this.lookup?.attach(view);
-      // Papers read before v0.9: write the questions once, in the background.
-      if (this.data) this._autoGenerate();
-      // Highlighter colours change the PDF highlights and the cards' key points.
-      this._prefObservers = [Zotero.Prefs.registerObserver("deepread.highlight.colors", () => {
-        this.overlay.renderAllPages();
-        this.rail?.refresh();
-      }), Zotero.Prefs.registerObserver("deepread.cards.groupParagraphs", () => {
-        this._cardGroups = null;
-        this.rail?.refresh();
-      })];
       this._emit();
     }
 
     destroy() {
+      this.destroyed = true;
       this.comparison?.close(false);
-      this._layoutAbort?.abort();
-      this._continuationAbort?.abort();
-      this._questionsAbort?.abort();
-      this.lookup?.detach();
-      for (const id of this._prefObservers || []) Zotero.Prefs.unregisterObserver(id);
-      this._prefObservers = [];
-      this.cancel();
-      this._explainAbort?.abort();
-      this._figureAbort?.abort();
-      this.structureBar?.detach();
-      this.rail?.detach();
       this.overlay.detach();
       DeepRead.UI?.uninstall(this.reader._iframeWindow?.document);
       this._listeners.clear();
@@ -287,489 +230,16 @@
       return createPdfAdapter(this.view);
     }
 
-    /* ---------- configuration checks ---------- */
-
-    _checkConfig({ parser = true } = {}) {
-      if (!DeepRead.LLM.isConfigured()) {
-        throw Object.assign(new Error(DeepRead.t("error.noLLM")), { configError: true });
-      }
-      if (parser && !DeepRead.Parser.isConfigured()) {
-        throw Object.assign(new Error(DeepRead.t("error.noParser")), { configError: true });
-      }
-    }
-
-    _newPipeline(signal, onProgress) {
-      const adapter = this.pdfAdapter();
-      return new DeepRead.Pipeline({
-        getPdfApp: () => adapter,
-        llm: (options) => DeepRead.LLM.complete({ ...options, signal: options.signal || signal }),
-        parsePDF: async ({ onStatus } = {}) => {
-          const filePath = await this.item.getFilePathAsync();
-          if (!filePath) throw new Error(DeepRead.bilingual("找不到 PDF 文件", "PDF file not found"));
-          return DeepRead.Parser.parsePDF({ filePath, attachmentKey: this.key, onStatus, signal, pdfApp: adapter });
-        },
-        onProgress: onProgress || (() => {}),
-        notify: (message, type) => this._notify(message, type),
-        language: DeepRead.prefs.language(),
-        paperTitle: this.parentItem?.getField?.("title") || "",
-        concurrency: DeepRead.prefs.llmConfig().concurrency,
-        filterAuthors: DeepRead.prefs.get("filterAuthorBlocks") !== false,
-        signal,
-      });
-    }
-
-    _notify(message, type = "info") {
-      DeepRead.log(`[${type}] ${message}`);
-      this._emit("notify", { message, type });
-    }
-
-    _setProgress(next) {
-      this.progress = {
-        percent: typeof next.percent === "number" ? next.percent : this.progress.percent,
-        message: next.message ?? this.progress.message,
-      };
-      this._emit("progress");
-    }
-
-    /* ---------- main flow ---------- */
-
-    async run() {
-      this.comparison?.close(false);
-      this._layoutAbort?.abort();
-      this._continuationAbort?.abort();
-      if (this.status === "running") {
-        this._notify(DeepRead.t("flow.busy"), "warning");
-        return false;
-      }
-      await this.init();
-      if (this.item?.attachmentContentType !== "application/pdf") {
-        throw new Error(DeepRead.t("error.notPDF"));
-      }
-      this._checkConfig();
-
-      const controller = new AbortController();
-      this._abort = controller;
-      this.status = "running";
-      this.error = null;
-      this.progress = { percent: 1, message: DeepRead.t("flow.start") };
-      this._emit();
-      try {
-        const pipeline = this._newPipeline(controller.signal, (p) => this._setProgress(p));
-        const result = await pipeline.run();
-        this._setProgress({ percent: 97, message: DeepRead.t("flow.saving") });
-        const data = {
-          hierarchicalData: DeepRead.Session.compactHierarchicalData(result.hierarchicalData),
-          articleSummary: result.articleSummary?.article_summary ?? result.articleSummary ?? null,
-          blockMapping: result.blockMapping || null,
-          sections: null,
-          markdown: result.markdown || "",
-          contentList: result.contentList || null,
-          resultDir: result.resultDir || null,
-          language: DeepRead.prefs.language(),
-        };
-        const userState = DeepRead.Reading.carryState(this.userState, this.data?.hierarchicalData, data.hierarchicalData);
-        clearTimeout(this._saveUserStateTimer);
-        await DeepRead.Store.savePaper(this.key, this.item.id, {
-          result_dir: data.resultDir,
-          language: data.language,
-          content_list: data.contentList,
-          hierarchical_data: data.hierarchicalData,
-          article_summary: data.articleSummary,
-          block_mapping: data.blockMapping,
-          sections: null,
-          markdown: data.markdown,
-          user_state: userState,
-        });
-        this.data = data;
-        this.userState = userState;
-        this._explainAbort?.abort();
-        this._figureAbort?.abort();
-        this.explanations = {};
-        this.explaining.clear();
-        this.figureGuides = {};
-        this._figuresRequested = false;
-        this._questionsAbort?.abort();
-        this.questions = null;
-        this._questionsRequested = false;
-        this._continuationsRequested = false;
-        this._layoutRequested = false;
-        this._refs = null;
-        this._skim = null;
-        this.overlay.setData(data.hierarchicalData);
-        this.status = "ready";
-        this.progress = { percent: 100, message: DeepRead.t("flow.done") };
-        this._emit();
-        // Card bodies: AI explanations fill in page by page after the deep read.
-        if (DeepRead.prefs.get("cards.autoExplain") !== false) {
-          this.explainAll().catch((e) => DeepRead.log("explanations failed", String(e)));
-        }
-        this._autoGenerate({ afterRun: true });
-        if (DeepRead.Modules.enabled(this, "figureCards")) {
-          this.explainFigures().catch((e) => DeepRead.log("figure guides failed", String(e)));
-        }
-        return true;
-      }
-      catch (error) {
-        const aborted = controller.signal.aborted || error?.name === "AbortError";
-        this.status = this.data ? "ready" : "idle";
-        this.error = aborted ? null : error;
-        this.progress = {
-          percent: 0,
-          message: aborted ? DeepRead.t("flow.cancelled") : DeepRead.t("flow.failed", { error: DeepRead.util.formatError(error) }),
-        };
-        if (!aborted) {
-          DeepRead.log("run failed", error?.stack || String(error));
-          this.status = this.data ? "ready" : "error";
-        }
-        this._emit();
-        if (!aborted) throw error;
-        return false;
-      }
-      finally {
-        this._abort = null;
-      }
-    }
-
-    cancel() {
-      this._abort?.abort();
-    }
-
-    _pipelineWithState(signal) {
-      const pipeline = this._newPipeline(signal);
-      pipeline.loadState({
-        resultDir: this.data.resultDir,
-        contentList: this.data.contentList,
-        markdown: this.data.markdown,
-        hierarchicalData: this.data.hierarchicalData,
-        articleSummary: this.data.articleSummary,
-        blockMapping: this.data.blockMapping,
-        sections: this.data.sections,
-      });
-      return pipeline;
-    }
-
-    async generateOutline() {
-      await this.init();
-      if (!this.hasResults) throw new Error(DeepRead.t("error.noParseData"));
-      this._checkConfig({ parser: false });
-      this.outlineStatus = "running";
-      this._emit();
-      try {
-        const pipeline = this._pipelineWithState(undefined);
-        const outline = await pipeline.generateOutline();
-        this.data.sections = outline;
-        if (!this.data.blockMapping) this.data.blockMapping = pipeline.getState().blockMapping;
-        await DeepRead.Store.savePaper(this.key, this.item.id, {
-          sections: outline,
-          block_mapping: this.data.blockMapping,
-        });
-        this.outlineStatus = "idle";
-        this._emit();
-        return outline;
-      }
-      catch (error) {
-        this.outlineStatus = "error";
-        this.outlineError = DeepRead.util.formatError(error);
-        this._emit();
-        throw error;
-      }
-    }
-
-    async regenerateSummary() {
-      await this.init();
-      if (!this.hasResults) throw new Error(DeepRead.t("error.noParseData"));
-      this._checkConfig({ parser: false });
-      this.summaryStatus = "running";
-      this._emit();
-      try {
-        const pipeline = this._pipelineWithState(undefined);
-        const result = await pipeline.regenerateArticleSummary();
-        this.data.articleSummary = result.articleSummary?.article_summary ?? result.articleSummary;
-        if (result.blockMapping) this.data.blockMapping = result.blockMapping;
-        await DeepRead.Store.savePaper(this.key, this.item.id, {
-          article_summary: this.data.articleSummary,
-          block_mapping: this.data.blockMapping,
-        });
-        this.summaryStatus = "idle";
-        this._emit();
-      }
-      catch (error) {
-        this.summaryStatus = "error";
-        this.summaryError = DeepRead.util.formatError(error);
-        this._emit();
-        throw error;
-      }
-    }
-
     async clearResults() {
       this.comparison?.close(false);
       this.comparison = null;
-      this._layoutAbort?.abort();
-      this._continuationAbort?.abort();
-      this.cancel();
-      this._explainAbort?.abort();
-      this._figureAbort?.abort();
-      this._questionsAbort?.abort();
-      this.questions = null;
-      this._questionsRequested = false;
-      this._refs = null;
-      this._skim = null;
-      this.figureGuides = {};
-      this._figuresRequested = false;
       this.explanations = {};
-      this.explaining.clear();
       await DeepRead.Store.deletePaper(this.key);
       this.hasComparisonCache = false;
       this.data = null;
-      this.chat = null;
       this.userState = { pointImportance: {} };
       this.status = "idle";
-      this.progress = { percent: 0, message: "" };
-      this.overlay.setData([]);
       this._emit();
-    }
-
-    /** Push the paper's module switches (DeepRead.Modules) into the overlay, rail and section bar. */
-    applyModules({ refresh = true } = {}) {
-      const M = DeepRead.Modules;
-      this.overlay.setOptions?.({
-        highlights: M.enabled(this, "highlights"),
-        translationPopup: M.enabled(this, "hoverTranslation"),
-      });
-      if (refresh) {
-        this.overlay.renderAllPages?.(); // skim layers
-        this.rail?.refresh();
-        this.structureBar?.refresh();
-        this._autoGenerate(); // a module just switched on may need its questions
-      }
-      this._emit("modules");
-    }
-
-    /* ---------- figures and tables (module "figureCards") ---------- */
-
-    /** Captioned figures/tables of the paper (DeepRead.Figures.list), cached per content list. */
-    figures() {
-      const list = this.data?.contentList;
-      if (!Array.isArray(list) || !DeepRead.Figures) return [];
-      if (this._figuresFor !== list) {
-        this._figuresFor = list;
-        this._figures = DeepRead.Figures.list(list);
-        this._figureMentions = DeepRead.Figures.mentions(this._figures, list);
-      }
-      return this._figures;
-    }
-
-    figureMentionCount(id) {
-      this.figures();
-      return this._figureMentions?.get(id)?.length || 0;
-    }
-
-    figureGuide(id) {
-      return this.figureGuides?.[id] || null;
-    }
-
-    get explainingFigures() {
-      return !!this._explainingFigures;
-    }
-
-    /** Write "how to read this figure" guides for figures that have none (or all, with force). */
-    async explainFigures({ force = false } = {}) {
-      if (!this.hasResults || this._explainingFigures || !DeepRead.LLM.isConfigured()) return 0;
-      const figures = this.figures().filter((f) => force || !this.figureGuides?.[f.id]);
-      if (!figures.length) return 0;
-      const controller = new AbortController();
-      this._figureAbort = controller;
-      this._explainingFigures = true;
-      this._emit("figures");
-      try {
-        const guides = await DeepRead.Figures.explain(figures, {
-          contentList: this.data.contentList,
-          mentions: this._figureMentions,
-          targetLang: DeepRead.prefs.language(),
-          paperContext: this.paperContext(),
-          signal: controller.signal,
-        });
-        this.figureGuides = { ...this.figureGuides, ...Object.fromEntries(guides) };
-        await DeepRead.Store.savePaper(this.key, this.item.id, { figure_guides: this.figureGuides });
-        return guides.size;
-      }
-      finally {
-        this._explainingFigures = false;
-        this._emit("figures");
-      }
-    }
-
-    /* ---------- v0.9: questions, references, skim ---------- */
-
-    /**
-     * After a deep read (or when an older paper is opened): questions need the explanations, so they wait for
-     * them. Each runs once per session unless forced.
-     */
-    _autoGenerate({ afterRun = false } = {}) {
-      if (!this.hasResults || this.status === "running" || !DeepRead.LLM.isConfigured()) return;
-      const needsLayout = this.data.hierarchicalData.some((p) => p.paragraphs?.some((x) => x.translationLayoutVersion !== 1));
-      if (needsLayout && !this._layoutRequested) {
-        this._layoutRequested = true;
-        this.restoreTranslationLayout().then(() => this._autoGenerate({ afterRun }))
-          .catch((e) => DeepRead.log("restoring translation layout failed", String(e)));
-        return;
-      }
-      if (this._restoringLayout) return;
-      if (!this._continuationsRequested && this.data.hierarchicalData.some((p) => p.paragraphs?.some((x) => !x.continuationChecked))) {
-        this._continuationsRequested = true;
-        this.mergeContinuationTranslations().catch((e) => DeepRead.log("joining interrupted paragraphs failed", String(e)));
-      }
-
-      if (DeepRead.Modules.enabled(this, "questions") && !this.questions?.items?.length && !this._questionsRequested) {
-        this._questionsRequested = true;
-        const start = () => this.generateQuestions().catch((e) => DeepRead.log("questions failed", String(e)));
-        if (afterRun || this.explaining.size) {
-          // Let the explanations (roles, merged cards) land first; give up waiting after 3 minutes.
-          const begun = Date.now();
-          const wait = () => {
-            if (!this.hasResults) return;
-            if (this.explaining.size && Date.now() - begun < 180000) setTimeout(wait, 1500);
-            else start();
-          };
-          setTimeout(wait, 1500);
-        }
-        else start();
-      }
-    }
-
-    /** Paragraph cards as "blocks" for the questions prompts. */
-    blocks() {
-      const out = [];
-      for (const page of this.data?.hierarchicalData || []) {
-        for (const paragraph of page.paragraphs || []) {
-          if (!String(paragraph.paragraphType || "text").startsWith("text") && paragraph.paragraphType !== "list") continue;
-          const key = `p_${page.pageIndex}_${paragraph.paragraphIndex}`;
-          out.push({
-            key,
-            label: `p. ${page.pageIndex + 1} ¶${paragraph.paragraphIndex + 1}`,
-            summary: this.paragraphSummary({ ...paragraph, pageIndex: page.pageIndex }),
-            explanation: this.explanation(key),
-            role: this.paragraphRole(key),
-            text: paragraph.paragraphText || "",
-          });
-        }
-      }
-      return out;
-    }
-
-    _saveSoon(field) {
-      this._saveTimers = this._saveTimers || {};
-      clearTimeout(this._saveTimers[field]);
-      this._saveTimers[field] = setTimeout(() => {
-        DeepRead.Store.savePaper(this.key, this.item.id, { [field]: this[field] })
-          .catch((e) => DeepRead.log(`saving ${field} failed`, String(e)));
-      }, 400);
-    }
-
-    get generatingQuestions() {
-      return !!this._questionsBusy;
-    }
-
-    /** The five reading questions (the reader's own questions are kept). */
-    async generateQuestions() {
-      if (!this.hasResults || this._questionsBusy) return null;
-      if (!DeepRead.LLM.isConfigured()) throw Object.assign(new Error(DeepRead.t("error.noLLM")), { configError: true });
-      const controller = new AbortController();
-      this._questionsAbort = controller;
-      this._questionsBusy = true;
-      this._emit("questions");
-      try {
-        const items = await DeepRead.Questions.generate({
-          blocks: this.blocks(),
-          paperContext: this.paperContext(),
-          targetLang: DeepRead.prefs.language(),
-          signal: controller.signal,
-        });
-        const custom = (this.questions?.items || []).filter((q) => q.custom);
-        const at = Date.now();
-        this.questions = { items: [...items.map((q) => ({ ...q, at })), ...custom], at };
-        this._saveSoon("questions");
-        return this.questions;
-      }
-      finally {
-        this._questionsBusy = false;
-        this._emit("questions");
-      }
-    }
-
-    /** A question of the reader's own, answered from the paper's blocks. */
-    async askQuestion(question) {
-      const text = String(question || "").trim();
-      if (!text || !this.hasResults) return null;
-      if (!DeepRead.LLM.isConfigured()) throw Object.assign(new Error(DeepRead.t("error.noLLM")), { configError: true });
-      const item = { id: `u${Date.now().toString(36)}`, question: text, answer: "", keys: [], custom: true, pending: true, at: Date.now() };
-      this.questions = { items: [...(this.questions?.items || []), item], at: this.questions?.at || Date.now() };
-      this._emit("questions");
-      try {
-        const { answer, keys } = await DeepRead.Questions.ask(text, {
-          blocks: this.blocks(),
-          paperContext: this.paperContext(),
-          targetLang: DeepRead.prefs.language(),
-        });
-        Object.assign(item, { answer, keys });
-        return item;
-      }
-      catch (e) {
-        this.questions.items = this.questions.items.filter((q) => q !== item);
-        throw e;
-      }
-      finally {
-        delete item.pending;
-        this._saveSoon("questions");
-        this._emit("questions");
-      }
-    }
-
-    removeQuestion(id) {
-      if (!this.questions) return;
-      this.questions.items = this.questions.items.filter((q) => q.id !== id);
-      this._saveSoon("questions");
-      this._emit("questions");
-    }
-
-    /** Questions answered (in part) by a card's paragraphs. */
-    questionsForKey(key) {
-      const members = new Set(this.groupMembers(key));
-      return (this.questions?.items || []).filter((q) => (q.keys || []).some((k) => members.has(this.groupLead(k)) || members.has(k)));
-    }
-
-    questionLabel(q) {
-      const items = this.questions?.items || [];
-      if (!q.custom) return q.id.toUpperCase();
-      return `Q${items.filter((x) => !x.custom).length + items.filter((x) => x.custom).indexOf(q) + 1}`;
-    }
-
-    /** Position (page index + fraction) of a paragraph's top, or null. */
-    keyPosition(key) {
-      const found = this._paragraphByKey(key);
-      if (!found) return null;
-      const rect = found.paragraph.bbox;
-      const geom = rect && this.overlay._geometry?.(found.page.pageIndex);
-      const top = geom ? this.overlay._toPercent(geom, rect).top / 100 : 0.5;
-      return found.page.pageIndex + Math.max(0, Math.min(0.99, top));
-    }
-
-    /** A question counts as reached once the reader has read past all of its answer's paragraphs. */
-    questionReached(q) {
-      const positions = (q.keys || []).map((k) => this.keyPosition(k)).filter((p) => p !== null);
-      if (!positions.length) return false;
-      return (this.userState.readUpTo || 0) >= Math.max(...positions);
-    }
-
-    questionProgress() {
-      const items = (this.questions?.items || []).filter((q) => !q.pending);
-      return { reached: items.filter((q) => this.questionReached(q)).length, total: items.length };
-    }
-
-    get skimDepth() {
-      if (!DeepRead.Modules.enabled(this, "skim")) return "full";
-      const depth = this.userState.skimDepth || DeepRead.prefs.get("skim.depth") || "full";
-      return ["full", "key", "margin"].includes(depth) ? depth : "full";
     }
 
     get focusReading() {
@@ -781,122 +251,6 @@
       this._saveUserStateSoon();
       this.rail?.refresh();
       this._emit("reading-view");
-    }
-
-    setSkimDepth(depth) {
-      this.userState.skimDepth = depth;
-      this._saveUserStateSoon();
-      this._emit("skim");
-    }
-
-    /** { tier: Map(key → key|normal|minor), keyPoints: Set(point ids) }, cached until the results change. */
-    skimTiers() {
-      if (!this._skim) {
-        this._skim = DeepRead.Skim.tiers(this.data?.hierarchicalData || [], {
-          role: (key) => this.paragraphRole(key) || this.paragraphRole(this.groupLead(key)),
-        });
-      }
-      return this._skim;
-    }
-
-    /* ---------- AI explanations (card bodies) ---------- */
-
-    async restoreTranslationLayout() {
-      if (!this.hasResults || this._restoringLayout) return 0;
-      const data = this.data, controller = new AbortController();
-      this._layoutAbort = controller;
-      this._restoringLayout = true;
-      try {
-        const adapter = this.pdfAdapter(), pending = [], keys = [];
-        for (const page of data.hierarchicalData) {
-          if (controller.signal.aborted) return 0;
-          if (page.paragraphs.every((p) => p.translationLayoutVersion === 1)) continue;
-          let chars = [];
-          try { chars = (await adapter.pdfDocument.getPageData({ pageIndex: page.pageIndex })).chars.map((c, offset) => ({ ...c, offset })); }
-          catch (e) { DeepRead.log("layout source page unavailable", String(e)); }
-          for (const p of page.paragraphs) {
-            if (p.translationLayoutVersion === 1) continue;
-            const matched = DeepRead.Typography.match(chars, p.paragraphText);
-            const source = matched ? DeepRead.Pipeline.prototype._extractFormattedText(matched) : { text: p.paragraphText || "", charMapping: [] };
-            const layout = DeepRead.TranslationLayout.analyze(source.text, source.charMapping, chars, { type: p.paragraphType });
-            pending.push({ ...p, translationLayout: layout });
-            keys.push(`p_${page.pageIndex}_${p.paragraphIndex}`);
-          }
-        }
-        const completed = await DeepRead.TranslationLayout.complete(pending, {
-          request: (options) => DeepRead.LLM.complete(options), targetLang: DeepRead.prefs.language(), signal: controller.signal,
-        });
-        if (controller.signal.aborted || this.data !== data) return 0;
-        const changed = new Map(completed.map((p, i) => [keys[i], p]));
-        const hierarchicalData = data.hierarchicalData.map((page) => ({ ...page, paragraphs: page.paragraphs.map((p) => {
-          const updated = changed.get(`p_${page.pageIndex}_${p.paragraphIndex}`);
-          if (!updated) return p;
-          const layout = updated.translationLayout;
-          return { ...p, translationLayout: layout, translationLayoutVersion: !layout || DeepRead.TranslationLayout.ready(layout) ? 1 : 0,
-            ...(layout?.units?.length > 1 ? { continuation: null, continuationChecked: false } : {}) };
-        }) }));
-        await DeepRead.Store.savePaper(this.key, this.item.id, { hierarchical_data: hierarchicalData });
-        if (controller.signal.aborted || this.data !== data) return 0;
-        this.data = { ...data, hierarchicalData };
-        this._cardGroups = null;
-        this.overlay.setData(hierarchicalData);
-        this._emit("change");
-        return completed.filter((p) => DeepRead.TranslationLayout.ready(p.translationLayout)).length;
-      }
-      finally { this._restoringLayout = false; }
-    }
-
-    async mergeContinuationTranslations() {
-      if (!this.hasResults || !DeepRead.LLM.isConfigured() || this._joiningContinuations) return 0;
-      const data = this.data, controller = new AbortController();
-      this._continuationAbort = controller;
-      this._joiningContinuations = true;
-      try {
-        const paragraphs = data.hierarchicalData.flatMap((page) => (page.paragraphs || []).map((p) => ({
-          ...p, page_idx: page.pageIndex, paragraph_idx: p.paragraphIndex, paragraph_type: p.paragraphType, paragraph_text: p.paragraphText,
-        })));
-        // Old caches omit character mappings. Recover source emphasis locally for
-        // candidate pages before asking for a joint translation.
-        const units = DeepRead.Continuations.candidates(paragraphs, { visuals: data.contentList });
-        if (units.length && this.view && DeepRead.Typography) {
-          const adapter = this.pdfAdapter(), pages = new Map();
-          for (const p of units.flatMap((u) => u.parts)) {
-            if (controller.signal.aborted) return 0;
-            try {
-              if (!pages.has(p.page_idx)) {
-                const page = await adapter.pdfDocument.getPageData({ pageIndex: p.page_idx });
-                pages.set(p.page_idx, (page.chars || []).map((c, offset) => ({ ...c, offset })));
-              }
-              const chars = pages.get(p.page_idx), matched = DeepRead.Typography.match(chars, p.paragraph_text);
-              if (matched) {
-                const formatted = DeepRead.Pipeline.prototype._extractFormattedText(matched);
-                p.sourceStyledText = DeepRead.Typography.styledSentence(formatted, chars);
-                p.typography = DeepRead.Typography.metrics(matched) || p.typography;
-              }
-            }
-            catch (e) { DeepRead.log("source styles unavailable for continuation", String(e)); }
-          }
-        }
-        const result = await DeepRead.Continuations.reconcile(paragraphs, {
-          complete: (options) => DeepRead.LLM.complete(options), targetLang: DeepRead.prefs.language(), signal: controller.signal,
-          visuals: data.contentList,
-        });
-        if (controller.signal.aborted || this.data !== data) return 0;
-        const byKey = new Map(result.paragraphs.map((p) => [`p_${p.page_idx}_${p.paragraph_idx}`, p]));
-        const hierarchicalData = data.hierarchicalData.map((page) => ({ ...page, paragraphs: page.paragraphs.map((p) => {
-          const updated = byKey.get(`p_${page.pageIndex}_${p.paragraphIndex}`);
-          return { ...p, typography: updated.typography || p.typography, continuation: updated.continuation || null, continuationChecked: updated.continuationChecked };
-        }) }));
-        // Commit only if the user is still looking at these results (clear/rerun cancels).
-        await DeepRead.Store.savePaper(this.key, this.item.id, { hierarchical_data: hierarchicalData });
-        if (controller.signal.aborted || this.data !== data) return 0;
-        this.data = { ...data, hierarchicalData };
-        this._cardGroups = null;
-        this.overlay.setData(hierarchicalData);
-        this._emit("change");
-        return result.count;
-      }
-      finally { this._joiningContinuations = false; }
     }
 
     continuationFor(paragraph) {
@@ -973,49 +327,9 @@
       this._emit("explanations");
     }
 
-    /** Store explanations from the explainer: Map(lead → text), roles, groups (lead → keys), titles. */
-    _storeExplanations(map, roles, extra = {}) {
-      this._cardGroups = null;
-      const at = Date.now();
-      let count = 0;
-      for (const [lead, text] of map) {
-        const members = extra.groups?.get(lead) || [lead];
-        // Leaving an old merged card: its other members fall back to their own cards.
-        for (const key of members) {
-          const old = this.explanations[key];
-          if (old?.members) for (const k of old.members) if (!members.includes(k) && this.explanations[k]?.lead === key) delete this.explanations[k];
-        }
-        const entry = { text, role: roles?.get(lead) || "", at };
-        if (members.length > 1) {
-          entry.members = [...members];
-          const title = extra.titles?.get(lead);
-          if (title) entry.title = title;
-        }
-        this.explanations[lead] = entry;
-        for (const key of members.slice(1)) this.explanations[key] = { lead, role: roles?.get(key) || entry.role, at };
-        for (const key of members) this.explaining.delete(key);
-        count += members.length;
-      }
-      return count;
-    }
-
     /** The paragraph's role in the argument (background / gap / prior / contribution / method / result / limitation). */
     paragraphRole(key) {
       return this.explanations?.[key]?.role || "";
-    }
-
-    isExplaining(key) {
-      return this.explaining.has(key);
-    }
-
-    /** Title + abstract, given to the explainer as context. */
-    paperContext() {
-      const item = this.parentItem;
-      if (!item?.isRegularItem?.()) return "";
-      return [
-        item.getField("title") ? `Title: ${item.getField("title")}` : "",
-        item.getField("abstractNote") ? `Abstract: ${String(item.getField("abstractNote")).slice(0, 2000)}` : "",
-      ].filter(Boolean).join("\n");
     }
 
     _paragraphByKey(key) {
@@ -1026,95 +340,6 @@
       return paragraph ? { page, paragraph } : null;
     }
 
-    /** Paragraphs that can have an explanation but don't yet. */
-    missingExplanations() {
-      const keys = [];
-      for (const page of this.data?.hierarchicalData || []) {
-        for (const paragraph of page.paragraphs || []) {
-          const key = DeepRead.Explainer.key(page.pageIndex, paragraph.paragraphIndex);
-          if (DeepRead.Explainer.eligible(paragraph) && !this.explanation(this.groupLead(key)) && !this.explaining.has(key)) keys.push(key);
-        }
-      }
-      return keys;
-    }
-
-    /** Generate missing explanations for the whole paper (or `only` those keys), page by page. */
-    async explainAll({ only } = {}) {
-      if (!this.hasResults || !DeepRead.LLM.isConfigured()) return 0;
-      const keys = only ? [...only].filter((k) => !this.explaining.has(k)) : this.missingExplanations();
-      if (!keys.length) return 0;
-      const controller = this._explainAbort && !this._explainAbort.signal.aborted ? this._explainAbort : new AbortController();
-      this._explainAbort = controller;
-      for (const key of keys) this.explaining.add(key);
-      this._emit("explanations");
-      let count = 0;
-      try {
-        await DeepRead.Explainer.explainPages(this.data.hierarchicalData, {
-          targetLang: DeepRead.prefs.language(),
-          paperContext: this.paperContext(),
-          only: new Set(keys),
-          group: DeepRead.prefs.get("cards.groupParagraphs") !== false,
-          signal: controller.signal,
-          onPage: (_pageIndex, map, roles, extra) => {
-            count += this._storeExplanations(map, roles, extra);
-            this._saveExplanationsSoon();
-            this._emit("explanations");
-          },
-        });
-      }
-      finally {
-        for (const key of keys) this.explaining.delete(key);
-        this._emit("explanations");
-      }
-      return count;
-    }
-
-    /** (Re)generate one card's explanation: a merged card is explained again as a group. */
-    async explainParagraph(key) {
-      key = this.groupLead(key);
-      const members = this.groupMembers(key);
-      if (members.length > 1) {
-        if (members.some((k) => this.explaining.has(k))) return null;
-        if (!DeepRead.LLM.isConfigured()) throw Object.assign(new Error(DeepRead.t("error.noLLM")), { configError: true });
-        await this.explainAll({ only: members });
-        return this.explanation(this.groupLead(key));
-      }
-      const found = this._paragraphByKey(key);
-      if (!found || this.explaining.has(key)) return null;
-      if (!DeepRead.LLM.isConfigured()) throw Object.assign(new Error(DeepRead.t("error.noLLM")), { configError: true });
-      const { page, paragraph } = found;
-      const index = page.paragraphs.indexOf(paragraph);
-      const neighbors = page.paragraphs.slice(Math.max(0, index - 2), index).map((p) => p.paragraphText || "").filter(Boolean);
-      this.explaining.add(key);
-      this._emit("explanations");
-      try {
-        const { text, role } = await DeepRead.Explainer.explainOne(paragraph, {
-          pageIndex: page.pageIndex,
-          targetLang: DeepRead.prefs.language(),
-          paperContext: this.paperContext(),
-          neighbors,
-          withRole: true,
-        });
-        if (text) {
-          this.explanations[key] = { text, role: role || this.explanations[key]?.role || "", at: Date.now() };
-          this._saveExplanationsSoon();
-        }
-        return text;
-      }
-      finally {
-        this.explaining.delete(key);
-        this._emit("explanations");
-      }
-    }
-
-    _saveExplanationsSoon() {
-      clearTimeout(this._saveExplanationsTimer);
-      this._saveExplanationsTimer = setTimeout(() => {
-        DeepRead.Store.savePaper(this.key, this.item.id, { explanations: this.explanations })
-          .catch((e) => DeepRead.log("saving explanations failed", String(e)));
-      }, 800);
-    }
-
     /* ---------- user state ---------- */
 
     setReadingGoal(kind, text = this.userState.readingGoal?.text || "", { notify = true } = {}) {
@@ -1123,11 +348,6 @@
       this._saveUserStateSoon();
       if (changedKind) { this._automaticHighlights = null; this.overlay.renderAllPages(); }
       if (notify) this._emit("reading");
-    }
-
-    readingTargets() {
-      return DeepRead.Reading.targets(this.userState.readingGoal?.kind,
-        DeepRead.Structure.sections(this.data?.contentList), this.figures());
     }
 
     needsReview(key) { return !!this.userState.readingIssues?.[key]; }
@@ -1164,59 +384,6 @@
       this.userState.unmappedReadingIssues = (this.userState.unmappedReadingIssues || []).filter((issue) => issue.id !== id);
       this._saveUserStateSoon();
       this._emit("review");
-    }
-
-    openReadingTarget(target) {
-      if (target.kind === "section") {
-        if (this.structureBar?.app) this.structureBar._goTo(target.section);
-        else this.reader.navigate({ pageIndex: Math.floor(target.section.start) });
-      }
-      else if (target.kind === "figure") {
-        const f = target.figure, rect = this.overlay.permilleRect(f.pageIndex, f.bbox);
-        this.reader.navigate(rect ? { position: { pageIndex: f.pageIndex, rects: [rect] } } : { pageIndex: f.pageIndex });
-      }
-    }
-
-    figureNote(id) { return this.userState.figureNotes?.[id] || null; }
-
-    setFigureNote(figure, fields) {
-      const note = { label: DeepRead.Rail.figureLabel(figure), caption: figure.caption || "", pageIndex: figure.pageIndex };
-      for (const field of DeepRead.Reading.FIELDS) note[field.key] = String(fields[field.key] || "").trim().slice(0, 6000);
-      const notes = { ...(this.userState.figureNotes || {}) };
-      if (DeepRead.Reading.FIELDS.some((f) => note[f.key])) notes[figure.id] = note;
-      else delete notes[figure.id];
-      this.userState.figureNotes = notes;
-      this._saveUserStateSoon();
-      this._emit("figure-notes");
-    }
-
-    readingRecord() {
-      const tr = DeepRead.bilingual;
-      const title = this.parentItem?.getField?.("title") || tr("阅读记录", "Reading record");
-      const lines = [`# ${title}`];
-      const g = this.userState.readingGoal || {}, goal = DeepRead.Reading.goal(g.kind);
-      if (goal || g.text) lines.push(`\n## ${tr("阅读目标", "Reading goal")}`, goal ? tr(goal.zh, goal.en) : "", g.text || "");
-      for (const note of Object.values(this.userState.figureNotes || {})) {
-        lines.push(`\n## ${note.label} · p.${note.pageIndex + 1}`, note.caption);
-        for (const f of DeepRead.Reading.FIELDS) if (note[f.key]) lines.push(`\n${tr(f.zh, f.en)}`, note[f.key]);
-      }
-      for (const answer of Object.values(this.userState.recallAnswers || {})) if (answer.text) lines.push(`\n## ${answer.question}`, answer.text);
-      for (const [key, note] of Object.entries(this.userState.notes || {})) if (note.text) lines.push(`\n## ${this.groupLabel(key)}`, note.text);
-      for (const note of this.userState.unmappedNotes || []) lines.push(`\n## ${tr("待重新定位的笔记", "Note awaiting source alignment")}`, note.quote || note.originalKey, note.text);
-      for (const issue of this.readingIssuesList()) lines.push(`\n## ${tr("待弄懂", "To revisit")} · ${issue.missing ? issue.originalKey : `p.${issue.pageIndex + 1} ¶${issue.paragraphIndex + 1}`}`, issue.summary, issue.quote);
-      for (const issue of this.userState.unmappedReadingIssues || []) lines.push(`\n## ${tr("待重新定位的疑点", "Question awaiting source alignment")}`, issue.summary, issue.quote || issue.originalKey);
-      return lines.filter((s) => s !== undefined).join("\n\n");
-    }
-
-    async saveReadingNote() {
-      const note = new Zotero.Item("note"), parent = this.parentItem;
-      note.libraryID = this.item.libraryID;
-      if (parent && parent.id !== this.item.id) note.parentID = parent.id;
-      // User-authored text stays literal when saved, including HTML-like research notation.
-      const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-      note.setNote(`<div>${this.readingRecord().split("\n\n").map((s) => `<p>${escape(s).replace(/\n/g, "<br>")}</p>`).join("")}</div>`);
-      await note.saveTx();
-      return note;
     }
 
     get highlightDensity() {
@@ -1263,85 +430,8 @@
       return edit?.summary ?? paragraph.paragraphSummary ?? "";
     }
 
-    setParagraphSummary(paragraph, summary) {
-      const key = DeepRead.Session.paragraphKey(paragraph);
-      const edits = { ...(this.userState.edits || {}) };
-      if (!summary || summary === paragraph.paragraphSummary) delete edits[key];
-      else edits[key] = { ...(edits[key] || {}), summary };
-      this.userState.edits = edits;
-      this._saveUserStateSoon();
-    }
-
-    isCardHidden(key) {
-      return !!this.userState.hidden?.[key];
-    }
-
-    get hiddenCardCount() {
-      return Object.keys(this.userState.hidden || {}).length;
-    }
-
-    setCardHidden(key, hidden) {
-      const map = { ...(this.userState.hidden || {}) };
-      if (hidden) map[key] = true;
-      else delete map[key];
-      this.userState.hidden = map;
-      this._saveUserStateSoon();
-      this.rail?.refresh();
-    }
-
-    showHiddenCards() {
-      this.userState.hidden = {};
-      this._saveUserStateSoon();
-      this.rail?.refresh();
-    }
-
-    /* ---------- the reader's own understanding ---------- */
-
     paragraphNote(key) {
       return this.userState.notes?.[key]?.text || "";
-    }
-
-    setParagraphNote(key, text) {
-      const notes = { ...(this.userState.notes || {}) };
-      const value = String(text || "").trim();
-      if (value) notes[key] = { text: value, updatedAt: new Date().toISOString() };
-      else delete notes[key];
-      this.userState.notes = notes;
-      this._saveUserStateSoon();
-      this.rail?.refresh();
-      this._emit("notes", { key });
-    }
-
-    /** Paragraph (as "p_<page>_<index>") whose text best overlaps the given rects, or "". */
-    paragraphKeyForRects(pageIndex, rects) {
-      const page = (this.data?.hierarchicalData || []).find((p) => p.pageIndex === pageIndex);
-      if (!page || !Array.isArray(rects) || !rects.length) return "";
-      const area = (r) => Math.max(0, r[2] - r[0]) * Math.max(0, r[3] - r[1]);
-      const inter = (a, b) => area([Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])]);
-      let best = "";
-      let bestScore = 0;
-      for (const paragraph of page.paragraphs || []) {
-        let score = 0;
-        for (const r of rects) for (const pr of paragraph.rects || []) score += inter(r, pr);
-        if (score > bestScore) {
-          bestScore = score;
-          best = `p_${pageIndex}_${paragraph.paragraphIndex}`;
-        }
-      }
-      return best;
-    }
-
-    /** [{ key, pageIndex, summary, note }] for every paragraph with a note, in reading order. */
-    paragraphNotesList() {
-      const out = [];
-      for (const page of this.data?.hierarchicalData || []) {
-        for (const paragraph of page.paragraphs || []) {
-          const key = `p_${page.pageIndex}_${paragraph.paragraphIndex}`;
-          const note = this.paragraphNote(key);
-          if (note) out.push({ key, pageIndex: page.pageIndex, summary: this.paragraphSummary({ ...paragraph, pageIndex: page.pageIndex }), note });
-        }
-      }
-      return out;
     }
 
     pointLevel(point) {
@@ -1355,114 +445,6 @@
         this._suggestedHighlights = DeepRead.Highlights?.defaults(data, (key) => this.paragraphRole(key)) || new Set();
       }
       return this._suggestedHighlights.has(point.id) ? 2 : 1;
-    }
-
-    /** Highlighter colours ("#rrggbb"): level 2 is the first colour, level 3 the second, … */
-    highlightColors() {
-      return DeepRead.prefs.highlightColors?.() || ["#3b82f6", "#ef4444"];
-    }
-
-    /** Colour of a point level, or "" for level 1 (not highlighted). Levels beyond the list use the last colour. */
-    levelColor(level) {
-      if (!(level >= 2)) return "";
-      const colors = this.highlightColors();
-      return colors[Math.min(level - 2, colors.length - 1)];
-    }
-
-    /** One click on a key point: next highlighter colour, and after the last one back to none. */
-    nextPointLevel(point) {
-      const level = this.pointLevel(point);
-      return level >= this.highlightColors().length + 1 ? 1 : level + 1;
-    }
-
-    setPointImportance(pointId, level) {
-      this.userState.pointImportance = { ...(this.userState.pointImportance || {}), [pointId]: level };
-      this.overlay.renderAllPages();
-      this.rail?.refresh();
-      this._saveUserStateSoon();
-    }
-
-    /* ---------- navigation ---------- */
-
-    _allParagraphs() {
-      const out = [];
-      for (const page of this.data?.hierarchicalData || []) {
-        for (const paragraph of page.paragraphs || []) {
-          out.push({ ...paragraph, pageIndex: page.pageIndex });
-        }
-      }
-      return out;
-    }
-
-    findParagraphByMinerUid(uid) {
-      if (uid === undefined || uid === null) return null;
-      return this._allParagraphs().find((p) => String(p.minerUid) === String(uid)) || null;
-    }
-
-    _blockByID(blockId) {
-      for (const section of this.data?.blockMapping || []) {
-        for (const block of section.blocks || []) {
-          if (String(block.block_id) === String(blockId)) return block;
-        }
-      }
-      return null;
-    }
-
-    _titleBlock(titleBlockId) {
-      return (this.data?.blockMapping || []).find((s) => String(s.title_block_id) === String(titleBlockId)) || null;
-    }
-
-    async navigateToParagraph(paragraph) {
-      if (!paragraph) return false;
-      const rects = paragraph.rects?.length ? paragraph.rects : null;
-      const position = rects
-        ? { pageIndex: paragraph.pageIndex, rects: [DeepRead.Overlay.unionRect(rects)] }
-        : { pageIndex: paragraph.pageIndex ?? paragraph.page_idx ?? 0, rects: [[0, 0, 1, 1]] };
-      await this.reader.navigate({ position });
-      if (rects) this.overlay.flash(paragraph);
-      return true;
-    }
-
-    /** Jump to a paragraph block ("p. 3 ¶2" in the chat) and open its card. */
-    async openBlock(pageIndex, paragraphIndex) {
-      const paragraph = (this.overlay.pages.get(pageIndex) || []).find((p) => p.paragraphIndex === paragraphIndex);
-      if (!paragraph) return this.reader.navigate({ pageIndex });
-      await this.navigateToParagraph(paragraph);
-      this.overlay.openParagraph(paragraph);
-      return true;
-    }
-
-    async navigateToBlockIds(blockIds) {
-      for (const id of blockIds || []) {
-        const block = this._blockByID(id);
-        const paragraph = block && this.findParagraphByMinerUid(block.minerUid);
-        if (paragraph) return this.navigateToParagraph(paragraph);
-        if (block?.page_idx !== undefined) {
-          await this.reader.navigate({ pageIndex: block.page_idx });
-          return true;
-        }
-      }
-      return false;
-    }
-
-    async navigateToTitleBlock(titleBlockId) {
-      const title = this._titleBlock(titleBlockId);
-      const paragraph = title && this.findParagraphByMinerUid(title.minerUid);
-      if (paragraph) return this.navigateToParagraph(paragraph);
-      if (title?.page_idx !== undefined) {
-        await this.reader.navigate({ pageIndex: title.page_idx });
-        return true;
-      }
-      return false;
-    }
-
-    /* ---------- AI chat bridge ---------- */
-
-    askAI({ text, pageIndex, block }) {
-      const quote = String(text || "").trim();
-      if (quote) this.pendingQuotes.push({ text: quote.slice(0, 8000), pageIndex, block });
-      this._emit("ask");
-      DeepRead.Panes.reveal(this.reader, "chat");
     }
 
     /**
