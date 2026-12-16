@@ -45,14 +45,27 @@
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-apikey" control="deepread-pref-llm-apikey"/>
 				<html:input id="deepread-pref-llm-apikey" type="password" class="deepread-pref-input" autocomplete="off" preference="extensions.zotero.deepread.llm.apiKey"/>
+				<button class="deepread-secret-toggle" data-target="deepread-pref-llm-apikey" data-l10n-id="deepread-pref-show"/>
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-model" control="deepread-pref-llm-model"/>
-				<html:input id="deepread-pref-llm-model" type="text" class="deepread-pref-input" preference="extensions.zotero.deepread.llm.model"/>
+				<html:input id="deepread-pref-llm-model" type="text" class="deepread-pref-input"/>
+				<button id="deepread-pref-model-add" data-l10n-id="deepread-pref-model-add"/>
 				<button id="deepread-pref-model-fetch" data-l10n-id="deepread-pref-model-fetch"/>
+				<button id="deepread-pref-model-toggle" hidden="true"/>
 			</hbox>
-			<html:div id="deepread-pref-model-list" role="group" aria-labelledby="deepread-pref-model-status" hidden="true"/>
-			<html:div id="deepread-pref-model-status" class="deepread-pref-hint" role="status"/>
+			<html:div class="deepread-pref-hint deepread-pref-model-offset" data-l10n-id="deepread-pref-model-hint"/>
+			<html:div id="deepread-pref-model-picker" class="deepread-pref-model-offset deepread-model-picker" hidden="true">
+				<hbox id="deepread-pref-model-tools" align="center" class="deepread-pref-row deepread-model-picker-bar">
+					<html:input id="deepread-pref-model-filter" type="search" class="deepread-pref-input" data-l10n-id="deepread-pref-model-filter"/>
+					<button id="deepread-pref-model-all" data-l10n-id="deepread-pref-model-all"/>
+					<button id="deepread-pref-model-none" data-l10n-id="deepread-pref-model-none"/>
+					<button id="deepread-pref-model-done" data-l10n-id="deepread-pref-model-done"/>
+				</hbox>
+				<html:div id="deepread-pref-model-list" role="group" data-l10n-id="deepread-pref-model-list"/>
+			</html:div>
+			<html:div id="deepread-pref-model-status" class="deepread-pref-hint deepread-pref-model-offset" role="status"/>
+			<html:div id="deepread-pref-model-settings" class="deepread-pref-model-offset" role="group" data-l10n-id="deepread-pref-model-settings" hidden="true"/>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-jsonmode" control="deepread-pref-llm-jsonmode"/>
 				<menulist id="deepread-pref-llm-jsonmode" native="true" preference="extensions.zotero.deepread.llm.jsonMode">
@@ -126,6 +139,7 @@
 				<hbox align="center" class="deepread-pref-row">
 					<label value="AI Studio Token" control="deepread-pref-paddle-token"/>
 					<html:input id="deepread-pref-paddle-token" type="password" autocomplete="off" class="deepread-pref-input" preference="extensions.zotero.deepread.parser.paddleToken"/>
+					<button class="deepread-secret-toggle" data-target="deepread-pref-paddle-token" data-l10n-id="deepread-pref-show"/>
 				</hbox>
 				<hbox align="center" class="deepread-pref-row">
 					<label data-l10n-id="deepread-pref-llm-model" control="deepread-pref-paddle-model"/>
@@ -150,6 +164,7 @@
 				<hbox align="center" class="deepread-pref-row">
 					<label data-l10n-id="deepread-pref-parser-token" control="deepread-pref-parser-mineru-token"/>
 					<html:input id="deepread-pref-parser-mineru-token" type="password" class="deepread-pref-input" autocomplete="off" preference="extensions.zotero.deepread.parser.mineruToken"/>
+					<button class="deepread-secret-toggle" data-target="deepread-pref-parser-mineru-token" data-l10n-id="deepread-pref-show"/>
 				</hbox>
 				<hbox align="center" class="deepread-pref-row">
 					<label data-l10n-id="deepread-pref-parser-mineru-model" control="deepread-pref-parser-mineru-model"/>
@@ -178,6 +193,7 @@
 				<hbox align="center" class="deepread-pref-row">
 					<label data-l10n-id="deepread-pref-parser-selfhost-token" control="deepread-pref-parser-selfhost-token"/>
 					<html:input id="deepread-pref-parser-selfhost-token" type="password" class="deepread-pref-input" autocomplete="off" preference="extensions.zotero.deepread.parser.selfHostToken"/>
+					<button class="deepread-secret-toggle" data-target="deepread-pref-parser-selfhost-token" data-l10n-id="deepread-pref-show"/>
 				</hbox>
 				<hbox align="center" class="deepread-pref-row">
 					<label data-l10n-id="deepread-pref-parser-selfhost-backend" control="deepread-pref-parser-selfhost-backend"/>
@@ -228,13 +244,28 @@
 					</menupopup>
 				</menulist>
 			</hbox>
+			<checkbox id="deepread-pref-prefetch-next" preference="extensions.zotero.deepread.reading.prefetchNext" data-l10n-id="deepread-pref-prefetch-next"/>
+			<html:div class="deepread-pref-hint deepread-pref-indent" data-l10n-id="deepread-pref-prefetch-hint"/>
 		</groupbox>
 
 		<groupbox aria-labelledby="deepread-cache-title">
 			<label><html:h2 id="deepread-cache-title" data-l10n-id="deepread-cache-title"/></label>
+			<checkbox id="deepread-cache-share" preference="extensions.zotero.deepread.cache.shareByFingerprint" data-l10n-id="deepread-cache-share"/>
 			<checkbox id="deepread-cache-separate" preference="extensions.zotero.deepread.cache.separateModels" data-l10n-id="deepread-cache-separate"/>
 			<checkbox id="deepread-cache-backup" preference="extensions.zotero.deepread.cache.backupOnRetranslate" data-l10n-id="deepread-cache-backup"/>
 			<html:div class="deepread-pref-hint" data-l10n-id="deepread-cache-hint"/>
+			<html:div id="deepread-cache-stats" class="deepread-cache-stats" role="status"/>
+			<html:div class="deepread-pref-row deepread-pref-buttons deepread-cache-actions">
+				<button id="deepread-cache-refresh" data-l10n-id="deepread-cache-refresh"/>
+				<button id="deepread-cache-prune" data-l10n-id="deepread-cache-prune"/>
+				<button id="deepread-cache-clear-trans" data-l10n-id="deepread-cache-clear-trans"/>
+				<button id="deepread-cache-clear-all" data-l10n-id="deepread-cache-clear-all"/>
+			</html:div>
+			<html:div class="deepread-pref-row deepread-pref-buttons deepread-cache-actions">
+				<button id="deepread-cache-export" data-l10n-id="deepread-cache-export"/>
+				<button id="deepread-cache-import" data-l10n-id="deepread-cache-import"/>
+				<html:span id="deepread-cache-action-status" class="deepread-pref-hint" role="status"/>
+			</html:div>
 		</groupbox>
 
 		<!-- Privacy -->

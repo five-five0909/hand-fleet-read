@@ -254,6 +254,33 @@ test("low translation effort falls back once on an incompatible reasoning endpoi
   assert.equal(requests[0].body.temperature,.5);
 });
 
+test("a chosen reasoning level applies to any model; auto keeps the task default for prefixed ids", async () => {
+  const options = { messages: msgs, reasoningEffort: "low" };
+  reset("normal", { model: "custom", reasoningEffort: "high" });
+  await LLM.complete(options);
+  assert.equal(requests[0].body.reasoning_effort, "high");
+  reset("normal", { model: "test-german/gpt-6.1-terra" });
+  await LLM.complete(options);
+  assert.equal(requests[0].body.reasoning_effort, "low");
+  // A rejected level is remembered per level, so another one is still tried.
+  reset("reasoning400", { model: "other", reasoningEffort: "xhigh" });
+  await LLM.complete({ messages: msgs });
+  assert.equal(requests[1].body.reasoning_effort, undefined);
+  setConfig({ model: "other", reasoningEffort: "medium" });
+  await LLM.complete({ messages: msgs });
+  assert.equal(requests[2].body.reasoning_effort, "medium");
+});
+
+test("context window sizes translation batches and reads as a short label", () => {
+  const units = (c) => LLM.batchLimits(c).units;
+  assert.equal(units({}), 6);
+  assert.equal(units({ detectedContext: 8192 }), 3);
+  assert.equal(units({ detectedContext: 1000000 }), 6);
+  assert.equal(units({ contextWindow: 200000 }), 10);
+  assert.equal(units({ contextWindow: 1000000 }), 14);
+  assert.deepEqual([8192, 128000, 200000, 1048576, 1100000].map(LLM.formatTokens), ["8K", "128K", "200K", "1M", "1.1M"]);
+});
+
 test("429 with Retry-After 0 twice then success", async () => {
   reset("429x2");
   const r = await LLM.complete({ messages: msgs });

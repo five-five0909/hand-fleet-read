@@ -7,6 +7,9 @@ DeepRead.LLM = (function () {
   // Session cache of downgraded json modes, keyed by "baseURL\nmodel".
   const modeCache = new Map();
   const unsupportedEffort = new Set();
+  const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
+  // OpenAI reasoning families, with or without a gateway prefix such as "vendor/gpt-6-luna".
+  const REASONING_MODEL = /(?:^|\/)(?:gpt-[56](?:[-.]|$)|o[134](?:[-.]|$))/i;
   const unsupportedSubmission = new Set();
 
   function cfgOf(config) {
@@ -137,7 +140,7 @@ DeepRead.LLM = (function () {
       }
       // Named submission and JSON response formatting are alternative transports.
       const rf = terminalTool && payload.tool_choice ? undefined : formatFor(mode, responseFormat);
-      if (unsupportedEffort.has(modelKey)) delete payload.reasoning_effort;
+      if (unsupportedEffort.has(`${modelKey}\n${payload.reasoning_effort}`)) delete payload.reasoning_effort;
       if (rf) payload.response_format = rf;
 
       const controller = new AbortController();
@@ -195,7 +198,8 @@ DeepRead.LLM = (function () {
       }
       if ((status === 400 || status === 422) && payload.reasoning_effort &&
           /reasoning[ _-]?effort/i.test(failure.body || "")) {
-        unsupportedEffort.add(modelKey);
+        unsupportedEffort.add(`${modelKey}\n${payload.reasoning_effort}`);
+        DeepRead.log(`LLM reasoning_effort=${payload.reasoning_effort} rejected by ${config.model}; omitted`);
         continue;
       }
       if (terminalTool && payload.tool_choice && (status === 400 || status === 422)) {
@@ -246,9 +250,9 @@ DeepRead.LLM = (function () {
       body.tools = tools;
       if (toolChoice) body.tool_choice = toolChoice;
     }
-    if (reasoningEffort && /^(?:gpt-(?:5|6)(?:[-.]|$)|o[134](?:[-.]|$))/i.test(config.model)) {
-      body.reasoning_effort = reasoningEffort;
-    }
+    // A level chosen for this model wins; "auto" keeps each task's own default.
+    if (EFFORTS.includes(config.reasoningEffort)) body.reasoning_effort = config.reasoningEffort;
+    else if (reasoningEffort && REASONING_MODEL.test(config.model)) body.reasoning_effort = reasoningEffort;
     return body;
   }
 
@@ -381,7 +385,46 @@ DeepRead.LLM = (function () {
     });
   }
 
+  /** Context window advertised by a /models row, in tokens (0 when the server says nothing). */
+  function contextOf(row) {
+    for (const v of [row?.context_length, row?.context_window, row?.max_context_length,
+      row?.context_size, row?.max_input_tokens, row?.top_provider?.context_length]) {
+      if (Number.isFinite(Number(v)) && Number(v) > 0) return Math.floor(Number(v));
+    }
+    return 0;
+  }
+
+  const CONTEXT_CHOICES = [8192, 32768, 128000, 200000, 400000, 1000000];
+
+  /** 128000 -> "128K", 1048576 -> "1M". */
+  function formatTokens(n) {
+    if (!(n > 0)) return "";
+    if (n >= 1000000) return `${Math.round(n / 100000) / 10}M`;
+    return n >= 1000 ? `${Math.round(n / (n % 1000 ? 1024 : 1000))}K` : String(n);
+  }
+
+  function effortLabel(effort) {
+    const [zh, en] = {
+      none: ["关闭", "Off"], minimal: ["极低", "Minimal"], low: ["低", "Low"],
+      medium: ["中", "Medium"], high: ["高", "High"], xhigh: ["极高", "Extra high"],
+    }[effort] || ["自动", "Auto"];
+    return DeepRead.bilingual(zh, en);
+  }
+
+  /** How much text one translation request carries, for a given context window. */
+  function batchLimits({ contextWindow = 0, detectedContext = 0 } = {}) {
+    const small = (n) => n > 0 && n < 16000;
+    if (small(contextWindow) || (!contextWindow && small(detectedContext))) return { units: 3, chars: 1800 };
+    if (contextWindow >= 400000) return { units: 14, chars: 9000 };
+    if (contextWindow >= 100000) return { units: 10, chars: 6000 };
+    return { units: 6, chars: 3600 };
+  }
+
   async function listModels(config) {
+    return (await modelCatalog(config)).map((m) => m.id);
+  }
+
+  async function modelCatalog(config) {
     const c = cfgOf(config);
     if (!/^https?:\/\//i.test(c.baseURL)) throw new Error("Base URL: https://…/v1");
     const ctrl = new AbortController();
@@ -393,10 +436,13 @@ DeepRead.LLM = (function () {
       if (!response.ok) throw new Error("HTTP " + response.status);
       const body = await response.json();
       const rows = Array.isArray(body) ? body : body.data;
-      const ids = (Array.isArray(rows) ? rows : []).map(row => typeof row === "string" ? row : row?.id)
-        .filter(id => typeof id === "string" && id.trim());
-      if (!ids.length) throw new Error("GET /models: no model IDs");
-      return [...new Set(ids)].sort();
+      const models = new Map();
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const id = typeof row === "string" ? row : row?.id;
+        if (typeof id === "string" && id.trim()) models.set(id, contextOf(row));
+      }
+      if (!models.size) throw new Error("GET /models: no model IDs");
+      return [...models.keys()].sort().map(id => ({ id, context: models.get(id) }));
     } finally {
       clearTimeout(timeout);
     }
@@ -406,21 +452,27 @@ DeepRead.LLM = (function () {
     try {
       const c = cfgOf(config);
       if (!isConfigured(c)) return { ok: false, message: "Base URL and model are required" };
+      const effortKey = `${c.baseURL}\n${c.model}\n${c.reasoningEffort}`;
+      unsupportedEffort.delete(effortKey);
       const t0 = Date.now();
       const res = await complete({
         config: c,
         messages: [{ role: "user", content: "Reply with OK" }],
-        maxTokens: 8,
+        // Reasoning tokens count against max_tokens, so leave it open when a level is set.
+        maxTokens: c.reasoningEffort ? undefined : 8,
         temperature: 0,
         timeoutMs: 30000,
       });
       const ms = Date.now() - t0;
-      return { ok: true, message: `OK: ${c.model} (${ms} ms)${res.content ? ` - ${res.content.slice(0, 40)}` : ""}` };
+      const effort = !c.reasoningEffort ? ""
+        : unsupportedEffort.has(effortKey) ? ` - reasoning_effort=${c.reasoningEffort} not supported, omitted`
+          : ` - reasoning_effort=${c.reasoningEffort}`;
+      return { ok: true, message: `OK: ${c.model} (${ms} ms)${effort}${res.content ? ` - ${res.content.slice(0, 40)}` : ""}` };
     }
     catch (e) {
       return { ok: false, message: (e && e.message) || String(e) };
     }
   }
 
-  return { complete, stream, testConnection, listModels, isConfigured, _modeCache: modeCache };
+  return { complete, stream, testConnection, listModels, modelCatalog, batchLimits, isConfigured, EFFORTS, CONTEXT_CHOICES, formatTokens, effortLabel, _modeCache: modeCache };
 })();

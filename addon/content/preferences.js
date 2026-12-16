@@ -4,6 +4,8 @@
  */
 (function () {
   var PREFIX = "extensions.zotero.deepread.";
+  var HTML_NS = "http://www.w3.org/1999/xhtml";
+  var XUL_NS = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
   var PRESETS = {
     deepseek: ["https://api.deepseek.com/v1", "deepseek-chat"],
     dashscope: ["https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"],
@@ -42,6 +44,9 @@
   ];
   var profiles = [];
   var activeId = "";
+  var savedProfiles = "";
+  var pickerOpen = false;
+  var writingPrefs = 0;
 
   function getPref(key, fallback) {
     try {
@@ -53,10 +58,13 @@
   }
 
   function setPref(key, value) {
+    writingPrefs++;
     try {
       Zotero.Prefs.set(PREFIX + key, value, true);
     } catch (e) {
       Zotero.debug("[hand-fleet-read] pref set failed: " + e);
+    } finally {
+      writingPrefs--;
     }
   }
 
@@ -71,6 +79,26 @@
     });
     p.concurrency = Number(p.concurrency) || 8;
     p.temperature = String(p.temperature);
+    p.models = parseJSON(getPref("llm.models", "[]"), []);
+    p.modelOptions = parseJSON(getPref("llm.modelOptions", "{}"), {});
+    return normalizeModels(p);
+  }
+
+  function parseJSON(text, fallback) {
+    try {
+      return JSON.parse(String(text)) || fallback;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  // The model in use is always one of the ticked ones.
+  function normalizeModels(p) {
+    var list = Array.isArray(p.models) ? p.models : [];
+    p.models = [...new Set(list.filter(function (m) { return typeof m === "string" && m.trim(); }))];
+    if (p.model && !p.models.includes(p.model)) p.models.unshift(p.model);
+    if (!p.modelOptions || typeof p.modelOptions !== "object") p.modelOptions = {};
+    if (!Array.isArray(p.catalog)) p.catalog = [];
     return p;
   }
 
@@ -95,10 +123,13 @@
       setPref("llm.activeProfile", activeId);
       applyProfileToFlat(profiles[0]);
     }
+    profiles.forEach(normalizeModels);
+    savedProfiles = String(getPref("llm.profiles", "[]"));
   }
 
   function saveProfiles() {
-    setPref("llm.profiles", JSON.stringify(profiles));
+    savedProfiles = JSON.stringify(profiles);
+    setPref("llm.profiles", savedProfiles);
     setPref("llm.activeProfile", activeId);
   }
 
@@ -115,46 +146,451 @@
       else v = String(v);
       setPref(f[1], v);
     });
+    normalizeModels(p);
+    setPref("llm.models", JSON.stringify(p.models));
+    setPref("llm.modelOptions", JSON.stringify(p.modelOptions));
   }
 
-  function refreshControls() {
+  function refreshControls(skipFocused) {
     var p = activeProfile();
     if (!p) return;
+    var active = skipFocused ? document.activeElement : null;
     PROFILE_FIELDS.forEach(function (f) {
       var el = $(f[2]);
-      if (el) el.value = String(getPref(f[1], ""));
+      if (el && el !== active) el.value = String(getPref(f[1], ""));
     });
     var preset = $("deepread-pref-llm-preset");
-    if (preset) preset.value = p.preset || guessPreset();
+    if (preset && preset !== active) preset.value = p.preset || guessPreset();
     var name = $("deepread-pref-profile-name");
-    if (name) name.value = p.name || "";
+    if (name && name !== active) name.value = p.name || "";
   }
 
   var modelRequest = 0;
   function resetModels() {
     modelRequest++;
-    var list = $("deepread-pref-model-list");
-    list.hidden = true;
-    list.textContent = "";
     $("deepread-pref-model-fetch").disabled = false;
     $("deepread-pref-model-status").textContent = "";
   }
 
-  function markModel(value) {
-    var list = $("deepread-pref-model-list");
-    var previous = list.querySelector('[aria-pressed="true"]');
-    if (previous) previous.setAttribute("aria-pressed", "false");
-    for (var item of list.children) {
-      if (item.value === value) {
-        item.setAttribute("aria-pressed", "true");
-        return item;
+  function html(tag, cls, text) {
+    var el = document.createElementNS(HTML_NS, tag);
+    if (cls) el.className = cls;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function xul(tag) {
+    return document.createElementNS(XUL_NS, tag);
+  }
+
+  function detectedContext(p, id) {
+    var row = p.catalog.find(function (m) { return m.id === id; });
+    return (row && row.context) || 0;
+  }
+
+  function candidateIds(p) {
+    if (!p) return [];
+    return [...new Set([...p.catalog.map(function (m) { return m.id; }), ...p.models])];
+  }
+
+  function updateModelToggle(p) {
+    var toggle = $("deepread-pref-model-toggle");
+    if (!toggle) return;
+    var ids = candidateIds(p);
+    var show = p && (p.catalog.length > 0 || ids.length > 1);
+    toggle.hidden = !show;
+    if (!show) return;
+    var tr = Zotero.DeepRead.bilingual;
+    var count = " (" + p.models.length + "/" + ids.length + ")";
+    var label = (pickerOpen ? tr("收起列表", "Hide list") : tr("选择模型", "Choose models")) + count;
+    toggle.setAttribute("label", label);
+    toggle.label = label;
+    toggle.setAttribute("aria-expanded", String(pickerOpen));
+  }
+
+  function setPickerOpen(open) {
+    var p = activeProfile();
+    var ids = candidateIds(p);
+    var next = !!open && ids.length > 0;
+    var wasOpen = pickerOpen;
+    pickerOpen = next;
+    var picker = $("deepread-pref-model-picker");
+    if (picker) picker.hidden = !pickerOpen;
+    if (wasOpen && !pickerOpen) {
+      var filter = $("deepread-pref-model-filter");
+      if (filter && filter.value) filter.value = "";
+      var status = $("deepread-pref-model-status");
+      if (status && status.dataset && status.dataset.pickerHint === "1") {
+        status.textContent = "";
+        delete status.dataset.pickerHint;
       }
     }
+    updateModelToggle(p);
+    if (pickerOpen) renderModelChips();
+  }
+
+  function updateChipBadge(p, id) {
+    var list = $("deepread-pref-model-list");
+    if (!list) return;
+    var format = Zotero.DeepRead.LLM.formatTokens;
+    for (var i = 0; i < list.children.length; i++) {
+      var chip = list.children[i];
+      if (chip.value !== id) continue;
+      var badge = chip.querySelector(".deepread-model-badge");
+      var context = (p.modelOptions[id] && p.modelOptions[id].context) || detectedContext(p, id);
+      if (context) {
+        if (!badge) {
+          badge = html("span", "deepread-model-badge");
+          chip.append(badge);
+        }
+        badge.textContent = format(context);
+      } else if (badge) {
+        badge.remove();
+      }
+      break;
+    }
+  }
+
+  function renderModelChips() {
+    var p = activeProfile();
+    if (!p) return;
+    var tr = Zotero.DeepRead.bilingual;
+    var ids = candidateIds(p);
+    var filter = $("deepread-pref-model-filter");
+    var query = filter ? filter.value.trim().toLowerCase() : "";
+    var list = $("deepread-pref-model-list");
+    var focused = document.activeElement && document.activeElement.parentElement === list
+      ? document.activeElement.value : null;
+    var scroll = list.scrollTop;
+    list.textContent = "";
+    var format = Zotero.DeepRead.LLM.formatTokens;
+    var visible = ids.filter(function (id) { return id.toLowerCase().includes(query); });
+    visible.forEach(function (id) {
+      var on = p.models.includes(id);
+      var chip = html("button", "deepread-model-chip");
+      chip.type = "button";
+      chip.value = id;
+      chip.setAttribute("aria-pressed", String(on));
+      chip.append(html("span", "", (on ? "✓ " : "") + id));
+      var context = (p.modelOptions[id] && p.modelOptions[id].context) || detectedContext(p, id);
+      if (context) chip.append(html("span", "deepread-model-badge", format(context)));
+      list.append(chip);
+      if (id === focused) chip.focus();
+    });
+    if (!visible.length && query) {
+      list.append(html("div", "deepread-model-empty", tr("没有匹配的模型", "No matching models")));
+    } else if (query && pickerOpen) {
+      var st = $("deepread-pref-model-status");
+      if (st) {
+        st.textContent = tr("匹配 " + visible.length + " / " + ids.length + " 个模型" + (visible.length === 1 ? "（按回车切换）" : ""),
+          "Matched " + visible.length + " / " + ids.length + (visible.length === 1 ? " (press Enter to toggle)" : ""));
+        st.dataset.pickerHint = "1";
+      }
+    }
+    list.scrollTop = scroll;
+    if (filter) filter.hidden = ids.length < 2 && !query;
+    var allBtn = $("deepread-pref-model-all");
+    var noneBtn = $("deepread-pref-model-none");
+    if (allBtn) {
+      allBtn.hidden = ids.length < 2;
+      allBtn.disabled = !visible.length || visible.every(function (id) { return p.models.includes(id); });
+    }
+    if (noneBtn) {
+      noneBtn.hidden = ids.length < 2;
+      var visibleEnabled = visible.filter(function (id) { return p.models.includes(id); });
+      noneBtn.disabled = !visibleEnabled.length || (p.models.length <= 1 && visibleEnabled.length <= 1);
+    }
+    if (!ids.length && pickerOpen) pickerOpen = false;
+    var picker = $("deepread-pref-model-picker");
+    if (picker) picker.hidden = !pickerOpen;
+    updateModelToggle(p);
+  }
+
+  // Fetched and ticked models as toggle chips; the ticked ones also get a settings row.
+  function renderModels() {
+    var p = activeProfile();
+    if (!p) return;
+    renderModelChips();
+    renderModelSettings();
+  }
+
+  // Native XUL <menulist> opens reliably in Zotero's chrome preferences window,
+  // unlike <html:select> which fails to pop open in XUL documents.
+  function choice(label, options, value, onPick) {
+    var wrap = html("div", "deepread-model-choice");
+    wrap.append(html("span", "deepread-model-choice-label", label));
+    var menulist = xul("menulist");
+    menulist.setAttribute("native", "true");
+    menulist.setAttribute("aria-label", label);
+    var popup = xul("menupopup");
+    var selectedLabel = "";
+    options.forEach(function (o) {
+      var item = xul("menuitem");
+      item.setAttribute("label", o[1]);
+      item.setAttribute("value", o[0]);
+      if (o[0] === value) {
+        item.setAttribute("selected", "true");
+        selectedLabel = o[1];
+      }
+      popup.append(item);
+    });
+    menulist.setAttribute("value", value);
+    if (selectedLabel) menulist.setAttribute("label", selectedLabel);
+    menulist.append(popup);
+    var currentValue = value;
+    var handlePick = function (event) {
+      var target = event && event.target;
+      var v = target && target.localName === "menuitem"
+        ? (target.getAttribute("value") || "")
+        : String(menulist.value !== undefined && menulist.value !== null ? menulist.value : "");
+      if (v === currentValue) return;
+      currentValue = v;
+      onPick(v);
+    };
+    menulist.addEventListener("command", handlePick);
+    menulist.addEventListener("change", handlePick);
+    wrap.append(menulist);
+    return { wrap: wrap, menulist: menulist, value: value };
+  }
+
+  function saveModelOption(id, patch) {
+    var p = activeProfile();
+    if (!p) return;
+    p.modelOptions[id] = { ...p.modelOptions[id], ...patch };
+    applyProfileToFlat(p);
+    saveProfiles();
+    $("deepread-pref-llm-status").value = "";
+    updateChipBadge(p, id);
+  }
+
+  function renderModelSettings() {
+    var p = activeProfile();
+    var box = $("deepread-pref-model-settings");
+    var tr = Zotero.DeepRead.bilingual;
+    var LLM = Zotero.DeepRead.LLM;
+    var scroll = box.scrollTop;
+    box.textContent = "";
+    box.hidden = !p.models.length;
+    if (!p.models.length) return;
+    box.append(html("div", "deepread-pref-hint deepread-model-settings-head",
+      tr("已启用的模型（" + p.models.length + "）· 点击设为默认",
+        "Enabled models (" + p.models.length + ") · click a row to set default")));
+    var pendingValues = [];
+    p.models.forEach(function (id) {
+      var options = p.modelOptions[id] || {};
+      var active = id === p.model;
+      var row = html("div", "deepread-model-row" + (active ? " is-active" : ""));
+      row.dataset.model = id;
+      var name = html("label", "deepread-model-name");
+      var radio = html("input");
+      radio.type = "radio";
+      radio.name = "deepread-model-current";
+      radio.value = id;
+      radio.checked = active;
+      radio.addEventListener("change", function () {
+        if (activeProfile().model !== id) setModels(activeProfile().models, id);
+      });
+      name.append(radio, html("span", "", id));
+      row.addEventListener("click", function (event) {
+        if (event.target.closest(".deepread-model-choice, menulist, menupopup, menuitem, select, button, input")) return;
+        if (activeProfile().model !== id) setModels(activeProfile().models, id);
+      });
+      var detected = detectedContext(p, id) || options.detected || 0;
+      var sizes = [...new Set([...LLM.CONTEXT_CHOICES, ...(options.context ? [options.context] : [])])]
+        .sort(function (a, b) { return a - b; });
+      var ctxChoice = choice(tr("上下文", "Context"), [
+        ["0", detected ? tr("自动", "Auto") + " (" + LLM.formatTokens(detected) + ")" : tr("自动", "Auto")],
+        ...sizes.map(function (n) { return [String(n), LLM.formatTokens(n)]; })
+      ], String(options.context || 0), function (v) { saveModelOption(id, { context: Number(v), detected: detected }); });
+      var effortChoice = choice(tr("思考强度", "Reasoning"), [
+        ["", LLM.effortLabel("")],
+        ...LLM.EFFORTS.map(function (e) { return [e, LLM.effortLabel(e)]; })
+      ], options.effort || "", function (v) { saveModelOption(id, { effort: v }); });
+      var removeBtn = html("button", "deepread-model-remove", "×");
+      removeBtn.type = "button";
+      removeBtn.setAttribute("aria-label", tr("移除模型 " + id, "Remove model " + id));
+      removeBtn.disabled = p.models.length <= 1;
+      removeBtn.title = p.models.length <= 1
+        ? tr("至少保留一个已启用模型", "Keep at least one enabled model")
+        : tr("移除此模型", "Remove this model");
+      removeBtn.addEventListener("click", function (event) {
+        event.stopPropagation();
+        toggleModel(id);
+      });
+      row.append(name, ctxChoice.wrap, effortChoice.wrap, removeBtn);
+      box.append(row);
+      pendingValues.push(ctxChoice, effortChoice);
+    });
+    // Sync menulist .value after insertion so XUL MozMenuList upgrades reflect the selected item.
+    pendingValues.forEach(function (c) {
+      try { c.menulist.value = c.value; } catch (e) {}
+    });
+    box.scrollTop = scroll;
+  }
+
+  function setModels(models, current) {
+    var p = activeProfile();
+    if (!models.includes(current)) current = models[0] || "";
+    p.models = models;
+    p.model = current;
+    models.forEach(function (id) {
+      var detected = detectedContext(p, id);
+      if (detected) p.modelOptions[id] = { ...p.modelOptions[id], detected: detected };
+    });
+    applyProfileToFlat(p);
+    saveProfiles();
+    $("deepread-pref-llm-model").value = p.model;
+    $("deepread-pref-llm-status").value = "";
+    renderModels();
+    renderProfiles();
+  }
+
+  function toggleModel(id) {
+    var p = activeProfile();
+    var tr = Zotero.DeepRead.bilingual;
+    if (p.models.includes(id)) {
+      if (p.models.length === 1) {
+        $("deepread-pref-model-status").textContent = tr("至少保留一个已启用模型", "Keep at least one enabled model");
+        return;
+      }
+      $("deepread-pref-model-status").textContent = "";
+      setModels(p.models.filter(function (m) { return m !== id; }), p.model);
+      return;
+    }
+    var models = [...p.models, id];
+    var current = p.model;
+    // A preset's placeholder model that this server does not list gives way to the first real pick.
+    var placeholder = Object.values(PRESETS).some(function (v) { return v[1] === current; });
+    if (p.catalog.length && placeholder && !detectedRow(p, current)) {
+      models = models.filter(function (m) { return m !== current; });
+      current = id;
+    }
+    $("deepread-pref-model-status").textContent = "";
+    setModels(models, current || id);
+  }
+
+  function detectedRow(p, id) {
+    return p.catalog.some(function (m) { return m.id === id; });
+  }
+
+  function visibleModels() {
+    return [...$("deepread-pref-model-list").children]
+      .filter(function (el) { return el.tagName && el.tagName.toLowerCase() === "button" && el.value; })
+      .map(function (chip) { return chip.value; });
+  }
+
+  function commitModelInput(explicitAdd) {
+    var input = $("deepread-pref-llm-model");
+    var p = activeProfile();
+    if (!input || !p) return;
+    var tr = Zotero.DeepRead.bilingual;
+    var value = String(input.value || "").trim();
+    if (!value) {
+      if (p.models.length) {
+        input.value = p.model;
+      } else if (p.model) {
+        setModels([], "");
+      }
+      if (explicitAdd) {
+        input.focus();
+        input.select();
+      }
+      return;
+    }
+    if (p.models.includes(value)) {
+      if (p.model !== value) {
+        setModels(p.models, value);
+        if (explicitAdd) {
+          $("deepread-pref-model-status").textContent = tr("已设为默认模型：", "Set as default model: ") + value;
+        }
+      } else {
+        input.value = value;
+        if (explicitAdd) {
+          input.focus();
+          input.select();
+          $("deepread-pref-model-status").textContent = tr("请输入新的模型 ID，按回车或再点「+ 添加」", "Type a new model ID, then press Enter or click + Add");
+        }
+      }
+      return;
+    }
+    setModels([...p.models, value], value);
+    $("deepread-pref-model-status").textContent = tr("已添加并启用模型：", "Added and enabled: ") + value;
+  }
+
+  var prefObservers = [];
+  var syncTimer = 0;
+
+  function syncFromExternalPrefs() {
+    if (writingPrefs > 0) return;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(function () {
+      if (writingPrefs > 0) return;
+      var currentProfiles = String(getPref("llm.profiles", "[]"));
+      var currentModel = String(getPref("llm.model", ""));
+      var currentModels = String(getPref("llm.models", "[]"));
+      var currentOptions = String(getPref("llm.modelOptions", "{}"));
+      var p = activeProfile();
+      var unchanged = currentProfiles === savedProfiles && p &&
+        p.model === currentModel &&
+        JSON.stringify(p.models) === currentModels &&
+        JSON.stringify(p.modelOptions) === currentOptions;
+      if (unchanged) return;
+      loadProfiles();
+      refreshControls(true);
+      renderProfiles();
+      renderModels();
+    }, 0);
+  }
+
+  function wireBlankSpaceHandlers() {
+    var interactiveSelector = "input, textarea, select, button, menulist, menuitem, menupopup, checkbox, radio, a, .deepread-card, .deepread-model-chip, .deepread-model-row";
+    var onMouseDown = function (event) {
+      var target = event.target;
+      var root = $("deepread-pref-root");
+      if (!root) return;
+      if (pickerOpen) {
+        var keepOpen = target && target.closest && target.closest(
+          "#deepread-pref-model-picker, #deepread-pref-model-fetch, #deepread-pref-model-toggle, #deepread-pref-model-add, #deepread-pref-llm-model, #deepread-pref-model-status"
+        );
+        if (!keepOpen) setPickerOpen(false);
+      }
+      var active = document.activeElement;
+      if (active && root.contains(active) && (active.localName === "input" || active.localName === "textarea")) {
+        var hitInteractive = target && target.closest && target.closest(interactiveSelector);
+        if (!hitInteractive) active.blur();
+      }
+    };
+    var onKeyDown = function (event) {
+      if (event.key !== "Escape") return;
+      var filter = $("deepread-pref-model-filter");
+      if (filter && document.activeElement === filter && filter.value) {
+        filter.value = "";
+        renderModelChips();
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (pickerOpen) {
+        setPickerOpen(false);
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("unload", function () {
+      document.removeEventListener("mousedown", onMouseDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("focus", syncFromExternalPrefs);
+      clearTimeout(syncTimer);
+      prefObservers.splice(0).forEach(function (id) {
+        try { Zotero.Prefs.unregisterObserver(id); } catch (e) {}
+      });
+    }, { once: true });
   }
 
   function wireModelList() {
     var button = $("deepread-pref-model-fetch");
-    var list = $("deepread-pref-model-list");
     var status = $("deepread-pref-model-status");
     var tr = Zotero.DeepRead.bilingual;
     button.addEventListener("command", async function () {
@@ -163,33 +599,92 @@
       button.disabled = true;
       status.textContent = tr("正在获取模型…", "Fetching models…");
       try {
-        var ids = await Zotero.DeepRead.LLM.listModels();
+        var catalog = await Zotero.DeepRead.LLM.modelCatalog();
         if (request !== modelRequest) return;
-        var rows = document.createDocumentFragment();
-        for (var id of ids) {
-          var option = document.createElementNS("http://www.w3.org/1999/xhtml", "button");
-          option.type = "button";
-          option.value = option.textContent = id;
-          option.setAttribute("aria-pressed", "false");
-          rows.appendChild(option);
-        }
-        list.appendChild(rows);
-        status.textContent = tr("点击模型名即可保存", "Select a model to save it") + " (" + ids.length + ")";
-        list.hidden = false;
-        (markModel(activeProfile().model) || list.firstElementChild)?.focus();
+        var p = activeProfile();
+        p.catalog = catalog;
+        setModels(p.models, p.model);
+        setPickerOpen(true);
+        status.textContent = tr("点击模型名勾选（可多选），点击空白处收起", "Click names to enable (multi-select); click blank space to collapse") + " (" + catalog.length + ")";
+        status.dataset.pickerHint = "1";
+        var filter = $("deepread-pref-model-filter");
+        if (filter && !filter.hidden) filter.focus();
+        else ($("deepread-pref-model-list").querySelector('[aria-pressed="true"]')
+          || $("deepread-pref-model-list").firstElementChild)?.focus();
       } catch (e) {
         if (request === modelRequest) status.textContent = tr("未获取到模型，可手动输入 ID。", "Enter the model ID manually. ") + e.message;
       } finally {
         if (request === modelRequest) button.disabled = false;
       }
     });
-    list.addEventListener("click", function (event) {
-      var option = event.target.closest("button");
-      if (!option || option.parentElement !== list) return;
-      var model = $("deepread-pref-llm-model");
-      model.value = option.value;
-      model.dispatchEvent(new Event("input", { bubbles: true }));
+    var toggle = $("deepread-pref-model-toggle");
+    if (toggle) toggle.addEventListener("command", function () {
+      setPickerOpen(!pickerOpen);
+      if (pickerOpen) {
+        var filter = $("deepread-pref-model-filter");
+        if (filter && !filter.hidden) filter.focus();
+      }
     });
+    var done = $("deepread-pref-model-done");
+    if (done) done.addEventListener("command", function () { setPickerOpen(false); });
+    var addBtn = $("deepread-pref-model-add");
+    if (addBtn) addBtn.addEventListener("command", function () { commitModelInput(true); });
+    $("deepread-pref-model-list").addEventListener("click", function (event) {
+      var chip = event.target.closest("button");
+      if (chip) toggleModel(chip.value);
+    });
+    var filterEl = $("deepread-pref-model-filter");
+    filterEl.addEventListener("input", renderModelChips);
+    filterEl.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        var vis = visibleModels();
+        if (vis.length === 1) {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleModel(vis[0]);
+        }
+      }
+    });
+    $("deepread-pref-model-all").addEventListener("command", function () {
+      var p = activeProfile();
+      var vis = visibleModels();
+      if (!vis.length) return;
+      status.textContent = "";
+      setModels([...new Set([...p.models, ...vis])], p.model);
+    });
+    $("deepread-pref-model-none").addEventListener("command", function () {
+      var p = activeProfile();
+      var hidden = new Set(visibleModels());
+      var keep = p.models.filter(function (m) { return !hidden.has(m); });
+      // One model must stay enabled.
+      if (!keep.length && p.model) {
+        status.textContent = tr("已保留默认模型：", "Kept default model: ") + p.model;
+      } else {
+        status.textContent = "";
+      }
+      setModels(keep.length ? keep : [p.model].filter(Boolean), p.model);
+    });
+    var modelInput = $("deepread-pref-llm-model");
+    modelInput.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        commitModelInput(true);
+      }
+    });
+    modelInput.addEventListener("change", function () { commitModelInput(false); });
+    modelInput.addEventListener("blur", function (event) {
+      if (event.relatedTarget && event.relatedTarget.id === "deepread-pref-model-add") return;
+      commitModelInput(false);
+    });
+    // Live two-way sync when the reader switches models or reasoning effort.
+    if (typeof Zotero !== "undefined" && Zotero.Prefs && typeof Zotero.Prefs.registerObserver === "function") {
+      ["llm.model", "llm.models", "llm.modelOptions", "llm.profiles", "llm.activeProfile"].forEach(function (key) {
+        prefObservers.push(Zotero.Prefs.registerObserver("deepread." + key, syncFromExternalPrefs));
+      });
+    }
+    window.addEventListener("focus", syncFromExternalPrefs);
+    wireBlankSpaceHandlers();
   }
 
   function renderCards(container, items, activeValue, onPick) {
@@ -229,7 +724,8 @@
     var box = $("deepread-pref-profiles");
     if (!box) return;
     renderCards(box, profiles.map(function (p) {
-      return { value: p.id, title: p.name || "—", desc: p.model || "—" };
+      var more = p.models && p.models.length > 1 ? " +" + (p.models.length - 1) : "";
+      return { value: p.id, title: p.name || "—", desc: (p.model || "—") + more };
     }), activeId, switchProfile);
     var del = $("deepread-pref-profile-delete");
     if (del) del.disabled = profiles.length <= 1;
@@ -240,19 +736,24 @@
     profiles.forEach(function (x) { if (x.id === id) p = x; });
     if (!p) return;
     resetModels();
+    resetSecretToggles();
+    pickerOpen = false;
     $("deepread-pref-llm-status").value = "";
     activeId = id;
     applyProfileToFlat(p);
     saveProfiles();
     refreshControls();
     renderProfiles();
+    $("deepread-pref-model-filter").value = "";
+    renderModels();
   }
 
   function addProfile(copyName) {
     var base = activeProfile() || readFlatProfile();
-    var p = copyName ? { ...base } : {
+    var p = copyName ? JSON.parse(JSON.stringify(base)) : {
       preset: "custom", baseURL: "", apiKey: "", model: "", extraHeaders: "",
-      jsonMode: "json_object", temperature: "0.6", concurrency: 8
+      jsonMode: "json_object", temperature: "0.6", concurrency: 8,
+      models: [], modelOptions: {}, catalog: []
     };
     p.id = newId();
     var label = copyName ? base.name || base.model : Zotero.DeepRead.bilingual("新配置", "New profile");
@@ -269,6 +770,40 @@
     if (!window.confirm(Zotero.DeepRead.bilingual("删除此配置？", "Delete this profile?") + "\n" + activeProfile().name)) return;
     profiles = profiles.filter(function (p) { return p.id !== activeId; });
     switchProfile(profiles[0].id);
+  }
+
+  function setSecretButtonState(btn, reveal) {
+    var tr = Zotero.DeepRead.bilingual;
+    btn.setAttribute("data-l10n-id", reveal ? "deepread-pref-hide" : "deepread-pref-show");
+    var label = reveal ? tr("隐藏", "Hide") : tr("显示", "Show");
+    btn.setAttribute("label", label);
+    btn.label = label;
+  }
+
+  function resetSecretToggles() {
+    var root = $("deepread-pref-root");
+    if (!root) return;
+    root.querySelectorAll(".deepread-secret-toggle").forEach(function (btn) {
+      var targetId = btn.dataset ? btn.dataset.target : btn.getAttribute("data-target");
+      var input = targetId ? $(targetId) : null;
+      if (input) input.type = "password";
+      setSecretButtonState(btn, false);
+    });
+  }
+
+  function wireSecretToggles() {
+    var root = $("deepread-pref-root");
+    if (!root) return;
+    root.querySelectorAll(".deepread-secret-toggle").forEach(function (btn) {
+      btn.addEventListener("command", function () {
+        var targetId = btn.dataset ? btn.dataset.target : btn.getAttribute("data-target");
+        var input = targetId ? $(targetId) : null;
+        if (!input) return;
+        var reveal = input.type === "password";
+        input.type = reveal ? "text" : "password";
+        setSecretButtonState(btn, reveal);
+      });
+    });
   }
 
   function wireProfiles() {
@@ -288,30 +823,74 @@
         if (!p) return;
         p.name = name.value;
         saveProfiles();
-        renderProfiles();
+        var box = $("deepread-pref-profiles");
+        var activeCard = box && box.querySelector('[aria-checked="true"] .deepread-card-title');
+        if (activeCard) activeCard.textContent = p.name || "—";
+        else renderProfiles();
       });
     }
     PROFILE_FIELDS.forEach(function ([key, pref, id]) {
+      if (key === "model") return;
       var el = $(id);
-      function commit() {
+      var tr = Zotero.DeepRead.bilingual;
+      function commit(finalize) {
         var p = activeProfile();
-        var value = key === "concurrency" ? Math.min(64, Math.max(1, Math.floor(Number(el.value) || 8))) : el.value;
+        var value = el.value;
+        if (key === "baseURL" && finalize) {
+          value = String(value || "").trim();
+          el.value = value;
+        } else if (key === "concurrency") {
+          value = Math.min(64, Math.max(1, Math.floor(Number(el.value) || 8)));
+          if (finalize) el.value = String(value);
+        } else if (key === "temperature" && finalize) {
+          var t = Number(String(value).trim());
+          value = Number.isFinite(t) ? String(Math.min(2, Math.max(0, t))) : "0.6";
+          el.value = value;
+        } else if (key === "extraHeaders" && finalize) {
+          var trimmed = String(value || "").trim();
+          var status = $("deepread-pref-llm-status");
+          if (trimmed) {
+            try {
+              var parsed = JSON.parse(trimmed);
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+              if (status) {
+                status.className = "deepread-pref-status";
+                status.value = "";
+                status.setAttribute("value", "");
+              }
+            } catch (e) {
+              if (status) {
+                status.className = "deepread-pref-status error";
+                status.value = tr("额外请求头需为有效 JSON 对象，例如 {\"X-Title\": \"hand-fleet-read\"}",
+                  "Extra headers must be a valid JSON object, e.g. {\"X-Title\": \"hand-fleet-read\"}");
+                status.setAttribute("value", status.value);
+              }
+            }
+          } else if (status) {
+            status.className = "deepread-pref-status";
+            status.value = "";
+            status.setAttribute("value", "");
+          }
+        }
         if (value === p[key]) return;
         setPref(pref, value);
         p[key] = value;
         if (key === "baseURL") $("deepread-pref-llm-preset").value = p.preset = guessPreset();
         if (["baseURL", "apiKey", "extraHeaders"].includes(key)) resetModels();
-        if (key === "model") {
-          markModel(value);
-          renderProfiles();
+        if (key === "baseURL" && p.catalog.length) {
+          p.catalog = [];
+          pickerOpen = false;
+          $("deepread-pref-model-filter").value = "";
+          renderModels();
         }
-        $("deepread-pref-llm-status").value = "";
+        if (key !== "extraHeaders") $("deepread-pref-llm-status").value = "";
         saveProfiles();
       }
-      el.addEventListener(key === "jsonMode" ? "command" : "input", commit);
-      el.addEventListener("change", commit);
+      el.addEventListener(key === "jsonMode" ? "command" : "input", function () { commit(false); });
+      el.addEventListener("change", function () { commit(true); });
     });
     wireModelList();
+    renderModels();
   }
 
   // ---- channel 2: parser cards ----
@@ -422,12 +1001,21 @@
     var status = $("deepread-pref-prompt-status");
     var tr = Zotero.DeepRead.bilingual;
     var current;
+    var resetBtn = $("deepread-pref-prompt-reset");
+    function updateResetState() {
+      if (!resetBtn) return;
+      var customized = Zotero.DeepRead.TranslationPrompts.isCustomized
+        ? Zotero.DeepRead.TranslationPrompts.isCustomized(current)
+        : !!String(getPref("translation.prompt." + current, "") || "").trim();
+      resetBtn.disabled = !customized;
+    }
     function select(key) {
       current = key;
       markCards(group, key);
       fields.hidden = key === "standard";
       editor.value = Zotero.DeepRead.TranslationPrompts.template(key);
       status.textContent = "";
+      updateResetState();
     }
     bindStaticCards(group, function (key) {
       setPref("translation.promptPreset", key);
@@ -439,13 +1027,175 @@
       status.textContent = !text.trim() ? tr("空白时使用预设", "Empty: preset in use")
         : text.includes("${sourceText}") ? tr("已保存", "Saved")
         : tr("已保存，原文将自动附在末尾", "Saved. Source text will be appended.");
+      updateResetState();
     });
-    $("deepread-pref-prompt-reset").addEventListener("command", function () {
+    resetBtn.addEventListener("command", function () {
       if (!window.confirm(tr("恢复此模板并丢弃修改？", "Discard changes to this preset?"))) return;
       setPref("translation.prompt." + current, "");
       select(current);
     });
     select(getPref("translation.promptPreset", "standard"));
+    if (typeof Zotero !== "undefined" && Zotero.Prefs && typeof Zotero.Prefs.registerObserver === "function") {
+      prefObservers.push(Zotero.Prefs.registerObserver("deepread.translation.promptPreset", function () {
+        if (writingPrefs > 0) return;
+        var next = getPref("translation.promptPreset", "standard");
+        if (next !== current) select(next);
+      }));
+    }
+  }
+
+  function formatBytes(bytes) {
+    var n = Number(bytes) || 0;
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function wireCacheTools() {
+    var statsEl = $("deepread-cache-stats");
+    var statusEl = $("deepread-cache-action-status");
+    if (!statsEl) return;
+    var tr = Zotero.DeepRead.bilingual;
+    var store = function () { return Zotero.DeepRead && Zotero.DeepRead.Store; };
+    var buttons = [
+      "deepread-cache-refresh",
+      "deepread-cache-prune",
+      "deepread-cache-clear-trans",
+      "deepread-cache-clear-all",
+      "deepread-cache-export",
+      "deepread-cache-import"
+    ].map($).filter(Boolean);
+    var lastStats = null;
+    function applyCacheButtonStates(busy) {
+      buttons.forEach(function (b) { b.disabled = !!busy; });
+      if (busy || !lastStats) return;
+      var hasAny = lastStats.papers > 0 || lastStats.translatedPages > 0 || lastStats.parseEntries > 0 || lastStats.backups > 0;
+      var hasTrans = lastStats.translatedPages > 0 || lastStats.backups > 0;
+      if ($("deepread-cache-prune")) $("deepread-cache-prune").disabled = !hasAny;
+      if ($("deepread-cache-clear-trans")) $("deepread-cache-clear-trans").disabled = !hasTrans;
+      if ($("deepread-cache-clear-all")) $("deepread-cache-clear-all").disabled = !hasAny;
+    }
+    async function refreshStats() {
+      var s = store();
+      if (!s || typeof s.cacheStats !== "function") {
+        statsEl.textContent = tr("缓存服务尚未就绪。", "Cache store not ready.");
+        return;
+      }
+      try {
+        var info = await s.cacheStats();
+        lastStats = info;
+        var hasAny = info.papers > 0 || info.translatedPages > 0 || info.parseEntries > 0;
+        statsEl.textContent = hasAny
+          ? tr(
+              "已缓存 " + info.papers + " 篇文献 · " + info.translatedPages + " 页译文 · " +
+                info.parseEntries + " 份解析 · 约 " + formatBytes(info.bytes),
+              info.papers + " papers · " + info.translatedPages + " translated pages · " +
+                info.parseEntries + " parse entries · ~" + formatBytes(info.bytes)
+            )
+          : tr("暂无本地缓存", "No local cache yet");
+        applyCacheButtonStates(false);
+      } catch (e) {
+        statsEl.textContent = tr("读取缓存统计失败：", "Could not read cache stats: ") + String((e && e.message) || e);
+      } finally {
+        applyCacheButtonStates(false);
+      }
+    }
+    async function runAction(fn) {
+      applyCacheButtonStates(true);
+      try {
+        await fn();
+      } catch (e) {
+        if (statusEl) statusEl.textContent = String((e && e.message) || e);
+      } finally {
+        await refreshStats();
+      }
+    }
+    var refreshBtn = $("deepread-cache-refresh");
+    if (refreshBtn) refreshBtn.addEventListener("command", function () {
+      runAction(async function () {
+        if (statusEl) statusEl.textContent = tr("已刷新统计。", "Stats refreshed.");
+      });
+    });
+    var pruneBtn = $("deepread-cache-prune");
+    if (pruneBtn) pruneBtn.addEventListener("command", function () {
+      runAction(async function () {
+        var res = await store().pruneOrphanCache();
+        if (statusEl) statusEl.textContent = res.removedPapers
+          ? tr("已清理 " + res.removedPapers + " 篇已删文献（" + res.removedRows + " 条记录）。",
+            "Pruned " + res.removedPapers + " deleted items (" + res.removedRows + " rows).")
+          : tr("没有需要清理的无效缓存。", "No orphan cache found.");
+      });
+    });
+    var clearTransBtn = $("deepread-cache-clear-trans");
+    if (clearTransBtn) clearTransBtn.addEventListener("command", function () {
+      if (!window.confirm(tr("仅清空全部译文缓存（保留 PaddleOCR / MinerU 解析缓存）？",
+        "Clear all cached translations while keeping OCR/layout parses?"))) return;
+      runAction(async function () {
+        var res = await store().clearCache({ keepParse: true });
+        if (statusEl) statusEl.textContent = tr("已清理 " + res.removedRows + " 条译文记录，解析缓存已保留。",
+          "Cleared " + res.removedRows + " translation rows; parse cache kept.");
+      });
+    });
+    var clearAllBtn = $("deepread-cache-clear-all");
+    if (clearAllBtn) clearAllBtn.addEventListener("command", function () {
+      if (!window.confirm(tr("清空全部本地翻译与 OCR 解析缓存？此操作不可撤销。",
+        "Clear all local translation and OCR parse cache? This cannot be undone."))) return;
+      runAction(async function () {
+        var res = await store().clearCache({ keepParse: false });
+        if (statusEl) statusEl.textContent = tr("已清空全部缓存（" + res.removedRows + " 条记录）。",
+          "Cleared all cache (" + res.removedRows + " rows).");
+      });
+    });
+    var exportBtn = $("deepread-cache-export");
+    if (exportBtn) exportBtn.addEventListener("command", function () {
+      runAction(async function () {
+        var snapshot = await store().exportCacheSnapshot();
+        if (!snapshot.rows.length && !(snapshot.glossary && snapshot.glossary.length)) {
+          if (statusEl) statusEl.textContent = tr("当前没有可导出的缓存记录。", "No cached data to export.");
+          return;
+        }
+        var { FilePicker } = ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
+        var picker = new FilePicker();
+        picker.init(window, tr("导出翻译缓存", "Export translation cache"), picker.modeSave);
+        picker.defaultString = "hand-fleet-read-cache-" + new Date().toISOString().slice(0, 10) + ".json";
+        picker.defaultExtension = "json";
+        picker.appendFilter("JSON", "*.json");
+        var rv = await picker.show();
+        if (rv !== picker.returnOK && rv !== picker.returnReplace) return;
+        await IOUtils.writeUTF8(picker.file, JSON.stringify(snapshot));
+        if (statusEl) statusEl.textContent = tr("已导出 " + snapshot.rows.length + " 条缓存记录。",
+          "Exported " + snapshot.rows.length + " cache entries.");
+      });
+    });
+    var importBtn = $("deepread-cache-import");
+    if (importBtn) importBtn.addEventListener("command", function () {
+      runAction(async function () {
+        var { FilePicker } = ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
+        var picker = new FilePicker();
+        picker.init(window, tr("导入翻译缓存", "Import translation cache"), picker.modeOpen);
+        picker.appendFilter("JSON", "*.json");
+        var rv = await picker.show();
+        if (rv !== picker.returnOK) return;
+        var raw = await IOUtils.readUTF8(picker.file);
+        var parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (e) {
+          throw new Error(tr("缓存文件不是有效的 JSON 格式。", "The selected file is not valid JSON."));
+        }
+        var res = await store().importCacheSnapshot(parsed);
+        if (statusEl) statusEl.textContent = tr(
+          "已导入 " + res.importedRows + " 条新记录（跳过已有 " + res.skippedRows + " 条）。",
+          "Imported " + res.importedRows + " new entries (" + res.skippedRows + " skipped)."
+        );
+      });
+    });
+    refreshStats();
+    var onFocusStats = function () { refreshStats(); };
+    window.addEventListener("focus", onFocusStats);
+    window.addEventListener("unload", function () {
+      window.removeEventListener("focus", onFocusStats);
+    }, { once: true });
   }
 
   function init() {
@@ -465,8 +1215,21 @@
             profile.apiKey = "";
             profile.extraHeaders = "";
           }
+          var defaultNames = ["", "默认", "新配置", "New profile"].concat(Object.values(PRESET_NAMES));
+          var curName = String(profile.name || "").trim();
+          if (defaultNames.includes(curName) || defaultNames.some(function (n) { return n && curName.startsWith(n + " "); })) {
+            var nextName = PRESET_NAMES[preset.value] || preset.value;
+            var candidate = nextName;
+            for (var n = 2; profiles.some(function (x) { return x.id !== profile.id && x.name === candidate; }); n++) {
+              candidate = nextName + " " + n;
+            }
+            profile.name = candidate;
+          }
           profile.baseURL = p[0];
           profile.model = p[1];
+          profile.models = [];
+          profile.modelOptions = {};
+          profile.catalog = [];
           switchProfile(profile.id);
         } else saveProfiles();
       });
@@ -474,8 +1237,10 @@
 
 
     wireProfiles();
+    wireSecretToggles();
     wireParserCards();
     wirePrompts();
+    wireCacheTools();
 
     var provider = $("deepread-pref-parser-provider");
     if (provider) {

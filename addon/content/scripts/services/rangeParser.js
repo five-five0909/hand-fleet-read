@@ -8,14 +8,21 @@
   async function load(key, fingerprint, provider) {
     if (!fingerprint) return new Map();
     const start = prefix(provider);
-    const rows = await DeepRead.Store.db.queryAsync(
-      "SELECT slot, payload FROM comparison_cache WHERE attachment_key=? AND fingerprint=? AND slot LIKE ?",
-      [key, fingerprint, start + "%"]
-    );
+    const share = DeepRead.prefs?.get?.("cache.shareByFingerprint") !== false;
+    const rows = share
+      ? await DeepRead.Store.db.queryAsync(
+          "SELECT attachment_key, slot, payload FROM comparison_cache WHERE fingerprint=? AND slot LIKE ? ORDER BY CASE WHEN attachment_key=? THEN 0 ELSE 1 END",
+          [fingerprint, start + "%", key]
+        )
+      : await DeepRead.Store.db.queryAsync(
+          "SELECT attachment_key, slot, payload FROM comparison_cache WHERE attachment_key=? AND fingerprint=? AND slot LIKE ?",
+          [key, fingerprint, start + "%"]
+        );
     const pages = new Map();
     for (const row of rows) {
       if (!row.slot.startsWith(start)) continue;
       const index = Number(row.slot.slice(start.length));
+      if (pages.has(index)) continue;
       const page = JSON.parse(row.payload);
       if (provider.startsWith("paddleocr:") && page?.fallback) continue;
       if (Number.isInteger(index) && Array.isArray(page?.items)) pages.set(index, page);

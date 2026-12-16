@@ -80,7 +80,43 @@ DeepRead.util = {
 
   formatError(error) {
     if (!error) return "Unknown error";
-    if (typeof error === "string") return error;
-    return error.message || String(error);
+    const msg = typeof error === "string" ? error : (error.message || String(error));
+    const tr = (zh, en) => (typeof DeepRead !== "undefined" && DeepRead.bilingual ? DeepRead.bilingual(zh, en) : zh);
+    const status = typeof error === "object" && Number.isFinite(Number(error.status)) ? Number(error.status)
+      : (/LLM HTTP (\d{3})/.exec(msg) ? Number(/LLM HTTP (\d{3})/.exec(msg)[1]) : 0);
+    if (status === 401) return tr("API Key 无效或已过期 (401)，请在设置中核对密钥。", "Invalid or expired API key (401). Check your key in settings.");
+    if (status === 402) return tr("账户余额不足或额度已用完 (402)，请检查服务商配额。", "Insufficient balance or quota (402). Check your provider account.");
+    if (status === 403) return tr("无权访问该接口或模型 (403)，请检查权限和模型名称。", "Access denied (403). Check permissions and model availability.");
+    if (status === 404) return tr("接口地址或模型不存在 (404)，请确认接口以 /v1 结尾且模型 ID 正确。", "Endpoint or model not found (404). Check Base URL and model ID.");
+    if (status === 429) return tr("请求过于频繁或触发限流 (429)，请稍后重试或在设置中调低并发数。", "Rate limited (429). Retry shortly or lower concurrency in settings.");
+    if (error?.name === "TimeoutError" || /request timeout/i.test(msg)) {
+      return tr("请求超时：模型响应过慢，可重试或调低思考强度/并发数。", "Request timed out. Retry or lower reasoning effort / concurrency.");
+    }
+    if (/^LLM network error:/i.test(msg)) {
+      return tr("网络连接失败：无法访问接口地址，请检查网络、代理或地址配置。", "Network error: could not reach the API endpoint. Check network, proxy, or URL.");
+    }
+    return msg;
+  },
+
+  /** Dismiss a modal <dialog> when clicking its blank backdrop outside the dialog box. */
+  wireDialogBackdrop(dialog, onDismiss) {
+    if (!dialog || typeof onDismiss !== "function") return;
+    let downInside = false;
+    const outside = (event) => {
+      if (event.target !== dialog) return false;
+      if (!event.clientX && !event.clientY) return false;
+      const rect = dialog.getBoundingClientRect?.();
+      if (!rect || (!rect.width && !rect.height)) return false;
+      return event.clientX < rect.left || event.clientX > rect.right ||
+        event.clientY < rect.top || event.clientY > rect.bottom;
+    };
+    dialog.addEventListener("pointerdown", (event) => {
+      downInside = !outside(event);
+    });
+    dialog.addEventListener("click", (event) => {
+      const shouldDismiss = !downInside && outside(event);
+      downInside = false;
+      if (shouldDismiss) onDismiss();
+    });
   },
 };

@@ -29,7 +29,11 @@ DeepRead.prefs = {
         DeepRead.log("ignoring invalid llm.extraHeaders JSON");
       }
     }
+    const options = this.modelOptions()[String(model || "").trim()] || {};
     return {
+      reasoningEffort: String(options.effort || ""),
+      contextWindow: Number(options.context) || 0,
+      detectedContext: Number(options.detected) || 0,
       baseURL: String(this.get("llm.baseURL") || "").trim().replace(/\/+$/, "").replace(/\/chat\/completions$/i, ""),
       apiKey: String(this.get("llm.apiKey") || "").trim(),
       model: String(model || "").trim(),
@@ -38,6 +42,49 @@ DeepRead.prefs = {
       concurrency: Math.max(1, Math.min(64, this.number("llm.concurrency", 8))),
       extraHeaders,
     };
+  },
+
+  json(key, fallback) {
+    try {
+      return JSON.parse(String(this.get(key) || "")) || fallback;
+    }
+    catch (e) {
+      return fallback;
+    }
+  },
+
+  /** Models ticked for the current profile; the one in use is always included. */
+  enabledModels() {
+    const current = String(this.get("llm.model") || "").trim();
+    const saved = this.json("llm.models", []);
+    const list = (Array.isArray(saved) ? saved : []).filter((m) => typeof m === "string" && m.trim());
+    return current && !list.includes(current) ? [current, ...list] : list;
+  },
+
+  /** { [model]: { context, effort, detected } } */
+  modelOptions() {
+    const value = this.json("llm.modelOptions", {});
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  },
+
+  /** Change the model or a model's settings from the reader, keeping the saved profile in step. */
+  useModel(model, patch) {
+    const id = String(model || "").trim();
+    if (!id) return;
+    const list = this.enabledModels();
+    if (!list.includes(id)) list.push(id);
+    const models = JSON.stringify(list);
+    const options = this.modelOptions();
+    if (patch) options[id] = { ...options[id], ...patch };
+    this.set("llm.model", id);
+    this.set("llm.models", models);
+    this.set("llm.modelOptions", JSON.stringify(options));
+    const activeId = String(this.get("llm.activeProfile") || "");
+    const profiles = this.profiles();
+    const profile = profiles.find((p) => p.id === activeId);
+    if (!profile) return;
+    Object.assign(profile, { model: id, models: list, modelOptions: options });
+    this.set("llm.profiles", JSON.stringify(profiles));
   },
 
   /** Saved provider profiles (read-only; the runtime itself reads the flat llm.* prefs). */

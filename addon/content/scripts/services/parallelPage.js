@@ -1567,7 +1567,7 @@
     return DeepRead.ParallelInline.issue(unit, text) || (coversProse(unit, text) ? "" : "coverage");
   }
 
-  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, preview=false }) {
+  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, preview=false, limits }) {
     setContext(units,context);
     const copies = new Map(), pending = [];
     for (const u of units) {
@@ -1582,7 +1582,7 @@
     for (const u of pending) {
       const length = (u.modelText || u.styled || u.source).length +
         (u.tokens || []).reduce((n, t) => n + t.source.length + t.display.length + 24, 0);
-      if (batch.length && (batch.length >= 6 || cost + length > 3600)) {
+      if (batch.length && (batch.length >= (limits?.units || 6) || cost + length > (limits?.chars || 3600))) {
         batches.push(batch);
         batch = [];
         cost = 0;

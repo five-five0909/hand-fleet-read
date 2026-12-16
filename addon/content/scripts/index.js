@@ -45,6 +45,7 @@
     "reader/parallelPDF.js",
     "reader/parallelExport.js",
     "reader/translationOptions.js",
+    "reader/translationReview.js",
     "reader/nativeParallelView.js",
     "reader/parallelReader.js",
     "reader/session.js",

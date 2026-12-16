@@ -74,6 +74,7 @@
       if (this.closed) return;
       this.right = appOf(secondary);
       const rightDoc = (this.rightDoc = Components.utils.unwaiveXrays(secondary._iframeWindow.document));
+      DeepRead.UI?.install(rightDoc);
       const sheet = DeepRead.util.readyStylesheet(
         rightDoc,
         "chrome://deepread/content/styles/parallel.css",
@@ -143,6 +144,46 @@
         outer.addEventListener(type, toolbarInput, true);
         this.cleanup.push(() => outer.removeEventListener(type, toolbarInput, true));
       }
+      // Hold Alt to temporarily peek through the translated overlay at the original PDF.
+      const setPeek = (active) => {
+        if (!Components.utils.isDeadWrapper(rightDoc)) {
+          const on = !!active && this.mode !== "original";
+          rightDoc.documentElement?.toggleAttribute("data-peek-original", on);
+          if (on) {
+            rightDoc.documentElement?.setAttribute("data-peek-label", tr("透视原稿（松开 Alt 恢复译文）", "Peeking original (release Alt)"));
+            this.clearHighlight();
+          } else {
+            rightDoc.documentElement?.removeAttribute("data-peek-label");
+          }
+        }
+      };
+      const onKeyDown = (e) => {
+        if (e.key === "Alt" && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
+            !this.reader.optionsDialog && !this.reader.reviewDialog && !this.reader.passageDialog) {
+          setPeek(true);
+        }
+      };
+      const onKeyUp = (e) => { if (e.key === "Alt") setPeek(false); };
+      const onBlur = () => setPeek(false);
+      this._clearPeek = () => setPeek(false);
+      const keyWins = [...new Set([
+        outer.defaultView,
+        this.left.pdfViewer.container.ownerDocument.defaultView,
+        rightDoc.defaultView
+      ].filter(Boolean))];
+      for (const w of keyWins) {
+        w.addEventListener("keydown", onKeyDown, true);
+        w.addEventListener("keyup", onKeyUp, true);
+        w.addEventListener("blur", onBlur);
+        this.cleanup.push(() => {
+          try {
+            w.removeEventListener("keydown", onKeyDown, true);
+            w.removeEventListener("keyup", onKeyUp, true);
+            w.removeEventListener("blur", onBlur);
+          } catch {}
+        });
+      }
+      this.cleanup.push(() => setPeek(false));
       this.ready = true;
       const observer = new outer.defaultView.MutationObserver(() => {
         if (
@@ -174,6 +215,7 @@
       const previous = viewers[this.visibleSide()];
       this.layoutAnchor ||= { anchor: position(previous), scale: previous.currentScaleValue };
       this.mode = mode;
+      if (mode === "original") this._clearPeek?.();
       this.reader.queueAuto();
       this.driver = this.visibleSide();
       this.internal._lastViewPrimary = this.driver === 0;
@@ -480,7 +522,7 @@
             sentence < 0 ? "dr-native-outline" : "dr-native-outline dr-native-sentence-outline");
           outline.setAttribute("aria-hidden", "true");
           Object.assign(outline.style, {
-            position:"absolute",pointerEvents:"none",zIndex:"5",outline:sentence < 0 ? "1.5px solid #387ab2" : "",
+            position:"absolute",pointerEvents:"none",zIndex:"5",outline:sentence < 0 ? "1px solid rgba(56, 122, 178, 0.45)" : "",
             left:l/width*100+"%",top:t/height*100+"%",width:w/width*100+"%",height:h/height*100+"%"
           });
           div.append(outline);
@@ -520,6 +562,7 @@
         } catch {}
       this.clearPages();
       if (this.rightDoc && !Components.utils.isDeadWrapper(this.rightDoc)) {
+        DeepRead.UI?.uninstall(this.rightDoc);
         DeepRead.PaperType.remove(this.rightDoc);
         for (const id of ["deepread-native-page-css", "deepread-native-math-css"])
           this.rightDoc.getElementById(id)?.remove();

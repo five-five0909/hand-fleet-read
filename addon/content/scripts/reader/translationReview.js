@@ -10,6 +10,8 @@
     const title = tr(`校译第 ${page.index+1} 页`, `Review page ${page.index+1}`);
     const dialog = reader.reviewDialog = el("dialog",{class:"dr-translation-options dr-translation-review","aria-label":title});
     const heading = el("h2",{},title);
+    const emptyHint = el("p",{class:"dr-review-empty",hidden:!!units.length},
+      tr("本页尚无已译段落，可先在下方管理个人术语表。", "No translated passages on this page yet. You can manage your personal glossary below."));
     const status = el("p",{class:"dr-options-status",role:"status"});
     const view = el("fieldset",{hidden:!units.length});
     const picker = el("select",{name:"passage"});
@@ -18,7 +20,7 @@
       picker.append(el("option",{value:i},`${i+1} · ${source.slice(0,64)}${source.length>64 ? "…" : ""}`));
     }
     const marked = reader.native?.marked;
-    if (marked && reader.target.stage.contains(marked)) {
+    if (marked && !Components.utils?.isDeadWrapper?.(marked) && reader.target?.stage?.contains(marked)) {
       const i = units.indexOf(page.units[Number(marked.dataset.sourceUnit)]);
       if (i >= 0) picker.value = String(i);
     }
@@ -46,7 +48,15 @@
     }
     picker.addEventListener("change",populatePassage);
     draft.addEventListener("input",() => {
-      save.disabled = !draft.value.trim() || draft.value.trim() === units[Number(picker.value)]?.translation;
+      const dirty = !!draft.value.trim() && draft.value.trim() !== units[Number(picker.value)]?.translation;
+      save.disabled = !dirty;
+      if (dirty) status.textContent = tr("有未保存的修改（Ctrl+Enter 可直接保存）", "Unsaved edits (Ctrl+Enter to save)");
+    });
+    draft.addEventListener("keydown",(event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !save.disabled && !view.disabled) {
+        event.preventDefault();
+        revise(false);
+      }
     });
     async function revise(restore) {
       view.disabled = true;
@@ -98,6 +108,14 @@
         status.textContent = DeepRead.util.formatError(error);
       }
     });
+    const submitTermOnEnter = (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        add.click();
+      }
+    };
+    original.addEventListener("keydown", submitTermOnEnter);
+    target.addEventListener("keydown", submitTermOnEnter);
     remove.addEventListener("click",() => {
       terms.setUserTerm(page.language,list.value,"");
       populateTerms();
@@ -110,11 +128,20 @@
       el("div",{class:"dr-review-actions"},remove,add)));
     populateTerms();
 
-    dialog.append(heading,view,glossary,status,el("button",{type:"button",onclick:() => dialog.close()},tr("关闭", "Close")));
+    const footer = el("div",{class:"dr-options-actions"},
+      el("button",{type:"button",onclick:() => { if (!view.disabled) dialog.close(); }},tr("关闭", "Close")));
+    dialog.append(heading,emptyHint,view,glossary,status,footer);
+    DeepRead.util.wireDialogBackdrop(dialog, () => { if (!view.disabled) dialog.close(); });
+    dialog.addEventListener("cancel",(event) => {
+      if (view.disabled) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    });
     dialog.addEventListener("close",() => {
       dialog.remove();
       if (reader.reviewDialog === dialog) reader.reviewDialog = null;
-      if (reader.root) reader.exportControl.focus({preventScroll:true});
+      if (reader.root) (reader.reviewButton || reader.exportControl).focus({preventScroll:true});
     },{once:true});
     reader.root.append(dialog);
     dialog.showModal();

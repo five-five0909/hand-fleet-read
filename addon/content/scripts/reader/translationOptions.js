@@ -38,6 +38,28 @@
     range.name = "range";
     range.placeholder = "1,3-5,8-";
     const custom = row(tr("PDF 页码（从 1 开始）", "PDF page numbers (starting at 1)"), range);
+    let modelPick, effortPick, promptPick;
+    if (retranslate) {
+      const cfg = DeepRead.prefs.llmConfig();
+      const options = DeepRead.prefs.modelOptions();
+      const models = DeepRead.prefs.enabledModels();
+      modelPick = select(tr("翻译模型", "Model"), "model", models.map((id) => {
+        const size = DeepRead.LLM.formatTokens(options[id]?.context || options[id]?.detected);
+        return [id, size ? `${id} · ${size}` : id];
+      }));
+      modelPick.value = cfg.model;
+      effortPick = select(tr("思考强度", "Reasoning"), "effort",
+        ["", ...DeepRead.LLM.EFFORTS].map((e) => [e, DeepRead.LLM.effortLabel(e)]));
+      effortPick.value = options[cfg.model]?.effort || "";
+      modelPick.addEventListener("change", () => {
+        const nextOpts = DeepRead.prefs.modelOptions();
+        effortPick.value = nextOpts[modelPick.value]?.effort || "";
+      });
+      const promptKeys = DeepRead.TranslationPrompts?.PRESET_KEYS || ["standard", "academic", "faithful", "fluent", "custom"];
+      const promptLabel = (k) => DeepRead.TranslationPrompts?.presetLabel ? DeepRead.TranslationPrompts.presetLabel(k) : k;
+      promptPick = select(tr("翻译提示词", "Prompt"), "prompt", promptKeys.map((k) => [k, promptLabel(k)]));
+      promptPick.value = DeepRead.prefs.get("translation.promptPreset") || "standard";
+    }
     const layout = select(tr("PDF 版式", "PDF layout"), "layout", [
       ["parallel", tr("原译文左右并排", "Side by side")],
       ["alternating", tr("原译文逐页交替", "Alternating pages")],
@@ -101,10 +123,20 @@
       if (busy) return;
       try {
         const indices = pages();
+        if (retranslate && modelPick && !modelPick.options.length) {
+          status.textContent = tr("请先在设置中配置翻译模型。", "Configure a translation model in settings first.");
+          translate.disabled = save.disabled = true;
+          return;
+        }
         status.textContent = tr("已选 ", "Selected ") + indices.length + tr(" 页", " pages");
-        if (redo.checked) status.textContent += DeepRead.prefs.get("cache.backupOnRetranslate") !== false
-          ? tr("。开始前备份旧译文，可从对照工具栏恢复本页。", ". Previous translations are backed up for page restoration.")
-          : tr("。旧译文将被清除，且不会备份。", ". Previous translations will be cleared without backup.");
+        if (redo.checked) {
+          if (DeepRead.prefs.get("cache.separateModels") === true) {
+            status.textContent += tr("（按模型与提示词独立缓存）", " (isolated cache per model/prompt)");
+          }
+          status.textContent += DeepRead.prefs.get("cache.backupOnRetranslate") !== false
+            ? tr("。开始前备份旧译文，失败自动恢复，也可手动恢复本页。", ". Previous translations are backed up and auto-restored on failure.")
+            : tr("。旧译文将被清除，且不会备份。", ". Previous translations will be cleared without backup.");
+        }
         range.removeAttribute("aria-invalid");
         translate.disabled = save.disabled = false;
       } catch (error) {
@@ -115,6 +147,15 @@
     }
     fields.addEventListener("input", refresh);
     fields.addEventListener("change", refresh);
+    scope.addEventListener("change", () => {
+      if (scope.value === "range") range.focus();
+    });
+    range.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !translate.disabled && !busy) {
+        event.preventDefault();
+        run(false);
+      }
+    });
     const saveScope = async () => {
       if (busy) return;
       busy = fields.disabled = translate.disabled = save.disabled = true;
@@ -138,6 +179,7 @@
       } else panel.close();
     }
     close.addEventListener("click", dismiss);
+    DeepRead.util.wireDialogBackdrop(panel, () => { if (!busy) panel.close(); });
     panel.addEventListener("cancel", (event) => {
       event.stopPropagation();
       event.preventDefault();
@@ -163,6 +205,20 @@
       observer.observe(reader.status, { subtree: true, childList: true, characterData: true });
       let message;
       try {
+        if (retranslate && modelPick && effortPick && promptPick) {
+          const prevCfg = DeepRead.prefs.llmConfig();
+          const prevPrompt = DeepRead.prefs.get("translation.promptPreset") || "standard";
+          const pickedModel = modelPick.value || prevCfg.model;
+          const pickedEffort = effortPick.value;
+          const pickedPrompt = promptPick.value;
+          const promptChanged = pickedPrompt !== prevPrompt;
+          if (promptChanged) DeepRead.prefs.set("translation.promptPreset", pickedPrompt);
+          if (pickedModel && (pickedModel !== prevCfg.model || pickedEffort !== prevCfg.reasoningEffort)) {
+            await reader.useModel(pickedModel, { effort: pickedEffort });
+          } else if (promptChanged && reader.cacheMode) {
+            await reader.readSignature();
+          }
+        }
         if (exporting) {
           const result = await reader.savePDF("selection", null, {
             indices,

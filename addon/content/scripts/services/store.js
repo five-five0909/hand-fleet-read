@@ -169,15 +169,161 @@ DeepRead.Store = {
     await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=?", [key]);
   },
 
-  async comparisonData(key, fingerprint, slot) {
+  async comparisonData(key, fingerprint, slot, { shared = true } = {}) {
     if (!fingerprint) return null;
-    const raw = await this.db.valueQueryAsync("SELECT payload FROM comparison_cache WHERE attachment_key=? AND fingerprint=? AND slot=?", [key, fingerprint, slot]);
+    let raw = await this.db.valueQueryAsync("SELECT payload FROM comparison_cache WHERE attachment_key=? AND fingerprint=? AND slot=?", [key, fingerprint, slot]);
+    if (!raw && shared && DeepRead.prefs?.get?.("cache.shareByFingerprint") !== false &&
+        !slot.startsWith("backup:") && !slot.startsWith("mineru-download:")) {
+      raw = await this.db.valueQueryAsync("SELECT payload FROM comparison_cache WHERE fingerprint=? AND slot=? AND attachment_key<>? LIMIT 1", [fingerprint, slot, key]);
+    }
     return raw ? JSON.parse(raw) : null;
+  },
+
+  async hasComparisonBackup(key, fingerprint, slot) {
+    if (!fingerprint || !this.db) return false;
+    return !!(await this.db.valueQueryAsync(
+      "SELECT 1 FROM comparison_cache WHERE attachment_key=? AND fingerprint=? AND slot=? LIMIT 1",
+      [key, fingerprint, "backup:" + slot]
+    ));
   },
 
   async saveComparisonData(key, fingerprint, slot, data) {
     if (fingerprint) await this.db.queryAsync("INSERT OR REPLACE INTO comparison_cache (attachment_key, fingerprint, slot, payload) VALUES (?, ?, ?, ?)",
       [key, fingerprint, slot, JSON.stringify(data)]);
+  },
+
+  async cacheStats() {
+    if (!this.db) return { papers: 0, translatedPages: 0, parseEntries: 0, backups: 0, bytes: 0 };
+    const rows = await this.db.queryAsync(`
+      SELECT
+        COUNT(DISTINCT attachment_key) AS papers,
+        SUM(CASE WHEN slot LIKE 'page:%' THEN 1 ELSE 0 END) AS translatedPages,
+        SUM(CASE WHEN slot LIKE 'parse:%' OR slot LIKE 'range-parse:%' THEN 1 ELSE 0 END) AS parseEntries,
+        SUM(CASE WHEN slot LIKE 'backup:%' THEN 1 ELSE 0 END) AS backups,
+        COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS bytes
+      FROM comparison_cache
+    `);
+    const r = (rows && rows[0]) || {};
+    return {
+      papers: Number(r.papers) || 0,
+      translatedPages: Number(r.translatedPages) || 0,
+      parseEntries: Number(r.parseEntries) || 0,
+      backups: Number(r.backups) || 0,
+      bytes: Number(r.bytes) || 0,
+    };
+  },
+
+  async pruneOrphanCache() {
+    if (!this.db) return { removedPapers: 0, removedRows: 0 };
+    const keyRows = await this.db.queryAsync("SELECT DISTINCT attachment_key FROM comparison_cache");
+    const orphans = [];
+    for (const row of keyRows || []) {
+      const k = String(row.attachment_key || "");
+      const m = /^(\d+)_([A-Za-z0-9]+)$/.exec(k);
+      if (!m) continue;
+      let exists = true;
+      try {
+        if (typeof Zotero !== "undefined" && Zotero.Items?.getByLibraryAndKeyAsync) {
+          const item = await Zotero.Items.getByLibraryAndKeyAsync(Number(m[1]), m[2]);
+          exists = !!(item && !item.deleted);
+        }
+      } catch (e) {
+        exists = true;
+      }
+      if (!exists) orphans.push(k);
+    }
+    let removedRows = 0;
+    if (orphans.length) {
+      await this.db.executeTransaction(async () => {
+        for (const k of orphans) {
+          const cnt = Number(await this.db.valueQueryAsync("SELECT COUNT(*) FROM comparison_cache WHERE attachment_key=?", [k])) || 0;
+          removedRows += cnt;
+          await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=?", [k]);
+          await this.db.queryAsync("DELETE FROM papers WHERE attachment_key=?", [k]);
+          await this.db.queryAsync("DELETE FROM chats WHERE attachment_key=?", [k]);
+        }
+      });
+      if (removedRows > 0) DeepRead.prefs?.set?.("cache.revision", String(Date.now()));
+    }
+    return { removedPapers: orphans.length, removedRows };
+  },
+
+  async clearCache({ keepParse = false } = {}) {
+    if (!this.db) return { removedRows: 0 };
+    const where = keepParse
+      ? "WHERE slot LIKE 'page:%' OR slot LIKE 'backup:%' OR slot LIKE 'terms:%'"
+      : "";
+    const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache ${where}`)) || 0;
+    await this.db.queryAsync(`DELETE FROM comparison_cache ${where}`);
+    if (removedRows > 0) DeepRead.prefs?.set?.("cache.revision", String(Date.now()));
+    return { removedRows };
+  },
+
+  async exportCacheSnapshot() {
+    if (!this.db) throw new Error("Database not initialized");
+    const rows = await this.db.queryAsync(
+      "SELECT attachment_key, slot, fingerprint, payload FROM comparison_cache WHERE slot NOT LIKE 'backup:%' AND slot NOT LIKE 'mineru-download:%'"
+    );
+    const glossary = DeepRead.prefs?.json?.("translation.glossary", []) || [];
+    return {
+      format: "hand-fleet-read-cache-v1",
+      exportedAt: new Date().toISOString(),
+      rows: (rows || []).map((r) => ({
+        attachment_key: r.attachment_key,
+        slot: r.slot,
+        fingerprint: r.fingerprint,
+        payload: r.payload,
+      })),
+      glossary: Array.isArray(glossary) ? glossary : [],
+    };
+  },
+
+  async importCacheSnapshot(snapshot) {
+    if (!this.db) throw new Error("Database not initialized");
+    if (!snapshot || snapshot.format !== "hand-fleet-read-cache-v1" || !Array.isArray(snapshot.rows)) {
+      throw new Error(DeepRead.bilingual("缓存文件格式不受支持。", "Unsupported cache file format."));
+    }
+    let importedRows = 0;
+    let skippedRows = 0;
+    await this.db.executeTransaction(async () => {
+      for (const r of snapshot.rows) {
+        if (!r || typeof r.attachment_key !== "string" || typeof r.slot !== "string" ||
+            typeof r.fingerprint !== "string" || typeof r.payload !== "string") {
+          skippedRows++;
+          continue;
+        }
+        const exists = await this.db.valueQueryAsync(
+          "SELECT 1 FROM comparison_cache WHERE attachment_key=? AND slot=? LIMIT 1",
+          [r.attachment_key, r.slot]
+        );
+        if (exists) {
+          skippedRows++;
+          continue;
+        }
+        await this.db.queryAsync(
+          "INSERT OR IGNORE INTO comparison_cache (attachment_key, slot, fingerprint, payload) VALUES (?, ?, ?, ?)",
+          [r.attachment_key, r.slot, r.fingerprint, r.payload]
+        );
+        importedRows++;
+      }
+    });
+    if (Array.isArray(snapshot.glossary) && snapshot.glossary.length && DeepRead.prefs?.json) {
+      const current = DeepRead.prefs.json("translation.glossary", []);
+      const existing = Array.isArray(current) ? current.slice() : [];
+      const seen = new Set(existing.map((e) => `${e.language || ""}\n${(e.source || "").toLowerCase()}`));
+      let added = false;
+      for (const entry of snapshot.glossary) {
+        if (!entry?.source || !entry?.target) continue;
+        const key = `${entry.language || ""}\n${String(entry.source).toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        existing.push(entry);
+        added = true;
+      }
+      if (added) DeepRead.prefs.set("translation.glossary", JSON.stringify(existing));
+    }
+    if (importedRows > 0) DeepRead.prefs?.set?.("cache.revision", String(Date.now()));
+    return { importedRows, skippedRows };
   },
 
   async savePaperTerms(key, fingerprint, language, terms, suffix = "") {
@@ -189,18 +335,23 @@ DeepRead.Store = {
 
   async restartComparisonTranslations(key, fingerprint, language, indices, suffix = "", backup = false) {
     const state = { generation: crypto.randomUUID(), translations: [] };
+    const backedUp = [];
     if (fingerprint) await this.db.executeTransaction(async () => {
       for (const index of indices) {
         const slot = `page:${index}:${language}${suffix}`;
         if (backup) {
           const old = await this.comparisonData(key, fingerprint, slot);
-          if ((old?.translations ?? old ?? []).length) await this.saveComparisonData(key, fingerprint, "backup:" + slot, old);
+          if ((old?.translations ?? old ?? []).length) {
+            await this.saveComparisonData(key, fingerprint, "backup:" + slot, old);
+            backedUp.push(index);
+          }
         }
         await this.saveComparisonData(key, fingerprint, slot, state);
       }
       await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=? AND fingerprint=? AND slot=?",
         [key, fingerprint, "terms:v1:" + language + suffix]);
     });
+    state.backedUp = backedUp;
     return state;
   },
 

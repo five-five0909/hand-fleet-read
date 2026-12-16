@@ -23,5 +23,21 @@
     const expanded = text.replace(/\$\{(langFrom|langTo|sourceText)\}/g, (_, key) => values[key]);
     return text.includes("${sourceText}") ? expanded : expanded + "\n\n" + sourceText;
   }
-  DeepRead.TranslationPrompts = { template, render };
+  const PRESET_KEYS = ["standard", "academic", "faithful", "fluent", "custom"];
+  function presetLabel(key) {
+    const [zh, en] = {
+      standard: ["默认 · 原版对照", "Default · PDF layout"],
+      academic: ["学术精译 · LaTeX 与表格", "Academic · LaTeX and tables"],
+      faithful: ["忠实直译", "Faithful"],
+      fluent: ["自然流畅", "Fluent"],
+      custom: ["自定义", "Custom"],
+    }[key] || ["默认 · 原版对照", "Default · PDF layout"];
+    return DeepRead.bilingual(zh, en);
+  }
+  function isCustomized(key) {
+    if (!Object.hasOwn(presets, key) || key === "standard") return false;
+    const saved = String(DeepRead.prefs.get("translation.prompt." + key) || "");
+    return !!saved.trim() && saved !== presets[key];
+  }
+  DeepRead.TranslationPrompts = { template, render, PRESET_KEYS, presetLabel, isCustomized };
 })();
