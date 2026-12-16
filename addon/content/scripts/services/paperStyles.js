@@ -9,24 +9,47 @@
   const bibliographyHeading =
     /^(?:[\d.]+\s+)?(?:references(?: and notes)?|bibliography|literature cited|works cited|参考文献|參考文獻)[.:：]?$/iu;
 
-  function make(base = 10, proseStep, language = "zh") {
+  function typographyMode() {
+    return DeepRead.prefs?.get?.("reading.googleTypography") === true ? "google" : "academic";
+  }
+
+  function make(base = 10, proseStep, language = "zh", style = "academic") {
     const simplified = /^(?:zh|zh-CN|zh-Hans)$/iu.test(language);
-    const bodySize = simplified ? .955 : 1.025, bodyWeight = simplified ? 500 : 400;
-    const captionWeight = simplified ? 550 : 400;
-    const rows = {
+    const google = style === "google";
+    const bodySize = google ? (simplified ? .94 : 1.0) : (simplified ? .955 : 1.025);
+    const bodyWeight = google ? 400 : (simplified ? 500 : 400);
+    const captionWeight = google ? 400 : (simplified ? 550 : 400);
+    // Unified academic publication standard (default) vs Google Docs / Quiet Notes mode:
+    // - Academic: bold sans headings + serif body/captions/notes/tables + sans figure labels
+    // - Google: unified clean sans, soft charcoal ink, 0.03em tracking, airy leading & scale
+    const rows = google ? {
+      body: [bodySize, 1.44, 0.55, 0.55, "sans", bodyWeight],
+      list: [bodySize, 1.44, 0.32, 0.32, "sans", bodyWeight],
+      documentTitle: [1.6, 1.98, 0.85, 0.6, "sans", 700],
+      runningTitle: [0.88, 1.2, 0, 0, "sans", 400],
+      heading: [1.28, 1.58, 0.8, 0.45, "sans", 700],
+      subheading: [1.10, 1.38, 0.6, 0.38, "sans", 600],
+      figureCaption: [0.88, 1.26, 0.3, 0.3, "sans", captionWeight],
+      tableCaption: [0.88, 1.26, 0.3, 0.3, "sans", captionWeight],
+      algorithmCaption: [0.88, 1.26, 0.3, 0.3, "sans", captionWeight],
+      reference: [0.86, 1.18, 0.25, 0.25, "sans", 400],
+      footnote: [0.82, 1.14, 0.25, 0.25, "sans", 400],
+      metadata: [0.85, 1.16, 0.25, 0.25, "sans", 400],
+      contents: [0.9, 1.24, 0.28, 0.28, "sans", 400]
+    } : {
       body: [bodySize, 1.35, 0.45, 0.45, "serif", bodyWeight],
       list: [bodySize, 1.35, 0.25, 0.25, "serif", bodyWeight],
-      documentTitle: [1.8, 2.12, 0.8, 0.55, "serif", 700],
-      runningTitle: [1, 1.2, 0, 0, "serif", bodyWeight],
-      heading: [1.25, 1.52, 0.7, 0.4, "serif", 700],
-      subheading: [1.05, 1.32, 0.55, 0.35, "serif", 700],
-      figureCaption: [0.9, 1.15, 0.25, 0.25, "serif", captionWeight],
-      tableCaption: [0.9, 1.15, 0.25, 0.25, "serif", captionWeight],
-      algorithmCaption: [0.9, 1.15, 0.25, 0.25, "serif", captionWeight],
-      reference: [0.88, 1.08, 0.22, 0.22],
-      footnote: [0.8, 1.0, 0.22, 0.22],
-      metadata: [0.85, 1.06, 0.22, 0.22],
-      contents: [0.9, 1.15, 0.25, 0.25]
+      documentTitle: [1.8, 2.12, 0.8, 0.55, "sans", 700],
+      runningTitle: [0.9, 1.15, 0, 0, "serif", bodyWeight],
+      heading: [1.22, 1.5, 0.7, 0.4, "sans", 700],
+      subheading: [1.06, 1.32, 0.55, 0.35, "sans", 700],
+      figureCaption: [0.9, 1.18, 0.25, 0.25, "serif", captionWeight],
+      tableCaption: [0.9, 1.18, 0.25, 0.25, "serif", captionWeight],
+      algorithmCaption: [0.9, 1.18, 0.25, 0.25, "serif", captionWeight],
+      reference: [0.88, 1.08, 0.22, 0.22, "serif", bodyWeight],
+      footnote: [0.82, 1.04, 0.22, 0.22, "serif", bodyWeight],
+      metadata: [0.86, 1.08, 0.22, 0.22, "serif", bodyWeight],
+      contents: [0.9, 1.15, 0.25, 0.25, "serif", bodyWeight]
     };
     const roles = {};
     for (const [role, [size, step, before, after, family = "serif", weight = 400]] of Object.entries(rows)) {
@@ -37,15 +60,17 @@
         before: quarter(base * before),
         after: quarter(base * after),
         family,
-        weight
+        weight,
+        preset: style
       };
     }
     if (proseStep) {
       // Keep the document rhythm and enough leading for Chinese punctuation and math.
-      const step = Math.max(proseStep, quarter(base * 1.025) * 1.23);
+      const minFloor = google ? quarter(base * 1.025) * 1.34 : quarter(base * 1.025) * 1.23;
+      const step = Math.max(proseStep * (google ? 1.06 : 1), minFloor);
       roles.body.step=roles.list.step=quarter(step);
     }
-    return { base, roles };
+    return { base, style, roles };
   }
   const fallback = make();
 
@@ -101,11 +126,20 @@
 
   function resolve(session) {
     const doc = session.overlay?.app?.pdfDocument;
-    if (!doc || !session.pdfAdapter) return Promise.resolve(fallback);
+    const style = typographyMode();
+    if (!doc || !session.pdfAdapter) return Promise.resolve(make(10, null, "zh", style));
     const language = DeepRead.prefs?.language?.() || session.data?.language || "zh";
     const old = sessions.get(session);
-    if (old?.doc === doc && old.language === language) return old.promise;
-    const state = { doc, language, profile: null };
+    if (old?.doc === doc && old.language === language && old.style === style) return old.promise;
+    const state = { doc, language, style, profile: null };
+    // Reuse sampled PDF base size & pitch when only the typography preset switched.
+    if (old?.doc === doc && old.sampled) {
+      state.sampled = old.sampled;
+      state.cover = old.cover;
+      state.promise = Promise.resolve((state.profile = make(old.sampled.size, old.sampled.pitch, language, style)));
+      sessions.set(session, state);
+      return state.promise;
+    }
     const adapter = session.pdfAdapter().pdfDocument;
     const count = adapter.numPages || doc.numPages;
     const pages = new Set(
@@ -138,7 +172,9 @@
       const winner = [...counts].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
       const size = winner?.[0] || 10;
       const pitch = [...(leading.get(size) || [])].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
-      return (state.profile = make(size, pitch?.[1] >= 4 ? pitch[0] : null, language));
+      const measuredPitch = pitch?.[1] >= 4 ? pitch[0] : null;
+      state.sampled = { size, pitch: measuredPitch };
+      return (state.profile = make(size, measuredPitch, language, style));
     })();
     sessions.set(session, state);
     return state.promise;
@@ -316,7 +352,9 @@
       s.length < 165 &&
       !/[,.!?:;，。！？：；][”’"']?$/u.test(s) &&
       !p.context?.length &&
-      !/^(?:\p{Ll}|We\s|Our\s|The\s|This\s|These\s|To\s|Let\s|In\s)/u.test(s) &&
+      !(p.rects?.length > 1 && p.size >= profile.base * 0.87) &&
+      !(p.size >= profile.base * 0.87 && /[,;:⟦$]/u.test(s)) &&
+      !/^(?:\p{Ll}|We\s|Our\s|The\s|This\s|These\s|To\s|Let\s|In\s|For\s|With\s|Where\s|Here\s|By\s|From\s|Note\s|Since\s|Because\s|Although\s|However\s|Therefore\s|Thus\s|Hence\s|Next\s|Finally\s|As\s|If\s|When\s|While\s)/u.test(s) &&
       (p.size < profile.base * 0.87 || s.split(/\s+/u).length <= 8) &&
       !/\b(?:is|are|was|were|has|have|will|can)\b/iu.test(s)
     )
@@ -488,33 +526,35 @@
     if (!style) return style;
     const heading = ["documentTitle", "heading", "subheading"].includes(style.role);
     if (!heading && !style.role.endsWith("Caption")) return style;
-    const family = unit.fontFamily || style.family;
-    const italic = !!(heading && unit.allItalic);
+    // Keep the unified role family instead of letting mixed source PDF fonts
+    // turn captions into bold sans or headings into mixed serif/sans.
+    const family = style.family;
+    const italic = false;
     const size = style.role === "documentTitle" && unit.printedTitleSize < style.size * .93
       ? unit.printedTitleSize : style.size;
-    if (family === style.family && !italic && size === style.size) return style;
-    const weight = family === "sans" && style.weight === 550 ? 500 : style.weight;
-    return { ...style, size, step:quarter(style.step * size / style.size), family, italic, weight };
+    if (size === style.size) return style;
+    return { ...style, size, step:quarter(style.step * size / style.size), family, italic };
   }
 
-  // Match native table cells and diagram labels to their measured face.
-  // Tiny axes and OCR labels without font metadata retain regular strokes.
-  function labelFace(unit, language) {
+  // Standardized academic faces for graphics and tables:
+  // - Academic: table cells serif (bold headers), diagram labels sans
+  // - Google Docs mode: unified clean sans for both tables and diagrams
+  function labelFace(unit, language, style = typographyMode()) {
     const table = unit.role === "table_label";
     if (!table && unit.role !== "figure_label") return null;
     const simpleHan = /^(?:zh|zh-CN|zh-Hans)$/iu.test(language);
-    const native = unit.matched && !unit.inkMask && !!unit.fontFamily;
-    const family = simpleHan && (table || native) ? (unit.fontFamily || "serif")
-      : !table || (unit.sans && !/^zh(?:-|$)/iu.test(language)) ? "sans" : "serif";
-    const medium = simpleHan && (table || (native && unit.size >= 6));
-    return {family, weight:unit.labelBold ? 700 : medium ? 500 : 400};
+    const google = style === "google";
+    const family = google || !table ? "sans" : "serif";
+    const medium = !google && simpleHan && (table || (unit.size >= 6 && !unit.inkMask));
+    return {family, weight:unit.labelBold ? (google ? 600 : 700) : medium ? 500 : 400};
   }
 
-  function applyLabelFace(node, unit, language) {
-    const style = labelFace(unit,language);
-    if (!style) return;
-    node.classList.toggle("dr-paper-sans",style.family === "sans");
-    node.style.fontWeight = String(style.weight);
+  function applyLabelFace(node, unit, language, style = typographyMode()) {
+    const face = labelFace(unit, language, style);
+    if (!face) return;
+    node.classList.toggle("dr-paper-sans", face.family === "sans");
+    node.classList.toggle("dr-paper-google", style === "google");
+    node.style.fontWeight = String(face.weight);
   }
 
   function sourceFamily(name) {
@@ -536,8 +576,9 @@
     node.style.fontWeight = String(style.weight);
     node.style.fontStyle = style.italic ? "italic" : "normal";
     node.classList.toggle("dr-paper-sans", style.family === "sans");
+    node.classList.toggle("dr-paper-google", style.preset === "google");
   }
-  DeepRead.PaperStyles = {styleFor,labelFace,applyLabelFace,sourceFamily,referenceHeading: text => bibliographyHeading.test(text.trim()),
+  DeepRead.PaperStyles = {styleFor,labelFace,applyLabelFace,sourceFamily,typographyMode,referenceHeading: text => bibliographyHeading.test(text.trim()),
     make,
     resolve,
     peek: (session) => sessions.get(session)?.profile || fallback,

@@ -166,10 +166,57 @@
       }, 60);
     }
 
+    syncGoogleButton() {
+      if (!this.googleButton) return;
+      const on = DeepRead.prefs.get("reading.googleTypography") === true;
+      this.googleButton.setAttribute("aria-pressed", String(on));
+      this.googleButton.textContent = on ? tr("谷歌排版：开", "Google style: on") : tr("谷歌排版", "Google style");
+    }
+
+    async applyTypographyChange(announce = false) {
+      if (!this.root) return;
+      this.syncGoogleButton();
+      const profile = await DeepRead.PaperStyles.resolve(this.session);
+      if (!this.root) return;
+      if (this.native?.pages?.size) {
+        for (const s of this.native.pages.values()) {
+          if (!s?.page?.units || s.controller.signal.aborted) continue;
+          s.page.styleProfile = profile;
+          this.paintSurface(s);
+        }
+      } else if (this.page) {
+        this.page.styleProfile = profile;
+        this.paint();
+      }
+      if (announce) {
+        const on = DeepRead.prefs.get("reading.googleTypography") === true;
+        this.setStatus(
+          on
+            ? tr("已开启谷歌文档柔和排版（无衬线 · 柔和灰墨 · 0.03em 字距）", "Google Docs quiet typography enabled")
+            : tr("已切回默认学术印刷排版（黑体标题 · 宋体正文）", "Switched back to academic print typography"),
+          "ok"
+        );
+      }
+    }
+
+    async toggleGoogleTypography() {
+      if (this.book || this.exportJob || this.page?.busy) return;
+      const next = DeepRead.prefs.get("reading.googleTypography") !== true;
+      this._googleTypography = next;
+      this._writingPrefs = true;
+      try {
+        DeepRead.prefs.set("reading.googleTypography", next);
+      } finally {
+        this._writingPrefs = false;
+      }
+      await this.applyTypographyChange(true);
+    }
+
     async syncExternalPrefs() {
       if (!this.root || this._writingPrefs) return;
       const activeEl = this.doc?.activeElement;
       if (activeEl !== this.modelPick && activeEl !== this.effortPick) this.fillModelPicks();
+      this.syncGoogleButton();
       if (DeepRead.prefs.get("reading.prefetchNext") !== true && this.prefetchJob) {
         this.prefetchJob.abort();
         this.prefetchJob = null;
@@ -178,16 +225,19 @@
       const nextCacheMode = DeepRead.prefs.get("cache.separateModels") === true;
       const nextShare = DeepRead.prefs.get("cache.shareByFingerprint") !== false;
       const nextRev = String(DeepRead.prefs.get("cache.revision") || "");
+      const nextTypography = DeepRead.prefs.get("reading.googleTypography") === true;
       const nextSignature = translationSignature();
       const nextLayout = DeepRead.RangeParser.layoutKey();
       const nextLanguage = DeepRead.prefs.language();
       const cacheInvalidated = nextRev !== this._cacheRevision || nextShare !== this._cacheShare;
+      const typographyChanged = nextTypography !== this._googleTypography;
       const needsReload = cacheInvalidated || nextCacheMode !== this.cacheMode ||
         (nextCacheMode && nextSignature !== this.cacheSignature) ||
         (!!this.page && (this.page.layoutKey !== nextLayout || this.page.language !== nextLanguage));
       this.cacheMode = nextCacheMode;
       this._cacheShare = nextShare;
       this._cacheRevision = nextRev;
+      this._googleTypography = nextTypography;
       await this.readSignature();
       if (!this.root) return;
       if (needsReload && this.native?.ready) {
@@ -199,6 +249,8 @@
         this.native.clearPages();
         await this.showPage(this.native.active ?? this.pageIndex, null, true);
         this.native.schedule();
+      } else if (typographyChanged) {
+        await this.applyTypographyChange(false);
       } else if (this.page) {
         this.updateStatus();
         if (this.autoEnabled) this.queueAuto();
@@ -218,6 +270,7 @@
       this.cacheMode = DeepRead.prefs.get("cache.separateModels") === true;
       this._cacheShare = DeepRead.prefs.get("cache.shareByFingerprint") !== false;
       this._cacheRevision = String(DeepRead.prefs.get("cache.revision") || "");
+      this._googleTypography = DeepRead.prefs.get("reading.googleTypography") === true;
       await this.readSignature();
       this.count = app.pdfDocument.numPages;
       const sheet=DeepRead.util.readyStylesheet(
@@ -279,6 +332,12 @@
         this.native?.setMode(this.viewMode.value);
       });
       actionsRow.append(this.viewMode);
+      this.googleButton = button(actionsRow, "dr-parallel-google", tr("谷歌排版", "Google style"), () =>
+        this.toggleGoogleTypography());
+      this.googleButton.title = tr("按 Google Docs / Quiet Notes 规范美化译文排版（统一无衬线、柔和灰墨、0.03em 字距、舒展行距）；即时生效，无需重译。",
+        "Apply Google Docs / Quiet Notes quiet sans typography (soft charcoal ink, 0.03em tracking, airy leading) without retranslating.");
+      this.syncGoogleButton();
+      this.googleButton.disabled = true;
       this.modelPick = h(doc, "select", "dr-parallel-model");
       this.modelPick.setAttribute("aria-label", tr("翻译模型", "Translation model"));
       this.modelPick.addEventListener("change", () => this.useModel(this.modelPick.value));
@@ -298,7 +357,7 @@
           "llm.model", "llm.models", "llm.modelOptions", "llm.profiles", "llm.activeProfile",
           "llm.baseURL", "llm.temperature", "llm.jsonMode",
           "cache.separateModels", "cache.shareByFingerprint", "cache.revision",
-          "reading.prefetchNext", "translation.promptPreset",
+          "reading.prefetchNext", "reading.googleTypography", "translation.promptPreset",
           "translation.prompt.academic", "translation.prompt.faithful", "translation.prompt.fluent", "translation.prompt.custom",
           "parser.provider", "parser.paddleModel", "language"
         ];
@@ -534,6 +593,7 @@
             this.restoreButton.disabled =
               true;
           if (this.reviewButton) this.reviewButton.disabled = true;
+          if (this.googleButton) this.googleButton.disabled = true;
           if (this.modelPick) this.modelPick.disabled = this.effortPick.disabled = true;
           this.setStatus(tr(`正在显示第 ${index + 1} 页…`, `Loading page ${index + 1}…`), "busy");
         }
@@ -800,20 +860,15 @@
       }
       PLAN.setContext(page.units,page.context);
       PLAN.hydrate(page.units, saved);
-      if (page.styleProfile) {
-        styles.classify(page.units,page.styleProfile,structure,page.view,Math.hypot(page.transform[0],page.transform[1]));
-        page.equations=items.filter(it=>["equation","formula","interline_equation"].includes(it.type))
-          .map(it=>PLAN.fromPermille(it.bbox,page.view)).filter(Boolean).map(rect=>project(rect,page.transform));
-      }
-      page.units = page.units.filter(unit =>
-        (figures || unit.role !== "figure_label") && (tables || unit.role !== "table_label"));
       // After OCR planning, compare actual PDF lines with the frames that will
-      // be painted. A retained English line must be translated or reported.
+      // be painted. Recover retained English lines BEFORE style classification
+      // so recovered prose inherits the exact same unified body typography.
       if (provider.startsWith("paddleocr:") && source?.length && !page.bibliographyOnly) {
         const uncovered = DeepRead.TextLayerParser.uncoveredLines(page, page.units, items);
         if (uncovered.length) {
           const recovered = PLAN.plan({items:uncovered, chars:page.chars, view:page.view, language:page.language, paragraphs:[]});
           for (const u of recovered) {
+            u.recoveredProse = true;
             // Avoid painting over OCR blocks, artwork or neighbouring text.
             if (page.units.some(v => v.rect && u.rect && v.rect[0]<u.rect[2] && v.rect[2]>u.rect[0] && v.rect[1]<u.rect[3] && v.rect[3]>u.rect[1])) u.placed = false;
           }
@@ -821,6 +876,20 @@
           PLAN.hydrate(page.units, saved);
         }
       }
+      if (page.styleProfile) {
+        const userUnit = Math.hypot(page.transform[0],page.transform[1]);
+        styles.classify(page.units,page.styleProfile,structure,page.view,userUnit);
+        const bodyFloor = (page.styleProfile.base / userUnit) * 0.85;
+        for (const u of page.units) {
+          if (u.recoveredProse && !u.typeRole && u.role === "text" && !u.verifiedLabel && u.size >= bodyFloor) {
+            u.typeRole = "body";
+          }
+        }
+        page.equations=items.filter(it=>["equation","formula","interline_equation"].includes(it.type))
+          .map(it=>PLAN.fromPermille(it.bbox,page.view)).filter(Boolean).map(rect=>project(rect,page.transform));
+      }
+      page.units = page.units.filter(unit =>
+        (figures || unit.role !== "figure_label") && (tables || unit.role !== "table_label"));
     }
 
     async parseDocument(page, signal, force = false) {
@@ -1627,6 +1696,9 @@
       if (this.reviewButton) {
         this.reviewButton.disabled = !units || busy;
       }
+      if (this.googleButton) {
+        this.googleButton.disabled = !units || busy;
+      }
       this.restoreButton.hidden = !this.page?.hasBackup;
       this.restoreButton.disabled = !units || busy;
       this.retranslateButton.disabled = this.exportControl.disabled = !units || busy;
@@ -1766,7 +1838,7 @@
           for (const mark of fragment.querySelectorAll("em, i"))
             if (!mark.closest("[role=math]")) mark.replaceWith(...mark.childNodes);
         }
-        if (type?.role.endsWith("Caption") && !u.matched) DeepRead.PaperStyles.captionLabel(fragment);
+        if (type?.role.endsWith("Caption")) DeepRead.PaperStyles.captionLabel(fragment);
         if(!u.title && !u.caption && /^zh(?:-|$)/i.test(page.language)) DeepRead.PaperType.separateLead(fragment,u.modelText);
         if (!rects.length || colors.some((c) => !c)) {
           if (artwork) page.originalArtwork++;
@@ -1821,11 +1893,16 @@
         if (u.lightInk) block.style.color = "white";
         else if (sourceInk) block.style.color = sourceInk;
         else if (colors[0][0] * 0.21 + colors[0][1] * 0.72 + colors[0][2] * 0.07 < 115) block.style.color = "white";
+        const typographyStyle = page.styleProfile?.style || DeepRead.PaperStyles.typographyMode?.() || "academic";
+        const googleMode = typographyStyle === "google";
         if (u.title && u.boldTitle) block.classList.add("dr-parallel-title");
-        if ((u.sans && (u.title || !chinese)) || u.role==="figure_label") block.classList.add("dr-paper-sans");
-        DeepRead.PaperStyles.applyLabelFace(block,u,page.language);
-        if (chinese && u.title && u.allItalic) block.classList.add("dr-paper-subheading");
-        if (u.allItalic) block.style.fontStyle='italic';
+        if (u.role === "figure_label" || (!type && u.title) || googleMode) block.classList.add("dr-paper-sans");
+        if (googleMode) block.classList.add("dr-paper-google");
+        DeepRead.PaperStyles.applyLabelFace(block, u, page.language, typographyStyle);
+        if (!type && !["figure_label", "table_label"].includes(u.role) && chinese) {
+          block.style.fontWeight = u.title ? "700" : (googleMode ? "400" : "500");
+        }
+        if (!type && u.allItalic && !chinese) block.style.fontStyle='italic';
         target.stage.append(block);
         if (type) layoutUnit={...layoutUnit,allItalic:false,title:type.weight===700,
           boldTitle:type.weight===700,caption:type.role.endsWith("Caption"),centered:["documentTitle","heading","subheading","metadata","runningTitle"].includes(type.role) && u.centered};
@@ -1917,7 +1994,8 @@
     openPassages(surface) {
       this.passageDialog?.close();
       const doc = this.doc,
-        dialog = (this.passageDialog = h(doc, "dialog", "dr-translation-options dr-native-passages"));
+        googleMode = DeepRead.prefs.get("reading.googleTypography") === true,
+        dialog = (this.passageDialog = h(doc, "dialog", "dr-translation-options dr-native-passages" + (googleMode ? " dr-google-mode" : "")));
       const title = h(doc, "h2", "", tr("完整译文 · 第 ", "Full passages · Page ") + (surface.index + 1));
       dialog.setAttribute("aria-label", title.textContent);
       dialog.append(title);

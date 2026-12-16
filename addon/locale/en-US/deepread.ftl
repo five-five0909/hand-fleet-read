@@ -144,6 +144,9 @@ deepread-cache-import =
 deepread-pref-prefetch-next =
     .label = Silently prefetch the next page during auto-translate
 deepread-pref-prefetch-hint = After the current page finishes, translate the next page into cache so turning pages is instant (off by default; uses API quota ahead of time).
+deepread-pref-google-typography =
+    .label = Google Docs quiet typography (clean sans, soft charcoal ink, 0.03em tracking)
+deepread-pref-google-typography-hint = Formats translated text in a calm Google Docs / Quiet Notes layout. Also toggleable anytime from the reader toolbar without retranslating.
 deepread-pref-privacy-title = Privacy
 deepread-pref-privacy-note = API keys are stored in Zotero preferences on this computer. PDF content is sent only to the services you configure here.
 

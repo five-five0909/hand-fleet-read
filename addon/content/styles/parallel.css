@@ -45,10 +45,12 @@
 .dr-parallel-bar .dr-parallel-translate:enabled:hover {
   background: color-mix(in srgb, var(--dr-accent, #2459a9) 18%, var(--dr-surface));
 }
-.dr-parallel-bar .dr-parallel-auto[aria-pressed="true"] {
+.dr-parallel-bar .dr-parallel-auto[aria-pressed="true"],
+.dr-parallel-bar .dr-parallel-google[aria-pressed="true"] {
   background: var(--dr-accent, #2459a9); color: var(--dr-on-accent, white); border-color: transparent;
 }
-.dr-parallel-bar .dr-parallel-auto[aria-pressed="true"]:enabled:hover { background: var(--dr-accent, #2459a9); }
+.dr-parallel-bar .dr-parallel-auto[aria-pressed="true"]:enabled:hover,
+.dr-parallel-bar .dr-parallel-google[aria-pressed="true"]:enabled:hover { background: var(--dr-accent, #2459a9); }
 .dr-parallel-bar .dr-parallel-model { max-width: 14.5em; text-overflow: ellipsis; }
 .dr-parallel-bar .dr-parallel-effort { max-width: 9.5em; }
 .dr-translation-progress { width: clamp(68px, 10vw, 150px); height: 7px; flex-shrink: 0; accent-color: var(--dr-accent, #2459a9); }
@@ -130,6 +132,13 @@
 .dr-native-passages[open] { width: min(34rem, 94vw); }
 .dr-native-passages h3 { margin: 1em 0 .45em; font-size: 1em; color: var(--dr-muted); }
 .dr-native-passages p { line-height: 1.65; margin: .4em 0; }
+.dr-native-passages.dr-google-mode {
+  font-family: "PingFang SC", "DeepRead Hei", -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Microsoft YaHei", sans-serif;
+}
+.dr-native-passages.dr-google-mode p { line-height: 1.8; letter-spacing: 0.03em; }
+.dr-native-passages.dr-google-mode .dr-passage-item {
+  border-color: var(--dr-border); background: transparent; padding: 10px 12px;
+}
 .dr-passage-item {
   padding: 8px 10px; margin: .5em 0; border-radius: var(--dr-control-radius);
   background: var(--dr-surface-soft); border: 1px solid color-mix(in srgb, var(--dr-border) 70%, transparent);

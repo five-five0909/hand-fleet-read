@@ -35,6 +35,7 @@ pref("extensions.zotero.deepread.cache.shareByFingerprint", true);
 pref("extensions.zotero.deepread.cache.revision", "");
 pref("extensions.zotero.deepread.reading.prefetchNext", false);
 pref("extensions.zotero.deepread.reading.defaultView", "parallel");
+pref("extensions.zotero.deepread.reading.googleTypography", false);
 pref("extensions.zotero.deepread.translation.promptPreset", "standard");
 pref("extensions.zotero.deepread.translation.prompt.academic", "");
 pref("extensions.zotero.deepread.translation.prompt.faithful", "");

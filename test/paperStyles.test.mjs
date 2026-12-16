@@ -47,8 +47,11 @@ assert.equal(
 );
 assert.equal(role("Figure 3: Measured response."), "figureCaption");
 assert.equal(S.styleFor({typeRole:"figureCaption",fontFamily:"serif"},profile).weight,550);
-assert.equal(S.styleFor({typeRole:"tableCaption",fontFamily:"sans"},profile).weight,500);
+assert.equal(S.styleFor({typeRole:"tableCaption",fontFamily:"sans"},profile).family,"serif");
+assert.equal(S.styleFor({typeRole:"tableCaption",fontFamily:"sans"},profile).weight,550);
 assert.equal(S.make(10,12,"en").roles.figureCaption.weight,400);
+assert.equal(role("For non-affine calibrators, we used a counterfactual", { rects: [[], []] }), "body");
+assert.equal(role("With x denoting the true spectrum, drift"), "body");
 assert.equal(role("Physical parameters", { role: "caption", captionKind: "table" }), "tableCaption");
 assert.equal(role("A further note.", { role: "caption", captionKind: "footnote" }), "footnote");
 const contributionFootnote = {role:"text",source:"∗Equal contribution. Listing order is random.",
@@ -376,9 +379,10 @@ assert.equal(S.make(10, 12).roles.body.weight, 500);
 assert.equal(S.make(10, 12, "en").roles.body.size, 10.25);
 assert.equal(S.make(10, 12, "en").roles.body.weight, 400);
 for (const [unit, expected] of [
-  [{role:"table_label",fontFamily:"sans",matched:true,size:8},["sans",500]],
+  [{role:"table_label",fontFamily:"sans",matched:true,size:8},["serif",500]],
   [{role:"table_label",fontFamily:"serif",matched:true,size:8},["serif",500]],
-  [{role:"figure_label",fontFamily:"sans",matched:true,size:6},["sans",500]],
+  [{role:"table_label",fontFamily:"sans",matched:true,size:8,labelBold:true},["serif",700]],
+  [{role:"figure_label",fontFamily:"serif",matched:true,size:6},["sans",500]],
   [{role:"figure_label",fontFamily:"sans",matched:true,size:5},["sans",400]],
   [{role:"figure_label",size:8,inkMask:[0,0,5,10]},["sans",400]],
   [{role:"figure_label",size:8,labelBold:true},["sans",700]]
@@ -390,6 +394,23 @@ assert.equal(S.make(10, 15).roles.body.step, 15);
 assert.equal(S.sourceFamily("NUMK+NimbusSanL-Bold"), "sans");
 assert.equal(S.sourceFamily("NUMK+Helvetica-Bold"), "sans");
 assert.equal(S.sourceFamily("ABCDEF+CMR10"), "serif");
-assert.equal(S.styleFor({typeRole:"documentTitle",fontFamily:"serif"},profile).family,"serif");
+assert.equal(S.styleFor({typeRole:"documentTitle",fontFamily:"serif"},profile).family,"sans");
+assert.equal(S.styleFor({typeRole:"heading",fontFamily:"serif"},profile).family,"sans");
+assert.equal(S.styleFor({typeRole:"subheading",fontFamily:"serif"},profile).family,"sans");
 assert.equal(S.styleFor({typeRole:"body",fontFamily:"sans"},profile).family,"serif");
+assert.equal(S.make(10, 12).roles.footnote.weight, 500);
+assert.equal(S.make(10, 12).roles.reference.weight, 500);
 assert.equal(S.make(10, 12).roles.list.step, S.make(10, 12).roles.body.step);
+// Google Docs / Quiet Notes typography mode
+const googleProfile = S.make(10, 12, "zh", "google");
+assert.equal(googleProfile.style, "google");
+assert.equal(googleProfile.roles.body.family, "sans");
+assert.equal(googleProfile.roles.body.weight, 400);
+assert.equal(googleProfile.roles.body.preset, "google");
+assert.ok(googleProfile.roles.body.step > S.make(10, 12, "zh", "academic").roles.body.step);
+assert.equal(googleProfile.roles.documentTitle.size, 16);
+assert.equal(googleProfile.roles.heading.weight, 700);
+assert.equal(googleProfile.roles.subheading.weight, 600);
+assert.equal(googleProfile.roles.figureCaption.family, "sans");
+assert.deepEqual({ ...S.labelFace({ role: "table_label", size: 8, labelBold: true }, "zh", "google") }, { family: "sans", weight: 600 });
+assert.deepEqual({ ...S.labelFace({ role: "table_label", size: 8 }, "zh", "google") }, { family: "sans", weight: 400 });

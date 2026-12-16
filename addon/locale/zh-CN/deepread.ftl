@@ -144,6 +144,9 @@ deepread-cache-import =
 deepread-pref-prefetch-next =
     .label = 跟随翻译时静默预译下一页
 deepread-pref-prefetch-hint = 当前页译完后提前翻译下一页并存入缓存，翻页秒出（默认关闭，会提前消耗少量额度）。
+deepread-pref-google-typography =
+    .label = 谷歌文档柔和排版（统一无衬线、柔和灰墨与 0.03em 字距）
+deepread-pref-google-typography-hint = 参照 Google Docs / Quiet Notes 排版规范美化译文布局，也可在阅读器工具栏点「谷歌排版」一键切换，无需重译。
 deepread-pref-privacy-title = 隐私
 deepread-pref-privacy-note = API Key 保存在本机的 Zotero 设置中；PDF 内容只会发送到您在此处配置的服务。
 

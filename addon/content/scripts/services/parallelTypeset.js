@@ -74,9 +74,12 @@
       } else {
         segments.push({ type: "text", value: r.text });
         const family=r.mono ? style.getPropertyValue("--dr-paper-code").trim() || "monospace" : style.fontFamily;
+        const computedSize = parseFloat(style.fontSize) || 10;
+        const rawTracking = parseFloat(style.letterSpacing);
+        const trackingEm = !r.mono && Number.isFinite(rawTracking) && rawTracking > 0 ? rawTracking / computedSize : 0;
         ctx.font = `${r.italic || style.fontStyle==="italic" ? "italic" : "normal"} ${r.bold ? "bold" : style.fontWeight} 100px ${family}`;
         for (const ch of r.text) {
-          widths.push(ctx.measureText(ch).width / 100);
+          widths.push(ctx.measureText(ch).width / 100 + trackingEm);
           if (ch.length === 2) widths.push(0);
         }
       }

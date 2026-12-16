@@ -24,16 +24,9 @@
 }
 @font-face {
   font-family: "DeepRead Song";
-  src: local("SimSun"), local("AR PL UMing CN"), local("STSong"),
-       url("../lib/paper-fonts/song-text.woff2") format("woff2");
-  unicode-range: U+00B7, U+2018-201D, U+2026, U+3000-303F, U+3400-9FFF, U+FF01-FF60;
-  font-weight: 400;
-}
-@font-face {
-  font-family: "DeepRead Song";
   src: url("../lib/paper-fonts/song-text.woff2") format("woff2");
   unicode-range: U+00B7, U+2018-201D, U+2026, U+3000-303F, U+3400-9FFF, U+FF01-FF60;
-  font-weight: 500;
+  font-weight: 400 500;
 }
 @font-face {
   font-family: "DeepRead Song";
@@ -56,7 +49,7 @@
 @font-face {
   font-family: "DeepRead Hei";
   src: url("../lib/paper-fonts/hei-medium.woff2") format("woff2");
-  font-weight: 500;
+  font-weight: 500 600;
   font-style: normal;
 }
 @font-face {
@@ -86,7 +79,86 @@
 .dr-paper.dr-paper-sans:lang(zh-TW), .dr-paper.dr-paper-sans:lang(zh-Hant) {
   font-family: "Noto Sans CJK TC", "Source Han Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
 }
-.dr-paper-subheading { font-weight: 600; }
+.dr-paper-subheading { font-weight: 700; }
+.dr-paper .katex {
+  font-family: KaTeX_Main, "DeepRead Roman", "Times New Roman", serif;
+  font-weight: 400;
+  font-style: normal;
+}
+.dr-paper .katex .text, .dr-paper .katex .mord.text {
+  font-family: "DeepRead Song", "DeepRead Roman", KaTeX_Main, serif;
+}
+/* Google Docs / Quiet Notes reading typography mode */
+.dr-paper.dr-paper-google {
+  font-family: "PingFang SC", "DeepRead Hei", -apple-system, BlinkMacSystemFont,
+               "Helvetica Neue", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  letter-spacing: 0.03em;
+  color: #323232;
+}
+.dr-paper.dr-paper-google[data-type-role="documentTitle"],
+.dr-paper.dr-paper-google[data-type-role="heading"],
+.dr-paper.dr-paper-google[data-type-role="subheading"] {
+  color: #2a2a2a;
+}
+.dr-paper.dr-paper-google[data-type-role="figureCaption"],
+.dr-paper.dr-paper-google[data-type-role="tableCaption"],
+.dr-paper.dr-paper-google[data-type-role="algorithmCaption"],
+.dr-paper.dr-paper-google[data-type-role="footnote"],
+.dr-paper.dr-paper-google[data-type-role="metadata"],
+.dr-paper.dr-paper-google[data-type-role="runningTitle"],
+.dr-paper.dr-paper-google[data-type-role="reference"] {
+  color: #676a6f;
+}
+.dr-paper.dr-paper-google[data-type-role$="Caption"] strong,
+.dr-paper.dr-paper-google[data-type-role$="Caption"] b {
+  color: #2a2a2a;
+}
+.dr-paper.dr-paper-google .katex,
+.dr-paper.dr-paper-google [role="math"],
+.dr-paper.dr-paper-google .dr-paper-code,
+.dr-paper.dr-paper-google code {
+  letter-spacing: 0;
+}
+.dr-paper.dr-paper-google .katex {
+  color: #2a2a2a;
+}
+.dr-paper.dr-paper-google .katex .text,
+.dr-paper.dr-paper-google .katex .mord.text {
+  font-family: "PingFang SC", "DeepRead Hei", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+}
+.dr-paper.dr-paper-google u {
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+.dr-paper.dr-paper-google mark {
+  background: #ffffb4;
+}
+.dr-paper.dr-paper-google .dr-paper-code,
+.dr-paper.dr-paper-google code {
+  background: #f3f3f3;
+  padding: 0 3px;
+  border-radius: 3px;
+}
+.dr-paper.dr-paper-google table {
+  border-collapse: collapse;
+  border: 1px solid #e6e6e6;
+}
+.dr-paper.dr-paper-google th,
+.dr-paper.dr-paper-google td {
+  font-size: 0.92em;
+  padding: 6px 12px;
+  border: 1px solid #e6e6e6;
+  line-height: 1.6;
+}
+.dr-paper.dr-paper-google th {
+  background: #f3f3f3;
+  font-weight: 600;
+}
+.dr-paper.dr-paper-google blockquote {
+  background: transparent;
+  color: #676a6f;
+  border-left: 3px solid #bfc2c4;
+}
 .dr-parallel-atom { display: inline-block; position: relative; line-height: 0; white-space: nowrap; }
 .dr-parallel-atom canvas { display: block; width: 100%; height: 100%; }
 .dr-typeset-math { position: absolute; top: 0; left: 0; white-space: nowrap; line-height: normal; }
