@@ -89,7 +89,7 @@
 .dr-parallel-stage { position: absolute; inset: 0 auto auto 0; transform-origin: 0 0; }
 .dr-parallel-stage > canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .dr-parallel-text { position: absolute; box-sizing: border-box; margin: 0; padding: 0; overflow: hidden;
-  color: #111;
+  color: #1a1a1a;
   overflow-wrap: anywhere; user-select: text; -moz-user-select: text; }
 .dr-parallel-text .dr-parallel-line { white-space: pre; box-sizing: border-box; }
 .dr-parallel-line-ink { display: inline-block; white-space: pre; }
@@ -99,7 +99,7 @@
 .dr-parallel-copy { padding: 0; margin: 0; }
 .dr-parallel-marker { position: absolute; inset-inline-start: 0; top: 0; }
 .dr-parallel-line .dr-paper-code { white-space: pre; }
-.dr-parallel-text a[data-source-link] { text-decoration: none; cursor: pointer; }
+.dr-parallel-text a[data-source-link] { color: inherit; text-decoration: none; cursor: pointer; }
 .dr-parallel-text a[data-source-link]:hover { text-decoration: underline; }
 .dr-parallel-text.dr-parallel-title { font-weight: bold; }
 .dr-parallel-heading { overflow: visible; }

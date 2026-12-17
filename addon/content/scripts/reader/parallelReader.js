@@ -915,6 +915,7 @@
           code_caption, code_body, table_body, captionFrames, physicalParts }));
       this.parsed = { provider, items, fallback:!!parsed.fallback, downloadJob:parsed.downloadJob, fingerprint: page.fingerprint };
       await DeepRead.Store.saveComparisonData(session.key, page.fingerprint, `parse:${provider}`, {version:3,items,fallback:!!parsed.fallback,downloadJob:parsed.downloadJob});
+      await DeepRead.Store.deleteRangeParses?.(session.key, page.fingerprint, provider);
       session.hasComparisonCache = !!page.fingerprint;
     }
 
@@ -1496,7 +1497,32 @@
         fallbackPages = 0,
         stoppedBy;
       const failures = [];
-      let backedUpIndices = [];
+      const backedUpIndices = [];
+      const doBackup = DeepRead.prefs.get("cache.backupOnRetranslate") !== false;
+      const rollbackEmptyPages = async () => {
+        let restoredCount = 0;
+        for (const idx of backedUpIndices) {
+          try {
+            const slot = slotFor(idx, current.language, this.cacheSuffix);
+            const cur = await DeepRead.Store.comparisonData(this.session.key, current.fingerprint, slot, { shared: false });
+            if ((cur?.translations ?? cur ?? []).length) continue;
+            const restored = await DeepRead.Store.restoreComparisonBackup(this.session.key, current.fingerprint, slot);
+            if (!restored) continue;
+            restoredCount++;
+            if (idx === current.index) {
+              current.saved = restored;
+              current.hasBackup = false;
+              this.prepareUnits(current);
+              this.paint();
+            } else {
+              this.native?.accept({ index: idx, saved: restored });
+            }
+          } catch (rollbackError) {
+            DeepRead.log("Auto-rollback failed", String(rollbackError));
+          }
+        }
+        return restoredCount;
+      };
       this.prefetchJob?.abort();
       this.prefetchJob = null;
       try {
@@ -1507,20 +1533,15 @@
         }
         if (restart) {
           if (!DeepRead.LLM.isConfigured()) throw new Error(DeepRead.t("error.noLLM"));
-          this.status.textContent = tr("正在准备从头翻译所选页…", "Preparing to retranslate the selected pages…");
-          const saved = await DeepRead.Store.restartComparisonTranslations(
-            this.session.key, current.fingerprint, current.language, selected, this.cacheSuffix, DeepRead.prefs.get("cache.backupOnRetranslate") !== false
-          );
-          if (this.book !== token) return false;
-          backedUpIndices = Array.isArray(saved.backedUp) ? saved.backedUp : [];
-          this.termCache = null;
-          for (const index of selected) {
-            if (index === current.index) {
-              current.saved = saved;
-              current.hasBackup = backedUpIndices.includes(index);
-              this.prepareUnits(current);
-              this.paint();
-            } else this.native?.accept({ index, saved });
+          this.status.textContent = tr("正在准备重新翻译所选页…", "Preparing to retranslate the selected pages…");
+          // Only clear paper-level terms on full-document restart; per-page caches are
+          // backed up and reset lazily right before each page actually begins translating
+          // so stopping early or hitting an error never wipes untouched pages.
+          if (!restricted && current.fingerprint) {
+            await DeepRead.Store.saveComparisonData(
+              this.session.key, current.fingerprint, "terms:v1:" + current.language + this.cacheSuffix, null
+            );
+            this.termCache = null;
           }
         }
         if (signal.aborted) return false;
@@ -1550,6 +1571,7 @@
               `parse:${provider}`,
               { version: 3, items, fallback }
             );
+            await DeepRead.Store.deleteRangeParses?.(this.session.key, current.fingerprint, provider);
           }
         } else if (!restricted && missingDocument) {
           await this.translateWhileParsing(current, () => this.parseDocument(current, signal), signal, request);
@@ -1563,7 +1585,7 @@
         const glossary = await this.paperTerms(current, signal, !restricted, request);
         if (signal.aborted) return false;
         const adapter = this.session.pdfAdapter();
-        const order = !restart && selected.includes(current.index)
+        const order = selected.includes(current.index)
           ? [current.index, ...selected.filter((i) => i !== current.index)]
           : selected;
         const selection = restricted ? new Map(selected.map((i) => [i, partials?.get(i)])) : null;
@@ -1579,7 +1601,37 @@
                 `Translating page ${index + 1} · ${visited} of ${selected.length} processed`
               );
               let page = current;
-              if (index !== current.index) {
+              if (restart) {
+                const reset = await DeepRead.Store.restartComparisonTranslations(
+                  this.session.key, current.fingerprint, current.language, [index], this.cacheSuffix, doBackup, { clearTerms: false }
+                );
+                if (Array.isArray(reset.backedUp) && reset.backedUp.length) backedUpIndices.push(index);
+                if (signal.aborted || this.book !== token) return;
+                if (index === current.index) {
+                  current.saved = reset;
+                  current.hasBackup = backedUpIndices.includes(index);
+                  this.prepareUnits(current);
+                  this.paint();
+                } else {
+                  const [geometry, data] = await Promise.all([
+                    adapter.pdfDocument.getPage(index + 1),
+                    adapter.pdfDocument.getPageData({ pageIndex: index })
+                  ]);
+                  if (signal.aborted) return;
+                  page = {
+                    index,
+                    language: current.language,
+                    fingerprint: current.fingerprint,
+                    view: geometry.view,
+                    chars: data.chars || [],
+                    saved: reset,
+                    partial: partials?.get(index)
+                  };
+                  if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
+                  this.prepareUnits(page);
+                  this.native?.accept({ index, saved: reset });
+                }
+              } else if (index !== current.index) {
                 const [geometry, data, saved] = await Promise.all([
                   adapter.pdfDocument.getPage(index + 1),
                   adapter.pdfDocument.getPageData({ pageIndex: index }),
@@ -1619,7 +1671,10 @@
           }
         };
         await Promise.all(Array.from({ length: workers }, run));
-        if (signal.aborted) return;
+        if (signal.aborted) {
+          if (restart && backedUpIndices.length) await rollbackEmptyPages();
+          return;
+        }
         if (stoppedBy) throw stoppedBy.error;
         const incomplete = failures.sort((a, b) => a - b).join(", ");
         this.status.textContent =
@@ -1638,29 +1693,7 @@
           this.status.textContent += tr(" · 本次术语提取未完成", " · Paper terminology unavailable");
         return !failures.length;
       } catch (error) {
-        let autoRestored = 0;
-        if (restart && !signal.aborted && backedUpIndices.length) {
-          for (const idx of backedUpIndices) {
-            try {
-              const slot = slotFor(idx, current.language, this.cacheSuffix);
-              const cur = await DeepRead.Store.comparisonData(this.session.key, current.fingerprint, slot, { shared: false });
-              if ((cur?.translations ?? cur ?? []).length) continue;
-              const restored = await DeepRead.Store.restoreComparisonBackup(this.session.key, current.fingerprint, slot);
-              if (!restored) continue;
-              autoRestored++;
-              if (idx === current.index) {
-                current.saved = restored;
-                current.hasBackup = false;
-                this.prepareUnits(current);
-                this.paint();
-              } else {
-                this.native?.accept({ index: idx, saved: restored });
-              }
-            } catch (rollbackError) {
-              DeepRead.log("Auto-rollback failed", String(rollbackError));
-            }
-          }
-        }
+        const autoRestored = restart && backedUpIndices.length ? await rollbackEmptyPages() : 0;
         if (!signal.aborted && this.root)
           this.setStatus(
             (stoppedBy
@@ -1888,13 +1921,16 @@
         block.style.width = `${angle % 2 ? r.height : r.width}px`;
         block.style.height = `${(angle % 2 ? r.width : r.height) + (angle===0 && !u.title ? u.clearance || 0 : 0)}px`;
         if (u.labelBold) block.style.fontWeight = "700";
-        const sourceInk = !u.lightInk && (page.stageNoteInks?.get(u.owner) || (u.styleSamples && DeepRead.ParallelInk.inkColor(
+        const typographyStyle = page.styleProfile?.style || DeepRead.PaperStyles.typographyMode?.() || "academic";
+        const googleMode = typographyStyle === "google";
+        // In Google mode, keep unified charcoal ink across prose/headings/captions
+        // and only preserve original source ink on verified diagram labels or dark backgrounds.
+        const allowSourceInk = !u.lightInk && (!googleMode || u.role === "figure_label");
+        const sourceInk = allowSourceInk && (page.stageNoteInks?.get(u.owner) || (u.styleSamples && DeepRead.ParallelInk.inkColor(
           {samples:u.styleSamples,mutedCredit:u.creditLabel},page,pixels)));
         if (u.lightInk) block.style.color = "white";
         else if (sourceInk) block.style.color = sourceInk;
         else if (colors[0][0] * 0.21 + colors[0][1] * 0.72 + colors[0][2] * 0.07 < 115) block.style.color = "white";
-        const typographyStyle = page.styleProfile?.style || DeepRead.PaperStyles.typographyMode?.() || "academic";
-        const googleMode = typographyStyle === "google";
         if (u.title && u.boldTitle) block.classList.add("dr-parallel-title");
         if (u.role === "figure_label" || (!type && u.title) || googleMode) block.classList.add("dr-paper-sans");
         if (googleMode) block.classList.add("dr-paper-google");

@@ -358,18 +358,20 @@ async function runTests() {
     "extensions.zotero.deepread.translation.glossary": "[]",
   });
 
-  // Minimal in-memory comparison_cache DB mock to test Store v1.16.0 cache features
-  const dbRows = new Map(); // key + "\0" + slot -> { attachment_key, slot, fingerprint, payload }
+  // Minimal in-memory comparison_cache DB mock to test Store v1.16–1.17+ cache features
+  const dbRows = new Map(); // key + "\0" + slot -> { attachment_key, slot, fingerprint, payload, updated_at }
+  let clockSeq = 1000;
   const existingItems = new Set(["1_ALIVE1"]);
+  const fpMatchesPrimary = (fp, primary) => fp === primary || fp.startsWith(primary + "/");
   const mockDB = {
     async queryAsync(sql, params = []) {
       if (/SELECT DISTINCT attachment_key FROM comparison_cache/i.test(sql)) {
         return [...new Set([...dbRows.values()].map((r) => r.attachment_key))].map((attachment_key) => ({ attachment_key }));
       }
-      if (/COUNT\(DISTINCT attachment_key\) AS papers/i.test(sql)) {
+      if (/COUNT\(DISTINCT .*\) AS papers/i.test(sql)) {
         const vals = [...dbRows.values()];
         return [{
-          papers: new Set(vals.map((r) => r.attachment_key)).size,
+          papers: new Set(vals.map((r) => r.fingerprint || r.attachment_key)).size,
           translatedPages: vals.filter((r) => r.slot.startsWith("page:")).length,
           parseEntries: vals.filter((r) => r.slot.startsWith("parse:") || r.slot.startsWith("range-parse:")).length,
           backups: vals.filter((r) => r.slot.startsWith("backup:")).length,
@@ -381,19 +383,31 @@ async function runTests() {
       }
       if (/INSERT OR REPLACE INTO comparison_cache/i.test(sql)) {
         const [attachment_key, fingerprint, slot, payload] = params;
-        dbRows.set(`${attachment_key}\0${slot}`, { attachment_key, fingerprint, slot, payload });
+        dbRows.set(`${attachment_key}\0${slot}`, { attachment_key, fingerprint, slot, payload, updated_at: ++clockSeq });
         return [];
       }
       if (/INSERT OR IGNORE INTO comparison_cache/i.test(sql)) {
         const [attachment_key, slot, fingerprint, payload] = params;
         const k = `${attachment_key}\0${slot}`;
-        if (!dbRows.has(k)) dbRows.set(k, { attachment_key, slot, fingerprint, payload });
+        if (!dbRows.has(k)) dbRows.set(k, { attachment_key, slot, fingerprint, payload, updated_at: ++clockSeq });
+        return [];
+      }
+      if (/DELETE FROM comparison_cache WHERE attachment_key=\? AND fingerprint=\? AND slot LIKE \?/i.test(sql)) {
+        const [k, fp, like] = params;
+        const prefix = like.replace(/%$/, "");
+        for (const [key, r] of [...dbRows.entries()]) {
+          if (r.attachment_key === k && r.fingerprint === fp && r.slot.startsWith(prefix)) dbRows.delete(key);
+        }
         return [];
       }
       if (/DELETE FROM comparison_cache WHERE attachment_key=\? AND fingerprint=\? AND slot=\?/i.test(sql)) {
         const [k, fp, slot] = params;
         const entry = dbRows.get(`${k}\0${slot}`);
         if (entry && entry.fingerprint === fp) dbRows.delete(`${k}\0${slot}`);
+        return [];
+      }
+      if (/DELETE FROM comparison_cache WHERE attachment_key=\? AND slot=\?/i.test(sql)) {
+        dbRows.delete(`${params[0]}\0${params[1]}`);
         return [];
       }
       if (/DELETE FROM comparison_cache WHERE attachment_key=\?/i.test(sql)) {
@@ -417,13 +431,34 @@ async function runTests() {
         const r = dbRows.get(`${params[0]}\0${params[2]}`);
         return r && r.fingerprint === params[1] ? r.payload : null;
       }
+      if (/SELECT payload FROM comparison_cache WHERE attachment_key=\? AND slot=\? AND \(fingerprint=\? OR fingerprint LIKE \?\)/i.test(sql)) {
+        const [k, slot, primary] = params;
+        const hit = [...dbRows.values()]
+          .filter((r) => r.attachment_key === k && r.slot === slot && fpMatchesPrimary(r.fingerprint, primary))
+          .sort((a, b) => b.updated_at - a.updated_at)[0];
+        return hit ? hit.payload : null;
+      }
       if (/SELECT payload FROM comparison_cache WHERE fingerprint=\? AND slot=\? AND attachment_key<>\?/i.test(sql)) {
-        const hit = [...dbRows.values()].find((r) => r.fingerprint === params[0] && r.slot === params[1] && r.attachment_key !== params[2]);
+        const hit = [...dbRows.values()]
+          .filter((r) => r.fingerprint === params[0] && r.slot === params[1] && r.attachment_key !== params[2])
+          .sort((a, b) => b.updated_at - a.updated_at)[0];
+        return hit ? hit.payload : null;
+      }
+      if (/SELECT payload FROM comparison_cache WHERE slot=\? AND attachment_key<>\? AND \(fingerprint=\? OR fingerprint LIKE \?\)/i.test(sql)) {
+        const [slot, k, primary] = params;
+        const hit = [...dbRows.values()]
+          .filter((r) => r.slot === slot && r.attachment_key !== k && fpMatchesPrimary(r.fingerprint, primary))
+          .sort((a, b) => b.updated_at - a.updated_at)[0];
         return hit ? hit.payload : null;
       }
       if (/SELECT 1 FROM comparison_cache WHERE attachment_key=\? AND fingerprint=\? AND slot=\?/i.test(sql)) {
         const r = dbRows.get(`${params[0]}\0${params[2]}`);
         return r && r.fingerprint === params[1] ? 1 : null;
+      }
+      if (/SELECT 1 FROM comparison_cache WHERE attachment_key=\? AND slot=\? AND \(fingerprint=\? OR fingerprint LIKE \?\)/i.test(sql)) {
+        const [k, slot, primary] = params;
+        const hit = [...dbRows.values()].find((r) => r.attachment_key === k && r.slot === slot && fpMatchesPrimary(r.fingerprint, primary));
+        return hit ? 1 : null;
       }
       if (/SELECT 1 FROM comparison_cache WHERE attachment_key=\? AND slot=\?/i.test(sql)) {
         return dbRows.has(`${params[0]}\0${params[1]}`) ? 1 : null;
@@ -734,6 +769,25 @@ async function runTests() {
   const imported = await DeepRead.Store.importCacheSnapshot(exported);
   assert.equal(imported.importedRows, 1, "missing translation row imported back");
   assert.equal(imported.skippedRows, 1, "existing parse row skipped");
+
+  // 6. Test PDF primary-ID fallback (modID changed after annotation), freshest-row ordering, corrupt JSON guard, and range-parse cleanup
+  await DeepRead.Store.saveComparisonData("1_ALIVE1", "orig12345678/modA", "page:2:zh", [{ identity: "p2", text: "旧版本" }]);
+  await DeepRead.Store.saveComparisonData("1_COPY2", "orig12345678/modA", "page:2:zh", [{ identity: "p2", text: "最新共享版" }]);
+  // Same attachment after PDF annotation updated modID still finds its own cache!
+  const annotatedHit = await DeepRead.Store.comparisonData("1_ALIVE1", "orig12345678/modB", "page:2:zh");
+  assert.equal(annotatedHit?.[0]?.text, "旧版本", "annotating PDF (modID change) retains same-attachment cache via primary fingerprint");
+  // New attachment prefers freshest shared copy (updated_at DESC)
+  const freshestShared = await DeepRead.Store.comparisonData("1_COPY3", "orig12345678/modC", "page:2:zh");
+  assert.equal(freshestShared?.[0]?.text, "最新共享版", "cross-attachment share selects freshest updated row");
+  // Corrupt JSON in cache degrades gracefully to null instead of crashing page load
+  dbRows.set("1_ALIVE1\0page:9:zh", { attachment_key: "1_ALIVE1", fingerprint: "orig12345678/modA", slot: "page:9:zh", payload: "{broken-json", updated_at: ++clockSeq });
+  assert.equal(await DeepRead.Store.comparisonData("1_ALIVE1", "orig12345678/modA", "page:9:zh"), null, "corrupt JSON safely returns null");
+  // Saving null deletes slot, and deleteRangeParses removes redundant per-page OCR entries
+  await DeepRead.Store.saveComparisonData("1_ALIVE1", "orig12345678/modA", "range-parse:paddleocr:v1:0", { items: [] });
+  await DeepRead.Store.deleteRangeParses("1_ALIVE1", "orig12345678/modA", "paddleocr:v1");
+  assert.equal(await DeepRead.Store.comparisonData("1_ALIVE1", "orig12345678/modA", "range-parse:paddleocr:v1:0", { shared: false }), null, "deleteRangeParses removes redundant range-parse slots");
+  await DeepRead.Store.saveComparisonData("1_ALIVE1", "orig12345678/modA", "page:2:zh", null);
+  assert.equal(await DeepRead.Store.comparisonData("1_ALIVE1", "orig12345678/modA", "page:2:zh", { shared: false }), null, "saving null deletes slot cleanly");
 
   // Unload cleans up observers
   (winListeners.get("unload") || []).forEach((fn) => fn());

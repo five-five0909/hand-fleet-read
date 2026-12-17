@@ -164,6 +164,16 @@ assert.equal(D.ParallelInline.issue(describe("The printed phrase is similar to �
   D.ParallelPage.setContext(fresh,context);D.ParallelPage.hydrate(fresh,cached);
   assert.ok(fresh[0].after.includes("morpheme-based score") && fresh[1].before.includes("similarly to the"));
   assert.ok(fresh.every(u=>!u.translation),"a corrected left half must not reuse the old isolated right half");
+  // Conversely, a cached entry translated WITH fuller cross-column context can be reused
+  // when reopening a single page before neighbour context is loaded, and minor bbox jitter
+  // across OCR/parser runs still hits the cache without losing manual edits.
+  fresh[0].translation="我们推荐该指标，因为与基于语素的分数类似，";
+  fresh[0].manual=true;
+  const contextCached=D.ParallelPage.records([fresh[0]]);
+  const reopened={...describe(texts[0]),source:texts[0],role:"text",size:10,rect:[11.2,15.5,30.1,29.4],translation:""};
+  D.ParallelPage.hydrate([reopened],contextCached);
+  assert.equal(reopened.translation,"我们推荐该指标，因为与基于语素的分数类似，","context-rich cache survives single-page reopen and minor bbox jitter");
+  assert.equal(reopened.manual,true,"manual review lock is preserved under minor bbox shift");
 }
 assert.equal(D.ParallelInline.issue(trainability,"这些策略训练稳定且易于实施。"),"training_scope");
 assert.equal(D.ParallelInline.issue(trainability,"这些策略稳定且容易训练。"),"");

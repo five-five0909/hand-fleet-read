@@ -391,30 +391,39 @@
           }
           if (low > 190) continue;
           dark++;
-          if (chroma < 32) continue;
+          // Require genuine chromatic ink (>44) so LCD/subpixel antialiasing
+          // fringes on black strokes never tint translated text.
+          if (chroma < 45) continue;
           record(coverage,chroma,r,g,b);
           colored++;
         }
     }
     const onColour = colouredPaper > boxes*.5 && contrastingInk >= 3;
-    if (!onColour && (colored < 3 || colored <= dark * .6)) {
+    if (!onColour && (colored < 6 || colored <= dark * .65)) {
       // Only take a gray credit face when several glyphs have the same solid
-      // core. Thin anti-aliased black strokes must not lighten ordinary text.
-      return neutralLevel >= 48 && neutralLevel <= 190 && neutralCount >= 5 && neutralGlyphs >= 3
+      // core, and cap brightness so faint noise never produces washed-out ink.
+      return neutralLevel >= 48 && neutralLevel <= 130 && neutralCount >= 5 && neutralGlyphs >= 3
         ? "rgb("+neutralRGB.join(",")+")" : "";
     }
-    // On neutral paper antialiasing dilutes chroma toward zero. Use the cores
-    // of the strokes, including on tiny glyphs with only a few opaque pixels.
+    // Average the strongest third of chromatic pixels rather than only the top
+    // 10% edge fringe, and ensure readable contrast on light paper.
     const rgb = [0, 0, 0];
     let count = 0;
     const bins = onColour ? contrast : coverage, wanted = onColour ? contrastingInk : colored;
-    for (let j = bins.length - 1; j >= 0 && count < wanted * .1; j--) {
+    const share = onColour ? .1 : .35;
+    for (let j = bins.length - 1; j >= 0 && count < wanted * share; j--) {
       const bin = bins[j];
       if (!bin) continue;
       count += bin[0];
       for (let k = 0; k < 3; k++) rgb[k] += bin[k + 1];
     }
-    return "rgb(" + rgb.map(v => Math.round(v / count)).join(",") + ")";
+    if (!count) return "";
+    const out = rgb.map(v => Math.round(v / count));
+    if (!onColour) {
+      const lum = out[0] * 0.21 + out[1] * 0.72 + out[2] * 0.07;
+      if (lum > 155) return "";
+    }
+    return "rgb(" + out.join(",") + ")";
   }
   function sourceLink(token, page) {
     const links = page.links || [];

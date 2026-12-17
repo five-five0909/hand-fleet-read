@@ -1433,21 +1433,84 @@
 
   function hydrate(units, entries) {
     const bySource = new Map((entries || []).map((e) => [e.identity, e]));
+    // Tier-2 lookup tables: tolerate minor OCR/parser bbox jitter or emphasis
+    // drift while keeping strict modelText + token + context safety.
+    const byContract = new Map();
+    const byCore = new Map();
     // Before protected expressions, style detection and the last punctuation
     // glyph were part of the cache key. Recover only one matching physical frame.
     const legacy = new Map();
     for (const entry of entries || []) {
-      if (entry.contract) continue;
       let parts;
-      try { parts = JSON.parse(entry.identity); } catch { continue; }
-      if (!Array.isArray(parts) || !valid(parts[2])) continue;
-      const key = JSON.stringify([parts[0], parts[3]]);
-      if (!legacy.has(key)) legacy.set(key, []);
-      legacy.get(key).push({ rect: parts[2], entry });
+      try { parts = JSON.parse(entry.identity); } catch { parts = null; }
+      const rect = Array.isArray(parts) && valid(parts[2]) ? parts[2] : null;
+      const source = Array.isArray(parts) && typeof parts[0] === "string" ? parts[0] : "";
+      const marker = Array.isArray(parts) && typeof parts[3] === "string" ? parts[3] : "";
+      if (!entry.contract) {
+        if (!rect) continue;
+        const key = JSON.stringify([source, marker]);
+        if (!legacy.has(key)) legacy.set(key, []);
+        legacy.get(key).push({ rect, entry });
+        continue;
+      }
+      const item = { rect, source, marker, entry };
+      if (!byContract.has(entry.contract)) byContract.set(entry.contract, []);
+      byContract.get(entry.contract).push(item);
+      try {
+        const parsed = JSON.parse(entry.contract);
+        if (Array.isArray(parsed) && parsed.length > 2) {
+          const core = JSON.stringify([parsed[0], parsed[1]]);
+          if (!byCore.has(core)) byCore.set(core, []);
+          byCore.get(core).push(item);
+        }
+      } catch {}
     }
+    const boxDistance = (a, b) => Math.max(
+      Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]), Math.abs(a[3] - b[3])
+    );
+    const pickNear = (candidates, u) => {
+      if (!candidates?.length) return null;
+      const sameMarker = candidates.filter((c) => c.marker === (u.marker || ""));
+      const pool = sameMarker.length ? sameMarker : candidates;
+      if (pool.length === 1) {
+        const only = pool[0];
+        if (!valid(u.rect) || !only.rect) return only.entry;
+        const limit = Math.max(24, (u.size || 10) * 3);
+        if (boxDistance(u.rect, only.rect) <= limit || (u.source && u.source.length >= 24 && normalized(only.source) === normalized(u.source))) {
+          return only.entry;
+        }
+        return null;
+      }
+      if (!valid(u.rect)) return null;
+      const limit = Math.max(12, (u.size || 10) * 2);
+      const ranked = pool
+        .filter((c) => c.rect)
+        .map((c) => ({ entry: c.entry, dist: boxDistance(u.rect, c.rect) }))
+        .filter((c) => c.dist <= limit)
+        .sort((a, b) => a.dist - b.dist);
+      if (!ranked.length) return null;
+      if (ranked.length > 1 && Math.abs(ranked[0].dist - ranked[1].dist) < 1) return null;
+      return ranked[0].entry;
+    };
+    const coreContract = (u) => JSON.stringify([u.modelText, (u.tokens || []).map((s) => [s.kind, s.source, s.display])]);
     for (const u of units) {
+      const wantContract = contract(u);
       let cached = bySource.get(identity(u));
-      if (cached?.manual && cached.contract === contract(u) && DeepRead.ParallelInline.valid(u,cached.text)) {
+      let matchedByCore = false;
+      if (!cached) {
+        cached = pickNear(byContract.get(wantContract), u);
+      }
+      // If a cached entry was translated WITH fuller cross-page context and the
+      // current single-page view has no context/hint yet, reuse it safely.
+      // (Never the reverse: when u requires context, an isolated entry is rejected.)
+      if (!cached && !u.context?.length && !u.hint) {
+        const fromContext = pickNear(byCore.get(coreContract(u)), u);
+        if (fromContext) {
+          cached = fromContext;
+          matchedByCore = true;
+        }
+      }
+      if (cached?.manual && (cached.contract === wantContract || matchedByCore) && DeepRead.ParallelInline.valid(u,cached.text)) {
         u.translation = cached.text;
         u.manual = true;
         u.revisions = cached.revisions || [];
@@ -1455,7 +1518,7 @@
         continue;
       }
       if (u.translation && !translationIssue(u, u.translation)) {
-        if (cached?.replaces === u.translation && cached.contract === contract(u) && !translationIssue(u, cached.text)) {
+        if (cached?.replaces === u.translation && (cached.contract === wantContract || matchedByCore) && !translationIssue(u, cached.text)) {
           u.termBase=u.translation;
           u.translation=cached.text;
         }
@@ -1468,7 +1531,7 @@
         if (candidates.length === 1) cached = candidates[0].entry;
       }
       if (!cached) continue;
-      if (cached.contract === contract(u) && DeepRead.ParallelInline.valid(u,cached.text)) {
+      if ((cached.contract === wantContract || matchedByCore) && DeepRead.ParallelInline.valid(u,cached.text)) {
         u.translation=cached.text;
         if (cached.replaces) u.termBase=cached.replaces;
       }

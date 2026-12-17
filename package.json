@@ -1,6 +1,6 @@
 {
   "name": "hand-fleet-read",
-  "version": "1.17.0",
+  "version": "1.17.1",
   "private": true,
   "type": "module",
   "description": "hand-fleet-read: parallel PDF reader for Zotero 7-10",

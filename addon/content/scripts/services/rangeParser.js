@@ -9,21 +9,27 @@
     if (!fingerprint) return new Map();
     const start = prefix(provider);
     const share = DeepRead.prefs?.get?.("cache.shareByFingerprint") !== false;
+    const primary = DeepRead.Store._primaryFingerprint?.(fingerprint) || "";
+    const fpClause = primary ? "(fingerprint=? OR fingerprint=? OR fingerprint LIKE ?)" : "fingerprint=?";
+    const fpParams = primary ? [fingerprint, primary, primary + "/%"] : [fingerprint];
     const rows = share
       ? await DeepRead.Store.db.queryAsync(
-          "SELECT attachment_key, slot, payload FROM comparison_cache WHERE fingerprint=? AND slot LIKE ? ORDER BY CASE WHEN attachment_key=? THEN 0 ELSE 1 END",
-          [fingerprint, start + "%", key]
+          `SELECT attachment_key, slot, payload FROM comparison_cache WHERE ${fpClause} AND slot LIKE ? ORDER BY CASE WHEN attachment_key=? THEN 0 ELSE 1 END, CASE WHEN fingerprint=? THEN 0 ELSE 1 END, updated_at DESC`,
+          [...fpParams, start + "%", key, fingerprint]
         )
       : await DeepRead.Store.db.queryAsync(
-          "SELECT attachment_key, slot, payload FROM comparison_cache WHERE attachment_key=? AND fingerprint=? AND slot LIKE ?",
-          [key, fingerprint, start + "%"]
+          `SELECT attachment_key, slot, payload FROM comparison_cache WHERE attachment_key=? AND ${fpClause} AND slot LIKE ? ORDER BY CASE WHEN fingerprint=? THEN 0 ELSE 1 END, updated_at DESC`,
+          [key, ...fpParams, start + "%", fingerprint]
         );
     const pages = new Map();
-    for (const row of rows) {
+    for (const row of rows || []) {
       if (!row.slot.startsWith(start)) continue;
       const index = Number(row.slot.slice(start.length));
       if (pages.has(index)) continue;
-      const page = JSON.parse(row.payload);
+      const page = DeepRead.Store._parseJSON
+        ? DeepRead.Store._parseJSON(row.payload, row.slot)
+        : (() => { try { return JSON.parse(row.payload); } catch { return null; } })();
+      if (!page) continue;
       if (provider.startsWith("paddleocr:") && page?.fallback) continue;
       if (Number.isInteger(index) && Array.isArray(page?.items)) pages.set(index, page);
     }

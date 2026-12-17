@@ -38,7 +38,7 @@
   font-family: "DeepRead Song";
   src: url("../lib/paper-fonts/song-bold.woff2") format("woff2");
   unicode-range: U+00B7, U+2018-201D, U+2026, U+3000-303F, U+3400-9FFF, U+FF01-FF60;
-  font-weight: 700;
+  font-weight: 600 700;
 }
 @font-face {
   font-family: "DeepRead Hei";
@@ -93,12 +93,12 @@
   font-family: "PingFang SC", "DeepRead Hei", -apple-system, BlinkMacSystemFont,
                "Helvetica Neue", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   letter-spacing: 0.03em;
-  color: #323232;
+  color: #262626;
 }
 .dr-paper.dr-paper-google[data-type-role="documentTitle"],
 .dr-paper.dr-paper-google[data-type-role="heading"],
 .dr-paper.dr-paper-google[data-type-role="subheading"] {
-  color: #2a2a2a;
+  color: #1c1c1c;
 }
 .dr-paper.dr-paper-google[data-type-role="figureCaption"],
 .dr-paper.dr-paper-google[data-type-role="tableCaption"],
@@ -107,11 +107,12 @@
 .dr-paper.dr-paper-google[data-type-role="metadata"],
 .dr-paper.dr-paper-google[data-type-role="runningTitle"],
 .dr-paper.dr-paper-google[data-type-role="reference"] {
-  color: #676a6f;
+  color: #3f434a;
 }
 .dr-paper.dr-paper-google[data-type-role$="Caption"] strong,
 .dr-paper.dr-paper-google[data-type-role$="Caption"] b {
-  color: #2a2a2a;
+  color: #1c1c1c;
+  font-weight: 600;
 }
 .dr-paper.dr-paper-google .katex,
 .dr-paper.dr-paper-google [role="math"],
@@ -120,7 +121,10 @@
   letter-spacing: 0;
 }
 .dr-paper.dr-paper-google .katex {
-  color: #2a2a2a;
+  color: #1c1c1c;
+}
+.dr-paper.dr-paper-google a[data-source-link] {
+  color: inherit;
 }
 .dr-paper.dr-paper-google .katex .text,
 .dr-paper.dr-paper-google .katex .mord.text {

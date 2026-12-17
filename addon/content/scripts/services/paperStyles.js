@@ -18,16 +18,17 @@
     const google = style === "google";
     const bodySize = google ? (simplified ? .94 : 1.0) : (simplified ? .955 : 1.025);
     const bodyWeight = google ? 400 : (simplified ? 500 : 400);
-    const captionWeight = google ? 400 : (simplified ? 550 : 400);
+    // Keep caption body at the same ink density as prose; only the "图 1：" / "表 1：" prefix is bolded.
+    const captionWeight = bodyWeight;
     // Unified academic publication standard (default) vs Google Docs / Quiet Notes mode:
     // - Academic: bold sans headings + serif body/captions/notes/tables + sans figure labels
-    // - Google: unified clean sans, soft charcoal ink, 0.03em tracking, airy leading & scale
+    // - Google: unified clean sans, balanced deep charcoal ink, 0.03em tracking, airy leading & scale
     const rows = google ? {
       body: [bodySize, 1.44, 0.55, 0.55, "sans", bodyWeight],
       list: [bodySize, 1.44, 0.32, 0.32, "sans", bodyWeight],
       documentTitle: [1.6, 1.98, 0.85, 0.6, "sans", 700],
       runningTitle: [0.88, 1.2, 0, 0, "sans", 400],
-      heading: [1.28, 1.58, 0.8, 0.45, "sans", 700],
+      heading: [1.28, 1.58, 0.8, 0.45, "sans", 600],
       subheading: [1.10, 1.38, 0.6, 0.38, "sans", 600],
       figureCaption: [0.88, 1.26, 0.3, 0.3, "sans", captionWeight],
       tableCaption: [0.88, 1.26, 0.3, 0.3, "sans", captionWeight],
@@ -42,7 +43,7 @@
       documentTitle: [1.8, 2.12, 0.8, 0.55, "sans", 700],
       runningTitle: [0.9, 1.15, 0, 0, "serif", bodyWeight],
       heading: [1.22, 1.5, 0.7, 0.4, "sans", 700],
-      subheading: [1.06, 1.32, 0.55, 0.35, "sans", 700],
+      subheading: [1.06, 1.32, 0.55, 0.35, "sans", 600],
       figureCaption: [0.9, 1.18, 0.25, 0.25, "serif", captionWeight],
       tableCaption: [0.9, 1.18, 0.25, 0.25, "serif", captionWeight],
       algorithmCaption: [0.9, 1.18, 0.25, 0.25, "serif", captionWeight],

@@ -46,9 +46,9 @@ assert.equal(
   "body"
 );
 assert.equal(role("Figure 3: Measured response."), "figureCaption");
-assert.equal(S.styleFor({typeRole:"figureCaption",fontFamily:"serif"},profile).weight,550);
+assert.equal(S.styleFor({typeRole:"figureCaption",fontFamily:"serif"},profile).weight,500);
 assert.equal(S.styleFor({typeRole:"tableCaption",fontFamily:"sans"},profile).family,"serif");
-assert.equal(S.styleFor({typeRole:"tableCaption",fontFamily:"sans"},profile).weight,550);
+assert.equal(S.styleFor({typeRole:"tableCaption",fontFamily:"sans"},profile).weight,500);
 assert.equal(S.make(10,12,"en").roles.figureCaption.weight,400);
 assert.equal(role("For non-affine calibrators, we used a counterfactual", { rects: [[], []] }), "body");
 assert.equal(role("With x denoting the true spectrum, drift"), "body");
@@ -400,6 +400,8 @@ assert.equal(S.styleFor({typeRole:"subheading",fontFamily:"serif"},profile).fami
 assert.equal(S.styleFor({typeRole:"body",fontFamily:"sans"},profile).family,"serif");
 assert.equal(S.make(10, 12).roles.footnote.weight, 500);
 assert.equal(S.make(10, 12).roles.reference.weight, 500);
+assert.equal(S.make(10, 12).roles.figureCaption.weight, S.make(10, 12).roles.body.weight, "caption prose matches body weight; only prefix is bolded");
+assert.equal(S.make(10, 12).roles.subheading.weight, 600);
 assert.equal(S.make(10, 12).roles.list.step, S.make(10, 12).roles.body.step);
 // Google Docs / Quiet Notes typography mode
 const googleProfile = S.make(10, 12, "zh", "google");
@@ -409,8 +411,9 @@ assert.equal(googleProfile.roles.body.weight, 400);
 assert.equal(googleProfile.roles.body.preset, "google");
 assert.ok(googleProfile.roles.body.step > S.make(10, 12, "zh", "academic").roles.body.step);
 assert.equal(googleProfile.roles.documentTitle.size, 16);
-assert.equal(googleProfile.roles.heading.weight, 700);
+assert.equal(googleProfile.roles.heading.weight, 600);
 assert.equal(googleProfile.roles.subheading.weight, 600);
 assert.equal(googleProfile.roles.figureCaption.family, "sans");
+assert.equal(googleProfile.roles.figureCaption.weight, 400);
 assert.deepEqual({ ...S.labelFace({ role: "table_label", size: 8, labelBold: true }, "zh", "google") }, { family: "sans", weight: 600 });
 assert.deepEqual({ ...S.labelFace({ role: "table_label", size: 8 }, "zh", "google") }, { family: "sans", weight: 400 });

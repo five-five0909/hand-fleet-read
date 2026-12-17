@@ -37,6 +37,7 @@
         if (simplified) loads.push(doc.fonts.load('500 12px "DeepRead Song"', "论文"));
         if (simplified) loads.push(doc.fonts.load('550 12px "DeepRead Song"', "图表"));
         if (simplified) loads.push(doc.fonts.load('500 12px "DeepRead Hei"', "图表"));
+        if (simplified) loads.push(doc.fonts.load('600 12px "DeepRead Hei"', "论文标题"));
         for(const weight of ["400","700"]) {
           loads.push(doc.fonts.load(weight+' 12px "DeepRead Hei"',simplified ? "论文Aa" : "Aa"));
           if(simplified) loads.push(doc.fonts.load(weight+' 12px "DeepRead Song"',"论文"));
