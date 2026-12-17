@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const REPO = "solsongli/deepread";
+const REPO = "five-five0909/hand-fleet-read";
 const ADDON_ID = "deepread@lsy-aia.github.io";
 const KEEP = 10; // versions kept in update.json
 
