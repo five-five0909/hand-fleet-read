@@ -527,7 +527,7 @@
     return true;
   }
 
-  async function discover(reader, page) {
+  async function discover(reader, page, { browseOnly = false } = {}) {
     if (page.imageCandidates !== undefined) return;
     page.figureLabelsCached = await restoreCached(reader, page);
     if (page.figureLabelsCached) {
@@ -535,6 +535,9 @@
       return;
     }
     page.rasterLabels = [];
+    // During passive page browsing, avoid 5 legacy SQLite fallback lookups and
+    // PDF operatorList image scans; recognize() will run full discovery if needed.
+    if (browseOnly) return;
     try {
       const stripCache = await DeepRead.Store.comparisonData(reader.session.key, page.fingerprint,
         "figure-labels:v6:" + page.index);

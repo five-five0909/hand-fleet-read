@@ -17,15 +17,17 @@
    * Chrome-side facade over the reader's pdf.js objects. Arguments are cloned into the content
    * compartment and page data is copied out as plain JSON (much faster to iterate than x-rays).
    */
-  function createPdfAdapter(view) {
+  function createPdfAdapter(view, pageDataCache = null) {
     const win = view._iframeWindow;
     const app = waived(win).PDFViewerApplication;
     const clone = (value) => Components.utils.cloneInto(value, win);
     const copyOut = (value) => JSON.parse(win.JSON.stringify(value));
     const doc = app.pdfDocument;
+    const fp = Array.from(doc?.fingerprints || []).join("/");
     // pageIndex → { viewport: { viewBox, originalViewBox, width, height } }; filled by prepareGeometry().
     const geometry = [];
     const pageViews = [];
+    const MAX_PAGE_DATA_CACHE = 24;
     return {
       async prepareGeometry() {
         for (let i = 0; i < doc.numPages; i++) {
@@ -42,7 +44,27 @@
           return doc.numPages;
         },
         async getPageData(params) {
-          return copyOut(await doc.getPageData(clone({ pageIndex: params.pageIndex })));
+          const idx = params.pageIndex;
+          const cacheKey = pageDataCache && fp ? `${fp}:${idx}` : "";
+          if (cacheKey && pageDataCache.has(cacheKey)) {
+            const hit = pageDataCache.get(cacheKey);
+            // Refresh LRU recency
+            pageDataCache.delete(cacheKey);
+            pageDataCache.set(cacheKey, hit);
+            return hit;
+          }
+          const pending = Promise.resolve(doc.getPageData(clone({ pageIndex: idx }))).then(copyOut);
+          if (cacheKey) {
+            if (pageDataCache.size >= MAX_PAGE_DATA_CACHE) {
+              const oldest = pageDataCache.keys().next().value;
+              if (oldest !== undefined) pageDataCache.delete(oldest);
+            }
+            pageDataCache.set(cacheKey, pending);
+            pending.catch(() => {
+              if (pageDataCache.get(cacheKey) === pending) pageDataCache.delete(cacheKey);
+            });
+          }
+          return pending;
         },
         async getPage(pageNumber) {
           const page = waived(await doc.getPage(pageNumber));
@@ -136,6 +158,7 @@
       this.data = null;
       this.userState = {};
       this._listeners = new Set();
+      this._pageDataCache = new Map();
       this.overlay = new DeepRead.Overlay(this);
     }
 
@@ -223,11 +246,18 @@
       this.comparison?.close(false);
       this.overlay.detach();
       DeepRead.UI?.uninstall(this.reader._iframeWindow?.document);
+      this._pageDataCache?.clear();
+      this._pdfAdapter = null;
       this._listeners.clear();
     }
 
     pdfAdapter() {
-      return createPdfAdapter(this.view);
+      const win = this.view?._iframeWindow;
+      const doc = win && waived(win)?.PDFViewerApplication?.pdfDocument;
+      if (this._pdfAdapter && this._pdfAdapterDoc === doc) return this._pdfAdapter;
+      this._pdfAdapterDoc = doc;
+      this._pdfAdapter = createPdfAdapter(this.view, this._pageDataCache);
+      return this._pdfAdapter;
     }
 
     async clearResults() {

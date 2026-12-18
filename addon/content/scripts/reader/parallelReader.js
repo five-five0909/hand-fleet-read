@@ -179,13 +179,29 @@
       const profile = await DeepRead.PaperStyles.resolve(this.session);
       if (!this.root) return;
       if (this.native?.pages?.size) {
-        for (const s of this.native.pages.values()) {
+        const visible = this.native.wanted || new Set();
+        for (const [idx, s] of this.native.pages.entries()) {
           if (!s?.page?.units || s.controller.signal.aborted) continue;
           s.page.styleProfile = profile;
+          // Repaint visible pages immediately; drop off-screen cached pages so
+          // they re-compose lazily in the new typography style on demand.
+          if (!visible.has(idx) && s !== this.surface) {
+            this.native.pages.delete(idx);
+            this.releaseSurface(s);
+            continue;
+          }
+          if (s.page.units.some((u) => u.translation)) {
+            await this.ensureSurfaceRaster(s);
+            if (!this.root || s.controller.signal.aborted) continue;
+          }
           this.paintSurface(s);
         }
       } else if (this.page) {
         this.page.styleProfile = profile;
+        if (this.page.units?.some((u) => u.translation) && this.surface) {
+          await this.ensureSurfaceRaster(this.surface);
+          if (!this.root) return;
+        }
         this.paint();
       }
       if (announce) {
@@ -505,6 +521,7 @@
       // PDF.js installs its embedded fonts in the source iframe.
       const source = { canvas: h(this.session.overlay.pdfDoc, "canvas") };
       const target = { stage, canvas: h(doc, "canvas") };
+      source.canvas.width = source.canvas.height = target.canvas.width = target.canvas.height = 0;
       host.append(stage);
       const extra = h(doc, "div", "dr-parallel-extra");
       return {
@@ -571,7 +588,7 @@
         const abort = () => s.controller.abort();
         exportJob.signal.addEventListener("abort", abort, { once: true });
         try {
-          await this.compose(s);
+          await this.compose(s, { forExport: true });
         } finally {
           exportJob.signal.removeEventListener("abort", abort);
         }
@@ -615,7 +632,65 @@
       return s;
     }
 
-    async compose(surface) {
+    releaseSourceRaster(surface) {
+      if (!surface || !surface.source?.canvas) return;
+      if (surface.source.canvas.width || surface.source.canvas.height) {
+        surface.source.canvas.width = surface.source.canvas.height = 0;
+      }
+      if (surface.page) surface.page.rasterReady = false;
+    }
+
+    async ensureSurfaceRaster(surface, { forExport = false } = {}) {
+      const page = surface?.page;
+      if (!page || surface.controller.signal.aborted) return false;
+      const bitmap = surface.source.canvas;
+      const targetScale = forExport
+        ? Math.min(2, 4096 / Math.max(page.width, page.height), Math.sqrt(4500000 / (page.width * page.height)))
+        : Math.min(1.5, 3072 / Math.max(page.width, page.height), Math.sqrt(2600000 / (page.width * page.height)));
+      if (page.rasterReady && bitmap.width > 0 && bitmap.height > 0 && (!forExport || (page.rasterScale || 0) >= targetScale - 0.01)) {
+        return true;
+      }
+      if (surface._rasterPromise && (!forExport || surface._rasterForExport)) {
+        return surface._rasterPromise;
+      }
+      surface._rasterForExport = !!forExport;
+      const job = (async () => {
+        const signal = surface.controller.signal;
+        bitmap.width = Math.max(1, Math.ceil(page.width * targetScale));
+        bitmap.height = Math.max(1, Math.ceil(page.height * targetScale));
+        const task = page.renderInto(bitmap, targetScale);
+        const cancel = () => task.cancel();
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          await task.promise;
+        } finally {
+          signal.removeEventListener("abort", cancel);
+        }
+        if (signal.aborted) return false;
+        page.rasterScale = targetScale;
+        page.rasterReady = true;
+        surface.target.canvas.width = bitmap.width;
+        surface.target.canvas.height = bitmap.height;
+        await this.preparePanelColors(page, signal);
+        if (signal.aborted) return false;
+        if (page.restoreLabels && !page.labelsRestored) {
+          await page.restoreLabels(signal);
+          if (!signal.aborted) page.labelsRestored = true;
+        }
+        return !signal.aborted;
+      })();
+      surface._rasterPromise = job;
+      try {
+        return await job;
+      } finally {
+        if (surface._rasterPromise === job) {
+          surface._rasterPromise = null;
+          surface._rasterForExport = false;
+        }
+      }
+    }
+
+    async compose(surface, { forExport = false } = {}) {
       const { index, controller: token, source, target } = surface;
       const overlay = this.session.overlay,
         win = overlay.pdfWin,
@@ -628,31 +703,59 @@
       const viewport = viewportAt(1);
       const width = viewport.width,
         height = viewport.height;
-      const rasterScale = Math.min(2, 4096 / Math.max(width, height), Math.sqrt(4500000 / (width * height)));
       const bitmap = source.canvas;
-      bitmap.width = Math.max(1, Math.ceil(width * rasterScale));
-      bitmap.height = Math.max(1, Math.ceil(height * rasterScale));
       const renderInto = (canvas, scale, filter) => {
         const params = raw(Components.utils.createObjectIn(win));
-        params.canvasContext = raw(canvas.getContext("2d"));
+        params.canvasContext = raw(canvas.getContext("2d", { willReadFrequently: true }));
         params.viewport = viewportAt(scale);
         if (filter) params.operationsFilter = Components.utils.exportFunction(filter, win);
         return raw(pdfPage.render(params));
       };
-      const task = renderInto(bitmap, rasterScale);
-      const cancel = () => task.cancel();
-      token.signal.addEventListener("abort", cancel, { once: true });
+      const fingerprint = Array.from(doc.fingerprints || []).join("/");
+      const language = DeepRead.prefs.language();
+      const provider = DeepRead.RangeParser.layoutKey();
+      const existing = this.legacyData;
       const annotationsTask = pdfPage.getAnnotations
         ? Promise.resolve(pdfPage.getAnnotations(Components.utils.cloneInto({ intent: "display" }, win))).catch(
             () => []
           )
         : [];
-      const [pageData, annotations] = await Promise.all([
+      const enrichTask = existing?.resultDir && existing.contentList?.length
+        ? (this.enriched?.source === existing.contentList
+            ? this.enriched.promise
+            : (this.enriched = {
+                source: existing.contentList,
+                promise: DeepRead.Parser.enrichLayout(existing.resultDir, existing.contentList)
+              }).promise)
+        : null;
+      if (this.parsed?.fingerprint !== fingerprint || this.parsed?.provider !== provider) this.parsed = null;
+      const parseLoadTask = provider !== "builtin" && !existing?.contentList && !this.parsed
+        ? DeepRead.Store.comparisonData(this.session.key, fingerprint, `parse:${provider}`)
+        : null;
+      const slot = slotFor(index, language, this.cacheSuffix);
+      // Run page geometry, annotations, SQLite cache reads, and font/style prep in parallel
+      // BEFORE deciding whether this page needs an expensive PDF bitmap rasterization.
+      const [pageData, annotations, storedParse, saved, hasBackup, styleProfile] = await Promise.all([
         this.session.pdfAdapter().pdfDocument.getPageData({ pageIndex: index }),
         annotationsTask,
-        task.promise
-      ]).finally(() => token.signal.removeEventListener("abort", cancel));
+        parseLoadTask,
+        DeepRead.Store.comparisonData(this.session.key, fingerprint, slot),
+        DeepRead.Store.hasComparisonBackup(this.session.key, fingerprint, slot),
+        DeepRead.PaperStyles.resolve(this.session),
+        DeepRead.PaperType.ready(surface.doc, language),
+        enrichTask
+      ]);
       if (token.signal.aborted) return;
+      if (storedParse && !this.parsed && !(provider.startsWith("paddleocr:") && storedParse.fallback)) {
+        this.parsed = {
+          provider,
+          items: Array.isArray(storedParse) ? storedParse : storedParse.items,
+          legacy: Array.isArray(storedParse),
+          fallback: !!storedParse.fallback,
+          downloadJob: storedParse.downloadJob,
+          fingerprint
+        };
+      }
       const page = (surface.page = {
         index,
         width,
@@ -661,8 +764,12 @@
         transform: Array.from(viewport.transform),
         view: Array.from(pdfPage.view),
         chars: pageData.chars || [],
-        fingerprint: Array.from(doc.fingerprints || []).join("/"),
-        language: DeepRead.prefs.language()
+        fingerprint,
+        language,
+        layoutKey: provider,
+        saved,
+        hasBackup,
+        styleProfile
       });
       const pageAnnotations = JSON.parse(win.JSON.stringify(annotations));
       page.hasAnnotationArtwork = pageAnnotations.some((a) => a.subtype !== "Link" && a.subtype !== "Popup");
@@ -672,60 +779,21 @@
       );
       target.stage.style.width = width + "px";
       target.stage.style.height = height + "px";
-      target.canvas.width = bitmap.width;
-      target.canvas.height = bitmap.height;
-      target.canvas.getContext("2d").drawImage(bitmap, 0, 0);
-      const provider = DeepRead.RangeParser.layoutKey();
-      page.layoutKey = provider;
-      const existing = this.legacyData;
-      if (existing?.resultDir && existing.contentList?.length) {
-        if (this.enriched?.source !== existing.contentList) {
-          this.enriched = {
-            source: existing.contentList,
-            promise: DeepRead.Parser.enrichLayout(existing.resultDir, existing.contentList)
-          };
-        }
-        await this.enriched.promise;
-        if (token.signal.aborted) return;
-      }
-      if (this.parsed?.fingerprint !== page.fingerprint || this.parsed?.provider !== provider) this.parsed = null;
-      if (provider !== "builtin" && !existing?.contentList && !this.parsed) {
-        const stored = await DeepRead.Store.comparisonData(
-          this.session.key,
-          page.fingerprint,
-          `parse:${provider}`
-        );
-        if (token.signal.aborted) return;
-        if (stored && !(provider.startsWith("paddleocr:") && stored.fallback))
-          this.parsed = {
-            provider,
-            items: Array.isArray(stored) ? stored : stored.items,
-            legacy: Array.isArray(stored),
-            fallback: !!stored.fallback,
-            downloadJob: stored.downloadJob,
-            fingerprint: page.fingerprint
-          };
-      }
-      if (this.needsDocumentParse() || this.parsed?.legacy || this.parsed?.fallback) {
-        page.partial = (await this.partialLayouts(page)).get(index);
-        if (token.signal.aborted) return;
-      }
       const { figures, tables } = this.translationScope;
-      [page.saved, page.hasBackup, page.styleProfile] = await Promise.all([
-        DeepRead.Store.comparisonData(this.session.key, page.fingerprint, slotFor(index, page.language, this.cacheSuffix)),
-        DeepRead.Store.hasComparisonBackup(this.session.key, page.fingerprint, slotFor(index, page.language, this.cacheSuffix)),
-        DeepRead.PaperStyles.resolve(this.session),
-        DeepRead.PaperType.ready(surface.doc, page.language),
-        figures ? DeepRead.FigureOCR.discover(this, page)
+      const [partials] = await Promise.all([
+        this.needsDocumentParse() || this.parsed?.legacy || this.parsed?.fallback
+          ? this.partialLayouts(page)
+          : null,
+        figures
+          ? DeepRead.FigureOCR.discover(this, page, { browseOnly: !forExport })
           : tables ? DeepRead.FigureOCR.restoreCached(this, page) : null
       ]);
       if (token.signal.aborted) return;
+      if (partials) page.partial = partials.get(index);
       this.prepareUnits(page);
-      await this.preparePanelColors(page, token.signal);
-      if (token.signal.aborted) return;
       page.restoreLabels = async signal => {
         try {
-          const lib = raw(win).pdfjsLib, replay = (canvas, filter) => renderInto(canvas, rasterScale, filter);
+          const lib = raw(win).pdfjsLib, replay = (canvas, filter) => renderInto(canvas, page.rasterScale || 1.5, filter);
           // operationsFilter indexes the display stream, which may differ
           // from getOperatorList() when PDF.js optimizes a transparency group.
           const intent = pdfPage._transport?.getRenderingIntent?.("display", lib?.AnnotationMode?.ENABLE);
@@ -740,8 +808,12 @@
           if (!signal.aborted) DeepRead.log("Figure label background unavailable", String(error));
         }
       };
-      await page.restoreLabels(token.signal);
-      if (token.signal.aborted) return;
+      // Untranslated browsing fast path: skip PDF bitmap rasterization, getImageData,
+      // panel color probing, and label background replay until a translation exists.
+      if (forExport || page.units.some((u) => u.translation)) {
+        const ok = await this.ensureSurfaceRaster(surface, { forExport });
+        if (!ok || token.signal.aborted) return;
+      }
       this.paintSurface(surface);
     }
 
@@ -933,8 +1005,13 @@
         if (before) PLAN.hydrate([unit],[before]);
       }
       this.session.hasComparisonCache = !!page.fingerprint;
-      if (this.page === page && this.root) this.paint();
-      else this.native?.accept(page);
+      if (this.page === page && this.root) {
+        if (this.surface && page.units.some((u) => u.translation)) {
+          await this.ensureSurfaceRaster(this.surface);
+          if (signal.aborted || !this.root || this.page !== page) return;
+        }
+        this.paint();
+      } else this.native?.accept(page);
     }
 
     async reviseTranslation(page, unit, value, undo = false) {
@@ -1831,15 +1908,44 @@
     paintSurface(surface) {
       if(surface.nativeLayer)this.native?.mount(surface);
       const {page, source, target, extra, doc:hdoc}=surface, canvas=target.canvas;
-      const ctx = canvas.getContext("2d"); ctx.drawImage(source.canvas, 0, 0);
-      page.sharpened=null;
+      surface._blocks = null;
+      page.sharpened = null;
+      page.supplements = [];
+      page.dirtyRects = [];
+      page.originalArtwork = 0;
+      const hasTranslations = page.units.some((u) => u.translation);
+      if (!hasTranslations) {
+        if (!surface.nativeLayer && page.rasterReady && source.canvas.width && source.canvas.height) {
+          canvas.width = source.canvas.width;
+          canvas.height = source.canvas.height;
+          canvas.getContext("2d", { willReadFrequently: true }).drawImage(source.canvas, 0, 0);
+        } else if (canvas.width && canvas.height) {
+          canvas.getContext("2d", { willReadFrequently: true }).clearRect(0, 0, canvas.width, canvas.height);
+        }
+        target.stage.replaceChildren(canvas);
+        extra.replaceChildren();
+        page.unplaced = 0;
+        this.native?.painted(surface);
+        return;
+      }
+      if (!page.rasterReady || !source.canvas.width || !source.canvas.height) {
+        this.ensureSurfaceRaster(surface)
+          .then((ok) => {
+            if (ok && this.root && surface.page === page && !surface.controller.signal.aborted) this.paintSurface(surface);
+          })
+          .catch((error) => DeepRead.log("Lazy surface raster failed", String(error)));
+        return;
+      }
+      if (canvas.width !== source.canvas.width || canvas.height !== source.canvas.height) {
+        canvas.width = source.canvas.width;
+        canvas.height = source.canvas.height;
+      }
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(source.canvas, 0, 0);
       target.stage.replaceChildren(canvas); extra.replaceChildren();
       const kx = canvas.width / page.width, ky = canvas.height / page.height;
-      const pixels = page.units.some((u) => u.translation) ? ctx.getImageData(0, 0, canvas.width, canvas.height) : null;
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const notes = [], frames=[];
-      page.supplements=[];
-      page.dirtyRects=[];
-      page.originalArtwork = 0;
       for (const [sourceIndex, u] of page.units.entries()) {
         if (!u.translation) continue;
         // A fully protected native unit (for example a file tree) already
@@ -2027,17 +2133,23 @@
       );
     }
 
-    openPassages(surface) {
+    async openPassages(surface) {
       this.passageDialog?.close();
+      const { page } = surface;
+      if (page.supplements?.length && (!page.rasterReady || !surface.source.canvas.width || !surface.source.canvas.height)) {
+        await this.ensureSurfaceRaster(surface);
+        if (!this.root || surface.controller.signal.aborted) return;
+      }
       const doc = this.doc,
         googleMode = DeepRead.prefs.get("reading.googleTypography") === true,
         dialog = (this.passageDialog = h(doc, "dialog", "dr-translation-options dr-native-passages" + (googleMode ? " dr-google-mode" : "")));
       const title = h(doc, "h2", "", tr("完整译文 · 第 ", "Full passages · Page ") + (surface.index + 1));
       dialog.setAttribute("aria-label", title.textContent);
       dialog.append(title);
-      const { page } = surface,
-        canvas = surface.source.canvas;
-      const pixels = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+      const canvas = surface.source.canvas;
+      const pixels = canvas.width > 0 && canvas.height > 0
+        ? canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height)
+        : null;
       const pending = page.units.filter(u => !u.translation);
       if (page.supplements.length) {
         if (pending.length) {

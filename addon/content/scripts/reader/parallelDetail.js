@@ -1,7 +1,7 @@
 /* Render the open PDF again at viewing or print density without reflowing text.
  * License: AGPL-3.0-or-later */
 (function () {
-  const baseDensity = (reader, page) => reader.source.canvas.width / page.width;
+  const baseDensity = (reader, page) => page?.rasterScale || (reader?.source?.canvas?.width ? reader.source.canvas.width / page.width : Infinity);
 
   async function raster(reader, page, density, signal) {
     const owner = reader.controller?.signal;
@@ -77,22 +77,34 @@
       page.detailDensity >= Math.min(6, Math.ceil(page.screenDensity))
     )
       return;
-    raster(surface, page, page.screenDensity, surface.controller.signal)
-      .then((detail) => {
-        if (
-          !detail ||
-          surface.page !== page ||
-          surface.controller.signal.aborted ||
-          page.sharpened === detail
-        )
-          return;
-        DeepRead.ParallelInk.sharpen(surface.target.stage, detail, page);
-        page.sharpened = detail;
-      })
-      .catch((error) => DeepRead.log("Could not sharpen inline formulas", String(error)));
+    // Debounce hi-res (up to 6x) formula sharpening so rapid zooming and page
+    // flips never compete with a multi-megapixel PDF.js re-render.
+    if (page._detailTimer) clearTimeout(page._detailTimer);
+    page._detailTimer = setTimeout(() => {
+      page._detailTimer = 0;
+      if (surface.page !== page || surface.controller.signal.aborted) return;
+      if (!(page.screenDensity > baseDensity(surface, page) * 1.1)) return;
+      raster(surface, page, page.screenDensity, surface.controller.signal)
+        .then((detail) => {
+          if (
+            !detail ||
+            surface.page !== page ||
+            surface.controller.signal.aborted ||
+            page.sharpened === detail
+          )
+            return;
+          DeepRead.ParallelInk.sharpen(surface.target.stage, detail, page);
+          page.sharpened = detail;
+        })
+        .catch((error) => DeepRead.log("Could not sharpen inline formulas", String(error)));
+    }, 280);
   }
 
   function release(page) {
+    if (page?._detailTimer) {
+      clearTimeout(page._detailTimer);
+      page._detailTimer = 0;
+    }
     if (!page?.detailCanvas) return;
     page.detailCanvas.width = page.detailCanvas.height = 0;
     page.detailCanvas = page.sharpened = null;

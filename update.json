@@ -3,6 +3,17 @@
     "deepread@lsy-aia.github.io": {
       "updates": [
         {
+          "version": "1.18.0",
+          "update_link": "https://github.com/five-five0909/hand-fleet-read/releases/download/v1.18.0/hand-fleet-read-1.18.0.xpi",
+          "update_hash": "sha256:b2b1ba8bd40f2fb365ae1c68a9a4cc334d544f968d135cbb267f7b203bdc0a76",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "7.0",
+              "strict_max_version": "10.9.9"
+            }
+          }
+        },
+        {
           "version": "1.17.0",
           "update_link": "https://github.com/five-five0909/hand-fleet-read/releases/download/v1.17.0/hand-fleet-read-1.17.0.xpi",
           "update_hash": "sha256:18e1a656be736da24933cfeadd1f9131b47c0f4589d2a7097d5348e376cf2f4b",

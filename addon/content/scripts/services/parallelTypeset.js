@@ -13,6 +13,30 @@
   }
   const h = (doc, tag) => doc.createElementNS("http://www.w3.org/1999/xhtml", tag);
   const titleWords = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("zh", { granularity: "word" }) : null;
+  const measureContexts = new WeakMap();
+  const glyphWidths = new Map();
+  const MAX_GLYPH_CACHE = 24000;
+
+  function measureContextFor(doc) {
+    let ctx = measureContexts.get(doc);
+    if (!ctx) {
+      ctx = h(doc, "canvas").getContext("2d");
+      measureContexts.set(doc, ctx);
+    }
+    return ctx;
+  }
+
+  function measureGlyphWidth(ctx, fontSpec, ch) {
+    const key = fontSpec + "\0" + ch;
+    let width = glyphWidths.get(key);
+    if (width === undefined) {
+      if (glyphWidths.size >= MAX_GLYPH_CACHE) glyphWidths.clear();
+      if (ctx.font !== fontSpec) ctx.font = fontSpec;
+      width = ctx.measureText(ch).width / 100;
+      glyphWidths.set(key, width);
+    }
+    return width;
+  }
 
   function collect(node, runs, style) {
     if (node.nodeType === 3) {
@@ -49,9 +73,16 @@
     if (runs.length) runs.at(-1).text = runs.at(-1).text.trimEnd();
     const engineText = engine().TextLinebreak;
     const chinese = /^zh(?:-|$)/iu.test(unit.language || "");
-    const ctx = h(doc, "canvas").getContext("2d"),
+    const ctx = measureContextFor(doc),
       segments = [],
       textChunks = [];
+    const baseFamily = style.fontFamily;
+    const monoFamily = style.getPropertyValue("--dr-paper-code").trim() || "monospace";
+    const baseItalic = style.fontStyle === "italic";
+    const baseWeight = style.fontWeight;
+    const computedSize = parseFloat(style.fontSize) || 10;
+    const rawTracking = parseFloat(style.letterSpacing);
+    const baseTrackingEm = Number.isFinite(rawTracking) && rawTracking > 0 ? rawTracking / computedSize : 0;
     let index = 0,
       widths = [];
     // The engine shapes one text chunk between each pair of inline objects.
@@ -73,13 +104,11 @@
           : { type: "text", value: r.text });
       } else {
         segments.push({ type: "text", value: r.text });
-        const family=r.mono ? style.getPropertyValue("--dr-paper-code").trim() || "monospace" : style.fontFamily;
-        const computedSize = parseFloat(style.fontSize) || 10;
-        const rawTracking = parseFloat(style.letterSpacing);
-        const trackingEm = !r.mono && Number.isFinite(rawTracking) && rawTracking > 0 ? rawTracking / computedSize : 0;
-        ctx.font = `${r.italic || style.fontStyle==="italic" ? "italic" : "normal"} ${r.bold ? "bold" : style.fontWeight} 100px ${family}`;
+        const family = r.mono ? monoFamily : baseFamily;
+        const trackingEm = r.mono ? 0 : baseTrackingEm;
+        const fontSpec = `${r.italic || baseItalic ? "italic" : "normal"} ${r.bold ? "bold" : baseWeight} 100px ${family}`;
         for (const ch of r.text) {
-          widths.push(ctx.measureText(ch).width / 100 + trackingEm);
+          widths.push(measureGlyphWidth(ctx, fontSpec, ch) + trackingEm);
           if (ch.length === 2) widths.push(0);
         }
       }
@@ -169,20 +198,25 @@
     return { prepared: { ...prepared, breakSets }, inside };
   }
 
-  function justifyChinese(content, width, firstInset, nextInset, continues, size, gaps) {
+  function justifyChinese(content, width, firstInset, nextInset, continues, size, gaps, knownWidths = null) {
     const rows = Array.from(content.children);
-    for (const [i, row] of rows.entries()) {
+    // Batch all layout reads before mutating any line to avoid per-line forced reflows.
+    const plan = [];
+    for (let i = 0; i < rows.length; i++) {
       const last = i === rows.length - 1;
       if (last && !continues) break;
-      const ink = row.firstChild,
+      const ink = rows[i].firstChild,
         room = width - (i ? nextInset : firstInset);
-      // The actual DOM widths include links and reused mathematical glyphs.
-      // A sparse line stays ragged when justification would over-stretch it.
-      const slack = room - ink.offsetWidth;
+      const measured = knownWidths ? knownWidths[i] : ink.offsetWidth;
+      const slack = room - measured;
       if (slack <= 0 || slack > gaps[i] * size * .09) continue;
+      plan.push({ i, ink, room });
+    }
+    const doc = content.ownerDocument;
+    for (const { i, ink, room } of plan) {
       // The zero-width baseline probe is an inline object. If it participates
       // in justification, Gecko puts a gap before the very first Chinese glyph.
-      const text = h(content.ownerDocument, "span");
+      const text = h(doc, "span");
       const children = Array.from(ink.childNodes);
       if (children[0]?.classList?.contains("dr-parallel-baseline")) children.shift();
       text.append(...children);
@@ -196,39 +230,62 @@
         textJustify: "auto"
       });
       ink.append(text);
+      if (knownWidths) knownWidths[i] = room;
     }
   }
 
   function inlineMath(box, fragment, type, ascent) {
-    const doc=box.ownerDocument;
+    const doc = box.ownerDocument;
     // Use the same atom representation for OCR TeX and native PDF glyph crops.
+    // Batch all math measurements into one hidden container so Gecko performs
+    // a single layout pass per block instead of one reflow per formula.
+    const pending = [];
     for (const math of fragment.querySelectorAll(".katex, math")) {
-      if (math.parentElement?.closest(".katex, .dr-parallel-atom, .katex-display") || math.getAttribute("display")==="block") continue;
-      const atom=h(doc,"span"), measure=h(doc,"span"), probe=h(doc,"span"), inner=h(doc,"span");
-      atom.className="dr-parallel-atom"; atom.setAttribute("role","math");
-      const label=math.getAttribute("aria-label");
-      if(label)atom.setAttribute("aria-label",label);
-      Object.assign(atom.style,{display:"inline-block",position:"relative",lineHeight:"0"});
-      measure.style.cssText="position:absolute;visibility:hidden;white-space:nowrap;line-height:0";
-      probe.style.cssText="display:inline-block;width:0;height:0;vertical-align:baseline";
-      inner.style.cssText="display:inline-block;vertical-align:baseline;line-height:normal";
-      math.replaceWith(atom);inner.append(math);measure.append(probe,inner);box.append(measure);
-      const bounds=inner.getBoxQuads({relativeTo:measure})[0]?.getBounds();
-      const base=probe.getBoxQuads({relativeTo:measure})[0]?.p1.y;
-      if (bounds?.height>0 && Number.isFinite(base)) {
-        const height=bounds.height/type.size, depth=Math.max(0,(bounds.bottom-base)/type.size);
-        Object.assign(atom.dataset,{widthEm:bounds.width/type.size,heightEm:height,depthEm:Math.min(height,depth)});
-        inner.style.cssText="position:absolute;top:0;left:0;white-space:nowrap;line-height:normal";inner.className="dr-typeset-math";
-        atom.append(inner);
-      } else atom.replaceWith(math);
-      measure.remove();
+      if (math.parentElement?.closest(".katex, .dr-parallel-atom, .katex-display") || math.getAttribute("display") === "block") continue;
+      const atom = h(doc, "span"), row = h(doc, "span"), probe = h(doc, "span"), inner = h(doc, "span");
+      atom.className = "dr-parallel-atom";
+      atom.setAttribute("role", "math");
+      const label = math.getAttribute("aria-label");
+      if (label) atom.setAttribute("aria-label", label);
+      Object.assign(atom.style, { display: "inline-block", position: "relative", lineHeight: "0" });
+      row.style.cssText = "position:relative;display:block;white-space:nowrap;line-height:0";
+      probe.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
+      inner.style.cssText = "display:inline-block;vertical-align:baseline;line-height:normal";
+      math.replaceWith(atom);
+      inner.append(math);
+      row.append(probe, inner);
+      pending.push({ atom, math, row, probe, inner });
+    }
+    if (pending.length) {
+      const batch = h(doc, "div");
+      batch.style.cssText = "position:absolute;left:0;top:0;visibility:hidden;pointer-events:none;white-space:nowrap;line-height:0";
+      for (const item of pending) batch.append(item.row);
+      box.append(batch);
+      // Single read pass across all formulas in the block
+      const measurements = pending.map(({ row, probe, inner }) => ({
+        bounds: inner.getBoxQuads({ relativeTo: row })[0]?.getBounds(),
+        base: probe.getBoxQuads({ relativeTo: row })[0]?.p1.y
+      }));
+      // Single write pass
+      for (let i = 0; i < pending.length; i++) {
+        const { atom, math, inner } = pending[i];
+        const { bounds, base } = measurements[i];
+        if (bounds?.height > 0 && Number.isFinite(base)) {
+          const height = bounds.height / type.size, depth = Math.max(0, (bounds.bottom - base) / type.size);
+          Object.assign(atom.dataset, { widthEm: bounds.width / type.size, heightEm: height, depthEm: Math.min(height, depth) });
+          inner.style.cssText = "position:absolute;top:0;left:0;white-space:nowrap;line-height:normal";
+          inner.className = "dr-typeset-math";
+          atom.append(inner);
+        } else atom.replaceWith(math);
+      }
+      batch.remove();
     }
     for (const atom of fragment.querySelectorAll(".dr-parallel-atom")) {
-      const w=Number(atom.dataset.widthEm),h=Number(atom.dataset.heightEm),d=Number(atom.dataset.depthEm);
-      const factor=Math.min(1,ascent/(Math.max(.001,h-d)*type.size),(type.step-ascent)/(Math.max(.001,d)*type.size));
-      Object.assign(atom.dataset,{widthEm:w*factor,heightEm:h*factor,depthEm:d*factor});
-      Object.assign(atom.style,{width:w*factor+"em",height:h*factor+"em",verticalAlign:-d*factor+"em"});
-      if (atom.firstChild?.classList?.contains("dr-typeset-math")) atom.firstChild.style.fontSize=factor+"em";
+      const w = Number(atom.dataset.widthEm), h = Number(atom.dataset.heightEm), d = Number(atom.dataset.depthEm);
+      const factor = Math.min(1, ascent / (Math.max(.001, h - d) * type.size), (type.step - ascent) / (Math.max(.001, d) * type.size));
+      Object.assign(atom.dataset, { widthEm: w * factor, heightEm: h * factor, depthEm: d * factor });
+      Object.assign(atom.style, { width: w * factor + "em", height: h * factor + "em", verticalAlign: -d * factor + "em" });
+      if (atom.firstChild?.classList?.contains("dr-typeset-math")) atom.firstChild.style.fontSize = factor + "em";
     }
   }
 
@@ -413,7 +470,7 @@
         return !dimensions.wide && natural<=height+.5;
       }
 
-      let measureWidth = width, rows = [], gaps = [], excess = 0;
+      let measureWidth = width, rows = [], rowWidths = [], rowLefts = [], gaps = [], excess = 0;
       const options = { indent: firstInset, hang: nextInset,
         ...(justify && type?.role === "body" ? { balance: { trigger: .08 } } : {}) };
       for (let pass = 0; pass < (type ? 8 : 4); pass++) {
@@ -440,6 +497,7 @@
         }
         const printable = lines.filter(line => line.end > line.start);
         if (justify) gaps = printable.map(({ start, end }) => api.TextLinebreak.justifiableGaps(material.prepared, start, end));
+        rowLefts = [];
         rows = printable
           .map((range, i) => {
             let end = range.end;
@@ -448,7 +506,9 @@
             const ink = row.firstChild;
             const startsReference = type?.role === "reference" &&
               material.prepared.text[range.start - 1] === api.TextLinebreak.LINE_SEPARATOR;
-            ink.style.left = (i === 0 ? firstInset : startsReference ? 0 : nextInset) + "px";
+            const leftPx = i === 0 ? firstInset : startsReference ? 0 : nextInset;
+            rowLefts.push(leftPx);
+            ink.style.left = leftPx + "px";
             row.classList.add("dr-parallel-grid-line");
             // A zero-height inline box exposes the actual Gecko baseline, even
             // when an adjacent original formula has an unusually tall exponent.
@@ -459,10 +519,13 @@
             return row;
           });
         content.replaceChildren(...rows);
-        excess = Math.max(
-          0,
-          ...rows.map(row => row.firstChild.offsetWidth + parseFloat(row.firstChild.style.left) - width)
-        );
+        // Single read pass for all row widths in this candidate layout
+        rowWidths = rows.map(row => row.firstChild.offsetWidth);
+        excess = 0;
+        for (let i = 0; i < rows.length; i++) {
+          const over = rowWidths[i] + rowLefts[i] - width;
+          if (over > excess) excess = over;
+        }
         if (excess <= 0.6 || !rows.length || measureWidth <= width * 0.7) break;
         measureWidth = Math.max(width * 0.7, measureWidth - excess - (type ? Math.max(size*.5,1) : 1));
       }
@@ -484,7 +547,7 @@
       let step = requestedStep;
       if (!type) for (let i = 1; i < extents.length; i++) step = Math.max(step, extents[i - 1].below + extents[i].above);
       const occupied = first + Math.max(0, rows.length - 1) * step + last;
-      if (justify) justifyChinese(content, width, firstInset, nextInset, continues, size, gaps);
+      if (justify) justifyChinese(content, width, firstInset, nextInset, continues, size, gaps, rowWidths);
       const baselines = rows.map((row) => {
         const ink = row.firstChild,
           probe = ink.firstChild;
@@ -492,11 +555,17 @@
         // after zooming. Gecko's local coordinates retain fractional baselines.
         return probe.getBoxQuads({ relativeTo: ink })[0].p1.y;
       });
+      // Single write pass using already-measured rowWidths (no post-write reflow!)
       rows.forEach((row, i) => {
         row.style.height = (i + 1 === rows.length ? first + last : step) + "px";
         row.firstChild.style.top = first - baselines[i] + "px";
-        if (unit.flushRight) row.firstChild.style.left = Math.max(0, width - row.firstChild.offsetWidth) + "px";
-        else if (unit.centered) row.firstChild.style.left = Math.max(0, (width - row.firstChild.offsetWidth) / 2) + "px";
+        if (unit.flushRight) {
+          rowLefts[i] = Math.max(0, width - rowWidths[i]);
+          row.firstChild.style.left = rowLefts[i] + "px";
+        } else if (unit.centered) {
+          rowLefts[i] = Math.max(0, (width - rowWidths[i]) / 2);
+          row.firstChild.style.left = rowLefts[i] + "px";
+        }
       });
       // Changing leading doesn't change shaping or line breaks. Paragraphs in
       // the same source column can share a baseline grid without remeasuring.
@@ -505,8 +574,8 @@
         box.style.lineHeight = newStep + "px";
       };
       dimensions={height:rows.length*step,inkHeight:occupied,firstBaseline:first,wide:excess>1,excess,step,setLeading,
-        lines:rows.map((row,i)=>({left:i===0 && marker ? 0 : parseFloat(row.firstChild.style.left)||0,
-          top:i*step+first-extents[i].above,width:row.firstChild.offsetWidth+(i===0 && marker ? firstInset : 0),
+        lines:rows.map((_,i)=>({left:i===0 && marker ? 0 : rowLefts[i],
+          top:i*step+first-extents[i].above,width:rowWidths[i]+(i===0 && marker ? firstInset : 0),
           height:extents[i].above+extents[i].below}))};
       return !dimensions.wide && occupied<=height+.4;
     }

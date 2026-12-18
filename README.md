@@ -2,11 +2,11 @@
 
 Zotero 7–10 的 PDF 双栏对照阅读插件。在原生阅读器中保留原文、页码和目录，按需生成译文；翻译结果保存在本机，方便下次继续阅读。
 
-> 当前版本 **1.17.1**。新配置默认使用 PaddleOCR-VL，需要用户自己的 AI Studio Token；翻译还需要单独配置大模型接口。解析和翻译可能产生费用。
+> 当前版本 **1.18.0**。新配置默认使用 PaddleOCR-VL，需要用户自己的 AI Studio Token；翻译还需要单独配置大模型接口。解析和翻译可能产生费用。
 
 ## 安装和升级
 
-1. 准备 Zotero 7–10，前往 [GitHub Releases](https://github.com/five-five0909/hand-fleet-read/releases/latest) 下载 `hand-fleet-read-1.17.1.xpi`（或从源码在项目根目录运行 `npm install` 和 `npm run build`，需要 Node.js、npm 和系统 zip，生成 `build/hand-fleet-read-1.17.1.xpi`）。
+1. 准备 Zotero 7–10，前往 [GitHub Releases](https://github.com/five-five0909/hand-fleet-read/releases/latest) 下载 `hand-fleet-read-1.18.0.xpi`（或从源码在项目根目录运行 `npm install` 和 `npm run build`，需要 Node.js、npm 和系统 zip，生成 `build/hand-fleet-read-1.18.0.xpi`）。
 2. 在 Zotero 中打开「工具 → 插件」，选择「从文件安装插件」，选中 XPI。
 3. 打开「设置 → hand-fleet-read」。已有安装可覆盖升级；插件保留上游 ID、偏好键和数据库名，以兼容旧配置与缓存。
 

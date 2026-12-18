@@ -57,7 +57,7 @@
 .dr-progress-text { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--dr-muted); flex-shrink: 0; }
 .dr-translation-options .dr-translation-progress { display: block; width: 100%; margin-top: 1em; }
 .deepread-parallel select:focus-visible,.dr-native-more:focus-visible {outline:2px solid var(--dr-accent,#3975a3);}
-.dr-native-page { position:absolute;inset:0;z-index:4;pointer-events:none;overflow:hidden; }
+.dr-native-page { position:absolute;inset:0;z-index:4;pointer-events:none;overflow:hidden;contain:layout style; }
 .dr-native-page :is(.dr-parallel-text,.dr-native-more) {pointer-events:auto;}
 /* The empty part of a joined line can belong to the preceding paragraph. */
 .dr-native-page .dr-parallel-text[data-flow-fragment] {pointer-events:none;}
@@ -86,10 +86,10 @@
 .dr-native-outline {background:rgba(56,122,178,.08);border-radius:3px;}
 .dr-native-sentence-outline {background:rgba(55,124,192,.16);border-radius:3px;}
 .dr-native-print-work {position:fixed;left:-30000px;top:0;right:auto;bottom:auto;width:1200px;height:1400px;overflow:visible;}
-.dr-parallel-stage { position: absolute; inset: 0 auto auto 0; transform-origin: 0 0; }
+.dr-parallel-stage { position: absolute; inset: 0 auto auto 0; transform-origin: 0 0; will-change: transform; }
 .dr-parallel-stage > canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .dr-parallel-text { position: absolute; box-sizing: border-box; margin: 0; padding: 0; overflow: hidden;
-  color: #1a1a1a;
+  color: #1a1a1a; contain: layout style;
   overflow-wrap: anywhere; user-select: text; -moz-user-select: text; }
 .dr-parallel-text .dr-parallel-line { white-space: pre; box-sizing: border-box; }
 .dr-parallel-line-ink { display: inline-block; white-space: pre; }

@@ -3,6 +3,7 @@
   const raw = (object) => object?.wrappedJSObject || object;
   const tr = (zh, en) => DeepRead.bilingual(zh, en);
   const stackWidth = 840;
+  const MAX_CACHED_PAGES = 12;
   const appOf = (view) => raw(view._iframeWindow).PDFViewerApplication;
   const element = (doc, tag, cls) => DeepRead.util.h(doc, tag, { class: cls });
   const stateOf = (viewer) => ({
@@ -48,6 +49,14 @@
       this.wanted = new Set();
       this.driver = 0;
       this.mode = "parallel";
+      this._lastScrollAt = 0;
+      this._scrollBurstPages = 0;
+      this._lastActiveAt = 0;
+      this._syncingContainer = null;
+      this._settleTimer = 0;
+      this._prefetchTimer = 0;
+      this._hoverFrame = 0;
+      this._pendingHover = null;
     }
     async open() {
       const { reader } = this,
@@ -112,22 +121,45 @@
         // PDF.js also fires page/scale events while it lays out the other
         // pane. Only user input or an actual navigation chooses the driver.
         const update = () => this.schedule();
-        view.container.addEventListener("scroll", update, { passive: true });
-        this.cleanup.push(() => view.container.removeEventListener("scroll", update));
+        const onScroll = () => {
+          // Ignore programmatic scrollTop adjustments performed by sync() on the mirror pane.
+          if (this._syncingContainer === view.container) return;
+          this._lastScrollAt = performance.now();
+          this.clearHighlight();
+          this.schedule();
+        };
+        view.container.addEventListener("scroll", onScroll, { passive: true });
+        this.cleanup.push(() => view.container.removeEventListener("scroll", onScroll));
         for (const type of ["updateviewarea", "pagechanging", "scalechanging", "rotationchanging"])
           listen(type, update);
         listen("pagerendered", () => this.schedule());
-        const highlight = (e) => this.highlight(side, e);
-        const activate = (e) => {
-          if (!e.target.closest?.("a,button,input,textarea,[role=button]")) highlight(e);
+        const queueHighlight = (e) => {
+          if (this.mode !== "parallel") return;
+          if (performance.now() - this._lastScrollAt < 140) return;
+          this._pendingHover = { side, event: e };
+          if (this._hoverFrame) return;
+          this._hoverFrame = this.outer.defaultView.requestAnimationFrame(() => {
+            this._hoverFrame = 0;
+            const pending = this._pendingHover;
+            this._pendingHover = null;
+            if (pending && !this.closed && performance.now() - this._lastScrollAt >= 120) {
+              this.highlight(pending.side, pending.event);
+            }
+          });
         };
-        const leave = () => this.clearHighlight();
+        const activate = (e) => {
+          if (!e.target.closest?.("a,button,input,textarea,[role=button]")) this.highlight(side, e);
+        };
+        const leave = () => {
+          this._pendingHover = null;
+          this.clearHighlight();
+        };
         // Zotero's text and annotation layers can stop the bubbling event.
-        view.container.addEventListener("pointermove", highlight, true);
+        view.container.addEventListener("pointermove", queueHighlight, true);
         view.container.addEventListener("click", activate, true);
         view.container.addEventListener("pointerleave", leave);
         this.cleanup.push(() => {
-          view.container.removeEventListener("pointermove", highlight, true);
+          view.container.removeEventListener("pointermove", queueHighlight, true);
           view.container.removeEventListener("click", activate, true);
           view.container.removeEventListener("pointerleave", leave);
         });
@@ -264,7 +296,14 @@
         if (target._setCurrentPageNumber) target._setCurrentPageNumber(targetPage, false);
         else target.currentPageNumber = targetPage;
       }
-      align(target, anchor);
+      this._syncingContainer = target.container;
+      try {
+        align(target, anchor);
+      } finally {
+        Promise.resolve().then(() => {
+          if (this._syncingContainer === target.container) this._syncingContainer = null;
+        });
+      }
       const v = this.right.pdfViewer,
         index = source.currentPageNumber - 1;
       const visible = this.mode === "original" ? [] : v._getVisiblePages?.().views || [];
@@ -272,18 +311,58 @@
         (i) => i >= 0 && i < this.reader.count
       );
       this.wanted = new Set(ordered);
-      for (const [i, s] of this.pages) {
+      // Refresh LRU recency for currently visible pages
+      for (const i of ordered) {
+        const hit = this.pages.get(i);
+        if (hit) {
+          this.pages.delete(i);
+          this.pages.set(i, hit);
+        }
+      }
+      for (const [i, s] of [...this.pages.entries()]) {
         const working = this.reader.surface === s && (this.reader.book || this.reader.page?.busy);
-        if (!working && (s.rotation !== v.pagesRotation || !this.wanted.has(i))) {
+        if (!working && s.rotation !== v.pagesRotation) {
           this.pages.delete(i);
           this.reader.releaseSurface(s);
           continue;
         }
-        this.mount(s);
+        if (this.wanted.has(i)) {
+          this.mount(s);
+        } else if (!working && s !== this.reader.surface && s.page && !s.page.busy) {
+          // Off-screen cached page: keep painted DOM + masked target.canvas for 0ms
+          // scroll-back, but free the unseen ~10MB source.canvas backing bitmap.
+          this.reader.releaseSourceRaster(s);
+        }
       }
+      // Evict oldest off-screen pages only when exceeding the LRU window
+      if (this.pages.size > MAX_CACHED_PAGES) {
+        for (const [i, s] of [...this.pages.entries()]) {
+          if (this.pages.size <= MAX_CACHED_PAGES) break;
+          const working = this.reader.surface === s && (this.reader.book || this.reader.page?.busy);
+          if (working || this.wanted.has(i) || s === this.reader.surface) continue;
+          this.pages.delete(i);
+          this.reader.releaseSurface(s);
+        }
+      }
+      const now = performance.now();
       if (this.active !== index) {
+        this._scrollBurstPages = now - this._lastActiveAt < 180 ? this._scrollBurstPages + 1 : 0;
+        this._lastActiveAt = now;
         this.active = index;
         this.reader.queueAuto();
+      }
+      const activeCached = this.pages.has(index);
+      const fastScrolling = !activeCached && this._scrollBurstPages >= 2 && now - this._lastScrollAt < 95;
+      clearTimeout(this._settleTimer);
+      clearTimeout(this._prefetchTimer);
+      if (fastScrolling) {
+        // Defer composing intermediate pages while rapidly skimming with the wheel.
+        this._settleTimer = setTimeout(() => {
+          this._settleTimer = 0;
+          this._scrollBurstPages = 0;
+          if (!this.closed && this.ready) this.sync();
+        }, 90);
+        return;
       }
       if (
         !this.reader.book &&
@@ -293,6 +372,35 @@
       )
         this.reader.followPage(index);
       this.fill();
+      this.scheduleNeighborPrecompose(index);
+    }
+    scheduleNeighborPrecompose(activeIndex) {
+      clearTimeout(this._prefetchTimer);
+      if (this.closed || !this.ready || this.mode === "original") return;
+      if (this.reader.book || this.reader.exportJob || this.reader.pageJob || this.reader.page?.busy) return;
+      this._prefetchTimer = setTimeout(() => {
+        this._prefetchTimer = 0;
+        if (this.closed || !this.ready || this.mode === "original" || this.active !== activeIndex) return;
+        if (this.reader.book || this.reader.exportJob || this.reader.pageJob || this.reader.page?.busy) return;
+        if (performance.now() - this._lastScrollAt < 140) return;
+        this.precomposeNeighbors(activeIndex).catch((error) => {
+          if (!this.closed) DeepRead.log("Neighbor precompose skipped", String(error));
+        });
+      }, 180);
+    }
+    async precomposeNeighbors(activeIndex) {
+      const candidates = [activeIndex + 1, activeIndex - 1].filter(
+        (i) => i >= 0 && i < this.reader.count && !this.pages.has(i)
+      );
+      for (const idx of candidates) {
+        if (this.closed || !this.ready || this.active !== activeIndex) return;
+        if (this.reader.book || this.reader.exportJob || this.reader.pageJob || this.reader.page?.busy) return;
+        if (this.pages.size >= MAX_CACHED_PAGES) break;
+        const s = await this.ensure(idx);
+        if (s && !this.wanted.has(idx) && s !== this.reader.surface) {
+          this.reader.releaseSourceRaster(s);
+        }
+      }
     }
     navigate(index) {
       if (!this.ready || index < 0 || index >= this.reader.count) return;
@@ -341,6 +449,9 @@
       return surface.promise;
     }
     clearPages() {
+      clearTimeout(this._settleTimer);
+      clearTimeout(this._prefetchTimer);
+      this._settleTimer = this._prefetchTimer = 0;
       this.clearHighlight();
       for (const s of this.pages.values()) this.reader.releaseSurface(s);
       this.pages.clear();
@@ -365,23 +476,25 @@
       // equations, annotations and zoom. Keep just the erased English ink
       // and local label patches in our backing canvas.
       const canvas = s.target.canvas,
-        ctx = canvas.getContext("2d"),
         { page } = s;
-      const sx = canvas.width / page.width,
-        sy = canvas.height / page.height;
-      if (page.dirtyRects.length) {
-        ctx.save();
-        ctx.globalCompositeOperation = "destination-in";
-        ctx.fillStyle = "#fff";
-        ctx.beginPath();
-        for (const r of page.dirtyRects) {
-          const x = Math.floor(r.left * sx),
-            y = Math.floor(r.top * sy);
-          ctx.rect(x, y, Math.ceil((r.left + r.width) * sx) - x, Math.ceil((r.top + r.height) * sy) - y);
-        }
-        ctx.fill();
-        ctx.restore();
-      } else ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (canvas.width && canvas.height) {
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        const sx = canvas.width / page.width,
+          sy = canvas.height / page.height;
+        if (page.dirtyRects.length) {
+          ctx.save();
+          ctx.globalCompositeOperation = "destination-in";
+          ctx.fillStyle = "#fff";
+          ctx.beginPath();
+          for (const r of page.dirtyRects) {
+            const x = Math.floor(r.left * sx),
+              y = Math.floor(r.top * sy);
+            ctx.rect(x, y, Math.ceil((r.left + r.width) * sx) - x, Math.ceil((r.top + r.height) * sy) - y);
+          }
+          ctx.fill();
+          ctx.restore();
+        } else ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
       this.mount(s);
       s.host.toggleAttribute(
         "data-translated",
@@ -462,7 +575,7 @@
         this.clearHighlight();
         return;
       }
-      const blocks = [...s.target.stage.querySelectorAll(".dr-parallel-text[data-source-rect]")];
+      const blocks = s._blocks || (s._blocks = [...s.target.stage.querySelectorAll(".dr-parallel-text[data-source-rect]")]);
       const {width,height} = s.page;
       const area = node.getBoundingClientRect();
       const x = (event.clientX - area.left - node.clientLeft) * width / node.clientWidth;
@@ -555,6 +668,12 @@
       this.closed = true;
       this.ready = false;
       this.finish();
+      clearTimeout(this._settleTimer);
+      clearTimeout(this._prefetchTimer);
+      this._settleTimer = this._prefetchTimer = 0;
+      if (this._hoverFrame) this.outer.defaultView.cancelAnimationFrame(this._hoverFrame);
+      this._hoverFrame = 0;
+      this._pendingHover = null;
       if (this.frame) this.outer.defaultView.cancelAnimationFrame(this.frame);
       for (const clean of this.cleanup.splice(0))
         try {
