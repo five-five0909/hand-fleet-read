@@ -256,7 +256,7 @@ E2E.run = async function () {
         sent.some(s => s.includes("Layout comparison")) && sent.some(s => s.includes("estimate")) &&
           partial.translations.length === 1 && partial.translations[0].text === "本轮新版标题" &&
           c.page.units.some(u => !u.translation) && !c.exportControl.disabled &&
-          !(await D.Store.comparisonData(s.key, fp, "terms:v1:zh")));
+          (await D.Store.comparisonData(s.key, fp, "terms:v1:zh"))?.[0]?.target === "旧术语");
       check("a previous run cannot add cached translations to a restarted page",
         !(await D.Store.mergeComparisonTranslations(s.key, fp, "page:0:zh", cached, cached)) &&
           JSON.stringify(await record(0)) === JSON.stringify(partial));
@@ -296,6 +296,14 @@ E2E.run = async function () {
       check("model-specific retranslation does not change the shared version",
         JSON.stringify(await record(0)) === JSON.stringify(restored) &&
         (await D.Store.comparisonData(s.key, fp, "backup:page:0:zh" + isolated))[0].text === "独立译文");
+      panel.close();
+      await wait(() => !c.optionsDialog);
+      D.LLM.complete = async () => ({content: '{"translations":[]}'});
+      const failed = await c.translateBook([0], {restart:true});
+      const afterFailure = await record(0);
+      check("empty retranslation restores the previous page automatically", !failed &&
+        JSON.stringify(afterFailure.translations) === JSON.stringify(restored.translations) &&
+        !(await D.Store.hasComparisonBackup(s.key, fp, "page:0:zh")));
     } finally {
       D.LLM.complete = intercepted;
       s.data = previousData;

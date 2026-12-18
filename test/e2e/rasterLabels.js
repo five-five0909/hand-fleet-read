@@ -116,9 +116,8 @@ E2E.run = async function () {
     };
     await control.open(session.overlay.readerDoc.querySelector(".dr-parallel-button"));
     check(
-      "opening discovers embedded artwork without recognition or model work",
-      calls === 0 && !control.page.rasterLabels.length &&
-        control.page.imageCandidates.some(candidate=>candidate.panels?.length===3)
+      "opening does not start image recognition or model work",
+      calls === 0 && recognitionCalls === 0 && !control.page.rasterLabels.length && !control.source.canvas.width
     );
     const toggleFigures = async checked => {
       control.exportControl.click();
@@ -143,21 +142,24 @@ E2E.run = async function () {
     await control.translateBook();
     const page = control.page,
       translated = control.target.stage;
+    for (let i = 0; i < 180 && (!page.rasterReady || !translated.textContent.includes("插入")); i++) await wait(30);
     check(
       "book translation recognises the three real English legend labels",
       words.every((w) => page.rasterLabels.some((l) => l.text === w))
     );
     check("outlined diagram nodes keep complete multi-line names",["Feed Forward","Add & Norm"]
       .every(name=>page.rasterLabels.some(l=>l.text===name) && translated.textContent.includes(labels.get(name))));
-    check("captions printed below the three pictures are found and translated",names.every(name=>
+    check("captions printed below the three pictures are recognized and translated",names.every(name=>
       page.rasterLabels.some(label=>label.panelCaption && label.text===name) &&
-      translated.textContent.includes(labels.get(name))));
+      page.units.some(unit=>unit.source===name && unit.translation===labels.get(name))));
     check(
       "labels occupy the page and do not spill into supplements",
       words.every((w) => translated.textContent.includes(labels.get(w))) && !page.supplements.length
     );
-    const src = control.source.canvas.getContext("2d").getImageData(210, 455, 270, 140).data;
-    const dst = control.target.canvas.getContext("2d").getImageData(210, 455, 270, 140).data;
+    const scale = control.source.canvas.width / page.width;
+    const region = [105, 227.5, 135, 70].map(n => Math.round(n * scale));
+    const src = control.source.canvas.getContext("2d").getImageData(...region).data;
+    const dst = control.target.canvas.getContext("2d").getImageData(...region).data;
     check(
       "the data points remain pixel-identical",
       src.some((v, i) => i % 4 === 0 && v < 190) && dst.every((v, i) => i%4!==3 || v===0)

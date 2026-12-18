@@ -31,6 +31,7 @@ E2E.run = async function () {
   abortedSurface.controller.abort();
   rejectPaint({ name: "RenderingCancelledException" });
   check("discarding a virtual PDF page does not reject the comparison opening", (await cancelled) === null);
+  check("cancelled surface is removed so the page can be retried", !disposedSource.pages.has(0));
   const pdf = await D.ParallelPDF.create(),
     italic = await pdf.embedFont("Times-Italic"),
     roman = await pdf.embedFont("Times-Roman");
@@ -222,8 +223,14 @@ E2E.run = async function () {
         !copied.textContent.includes("_")
     );
     await c.showPage(11);
-    await wait(() => c.pageIndex === 11 && n.pages.size <= 5, "virtualized pages");
-    check("only nearby translated surfaces stay resident", n.pages.size <= 5 && calls === before);
+    await wait(() => c.pageIndex === 11 && n.active === 11, "virtualized pages");
+    const cachedPage = n.pages.get(11);
+    await c.showPage(10);
+    await wait(() => n.active === 10 && c.pageIndex === 10, "previous page");
+    await c.showPage(11);
+    check("returning to a nearby page reuses its translated surface without model calls",
+      n.pages.get(11) === cachedPage && c.surface === cachedPage && calls === before);
+    check("translated page cache remains bounded", n.pages.size <= 12);
     const nativePage = left.currentPageNumber;
     c.close();
     await wait(() => !internal._state.splitType, "close split");

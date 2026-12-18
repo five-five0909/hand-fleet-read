@@ -40,11 +40,11 @@
 			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-llm-preset-hint"/>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-baseurl" control="deepread-pref-llm-baseurl"/>
-				<html:input id="deepread-pref-llm-baseurl" type="text" class="deepread-pref-input" preference="extensions.zotero.deepread.llm.baseURL"/>
+				<html:input id="deepread-pref-llm-baseurl" type="text" class="deepread-pref-input"/>
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-apikey" control="deepread-pref-llm-apikey"/>
-				<html:input id="deepread-pref-llm-apikey" type="password" class="deepread-pref-input" autocomplete="off" preference="extensions.zotero.deepread.llm.apiKey"/>
+				<html:input id="deepread-pref-llm-apikey" type="password" class="deepread-pref-input" autocomplete="off"/>
 				<button class="deepread-secret-toggle" data-target="deepread-pref-llm-apikey" data-l10n-id="deepread-pref-show"/>
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
@@ -68,7 +68,7 @@
 			<html:div id="deepread-pref-model-settings" class="deepread-pref-model-offset" role="group" data-l10n-id="deepread-pref-model-settings" hidden="true"/>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-jsonmode" control="deepread-pref-llm-jsonmode"/>
-				<menulist id="deepread-pref-llm-jsonmode" native="true" preference="extensions.zotero.deepread.llm.jsonMode">
+				<menulist id="deepread-pref-llm-jsonmode" native="true">
 					<menupopup>
 						<menuitem data-l10n-id="deepread-pref-llm-jsonmode-object" value="json_object"/>
 						<menuitem data-l10n-id="deepread-pref-llm-jsonmode-schema" value="json_schema"/>
@@ -78,15 +78,15 @@
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-temperature" control="deepread-pref-llm-temperature"/>
-				<html:input id="deepread-pref-llm-temperature" type="text" inputmode="decimal" size="6" preference="extensions.zotero.deepread.llm.temperature"/>
+				<html:input id="deepread-pref-llm-temperature" type="text" inputmode="decimal" size="6"/>
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-concurrency" control="deepread-pref-llm-concurrency"/>
-				<html:input id="deepread-pref-llm-concurrency" type="number" min="1" max="64" step="1" size="6" preference="extensions.zotero.deepread.llm.concurrency"/>
+				<html:input id="deepread-pref-llm-concurrency" type="number" min="1" max="64" step="1" size="6"/>
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-extraheaders" control="deepread-pref-llm-extraheaders"/>
-				<html:input id="deepread-pref-llm-extraheaders" type="text" class="deepread-pref-input" placeholder="{&quot;X-Title&quot;: &quot;hand-fleet-read&quot;}" preference="extensions.zotero.deepread.llm.extraHeaders"/>
+				<html:input id="deepread-pref-llm-extraheaders" type="text" class="deepread-pref-input" placeholder="{&quot;X-Title&quot;: &quot;hand-fleet-read&quot;}"/>
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
 				<button id="deepread-pref-llm-test" data-l10n-id="deepread-pref-test"/>

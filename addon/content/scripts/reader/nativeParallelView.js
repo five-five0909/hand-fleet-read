@@ -49,9 +49,9 @@
       this.wanted = new Set();
       this.driver = 0;
       this.mode = "parallel";
-      this._lastScrollAt = 0;
+      this._lastScrollAt = -Infinity;
       this._scrollBurstPages = 0;
-      this._lastActiveAt = 0;
+      this._lastActiveAt = -Infinity;
       this._syncingContainer = null;
       this._settleTimer = 0;
       this._prefetchTimer = 0;
@@ -112,6 +112,7 @@
         };
         const input = () => {
           this.driver = side;
+          this._syncingContainer = null;
           this.revealedPassage = null;
         };
         for (const type of ["wheel", "pointerdown", "keydown", "touchstart"]) {
@@ -123,8 +124,12 @@
         const update = () => this.schedule();
         const onScroll = () => {
           // Ignore programmatic scrollTop adjustments performed by sync() on the mirror pane.
-          if (this._syncingContainer === view.container) return;
-          this._lastScrollAt = performance.now();
+          if (this.closed) return;
+          if (this._syncingContainer === view.container && this.visibleSide() !== side) {
+            this._syncingContainer = null;
+            return;
+          }
+          this._lastScrollAt = this.outer.defaultView.performance.now();
           this.clearHighlight();
           this.schedule();
         };
@@ -134,20 +139,21 @@
           listen(type, update);
         listen("pagerendered", () => this.schedule());
         const queueHighlight = (e) => {
-          if (this.mode !== "parallel") return;
-          if (performance.now() - this._lastScrollAt < 140) return;
+          if (this.closed || this.mode !== "parallel") return;
+          if (this.outer.defaultView.performance.now() - this._lastScrollAt < 140) return;
           this._pendingHover = { side, event: e };
           if (this._hoverFrame) return;
           this._hoverFrame = this.outer.defaultView.requestAnimationFrame(() => {
             this._hoverFrame = 0;
             const pending = this._pendingHover;
             this._pendingHover = null;
-            if (pending && !this.closed && performance.now() - this._lastScrollAt >= 120) {
+            if (pending && !this.closed && pending.event.target?.isConnected && this.outer.defaultView.performance.now() - this._lastScrollAt >= 140) {
               this.highlight(pending.side, pending.event);
             }
           });
         };
         const activate = (e) => {
+          this._pendingHover = null;
           if (!e.target.closest?.("a,button,input,textarea,[role=button]")) this.highlight(side, e);
         };
         const leave = () => {
@@ -297,13 +303,8 @@
         else target.currentPageNumber = targetPage;
       }
       this._syncingContainer = target.container;
-      try {
-        align(target, anchor);
-      } finally {
-        Promise.resolve().then(() => {
-          if (this._syncingContainer === target.container) this._syncingContainer = null;
-        });
-      }
+      // Scroll events arrive after microtasks, not during the scrollTop assignment.
+      align(target, anchor);
       const v = this.right.pdfViewer,
         index = source.currentPageNumber - 1;
       const visible = this.mode === "original" ? [] : v._getVisiblePages?.().views || [];
@@ -339,12 +340,12 @@
         for (const [i, s] of [...this.pages.entries()]) {
           if (this.pages.size <= MAX_CACHED_PAGES) break;
           const working = this.reader.surface === s && (this.reader.book || this.reader.page?.busy);
-          if (working || this.wanted.has(i) || s === this.reader.surface) continue;
+          if (working || s._rasterPromise || this.wanted.has(i) || s === this.reader.surface) continue;
           this.pages.delete(i);
           this.reader.releaseSurface(s);
         }
       }
-      const now = performance.now();
+      const now = this.outer.defaultView.performance.now();
       if (this.active !== index) {
         this._scrollBurstPages = now - this._lastActiveAt < 180 ? this._scrollBurstPages + 1 : 0;
         this._lastActiveAt = now;
@@ -382,7 +383,7 @@
         this._prefetchTimer = 0;
         if (this.closed || !this.ready || this.mode === "original" || this.active !== activeIndex) return;
         if (this.reader.book || this.reader.exportJob || this.reader.pageJob || this.reader.page?.busy) return;
-        if (performance.now() - this._lastScrollAt < 140) return;
+        if (this.outer.defaultView.performance.now() - this._lastScrollAt < 140) return;
         this.precomposeNeighbors(activeIndex).catch((error) => {
           if (!this.closed) DeepRead.log("Neighbor precompose skipped", String(error));
         });
@@ -423,6 +424,7 @@
             await this.ensure(index);
           } catch (error) {
             if (!this.closed) DeepRead.log("Parallel page", index + 1, String(error));
+            break;
           }
         }
       } finally {
@@ -437,13 +439,23 @@
       this.pages.set(index, surface);
       this.mount(surface);
       surface.promise = this.reader.compose(surface).then(() => {
-        if (surface.controller.signal.aborted) return null;
+        if (surface.controller.signal.aborted) {
+          if (this.pages.get(index) === surface) this.pages.delete(index);
+          return null;
+        }
         this.mount(surface);
         return surface;
       }, (error) => {
         // A page leaves the render window when the split changes scale or
         // the reader jumps. PDF.js rejects that render, but the split is open.
-        if (surface.controller.signal.aborted) return null;
+        if (surface.controller.signal.aborted) {
+          if (this.pages.get(index) === surface) this.pages.delete(index);
+          return null;
+        }
+        if (this.pages.get(index) === surface) {
+          this.pages.delete(index);
+          this.reader.releaseSurface(surface);
+        }
         throw error;
       });
       return surface.promise;
@@ -546,6 +558,7 @@
       const apply = () => {
         if (!surface.page?.units || surface.controller.signal.aborted) return;
         surface.page.saved = page.saved;
+        if (page.hasBackup !== undefined) surface.page.hasBackup = page.hasBackup;
         surface.page.partial = page.partial || surface.page.partial;
         if (page.rasterLabels) surface.page.rasterLabels = page.rasterLabels;
         this.reader.prepareUnits(surface.page);
@@ -575,7 +588,8 @@
         this.clearHighlight();
         return;
       }
-      const blocks = s._blocks || (s._blocks = [...s.target.stage.querySelectorAll(".dr-parallel-text[data-source-rect]")]);
+      const blocks = event.type === "click" || !s._blocks
+        ? (s._blocks = [...s.target.stage.querySelectorAll(".dr-parallel-text[data-source-rect]")]) : s._blocks;
       const {width,height} = s.page;
       const area = node.getBoundingClientRect();
       const x = (event.clientX - area.left - node.clientLeft) * width / node.clientWidth;

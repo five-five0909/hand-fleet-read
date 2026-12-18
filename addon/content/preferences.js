@@ -873,6 +873,15 @@
           }
         }
         if (value === p[key]) return;
+        if (key === "baseURL") {
+          // Credentials belong to the old endpoint. Clear them before publishing the new URL.
+          p.apiKey = "";
+          p.extraHeaders = "";
+          $("deepread-pref-llm-apikey").value = "";
+          $("deepread-pref-llm-extraheaders").value = "";
+          setPref("llm.apiKey", "");
+          setPref("llm.extraHeaders", "");
+        }
         setPref(pref, value);
         p[key] = value;
         if (key === "baseURL") $("deepread-pref-llm-preset").value = p.preset = guessPreset();

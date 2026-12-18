@@ -386,6 +386,13 @@ async function runTests() {
         dbRows.set(`${attachment_key}\0${slot}`, { attachment_key, fingerprint, slot, payload, updated_at: ++clockSeq });
         return [];
       }
+      if (/INSERT INTO comparison_cache/i.test(sql) && /ON CONFLICT/i.test(sql)) {
+        const [attachment_key, fingerprint, slot, payload] = params;
+        const k = `${attachment_key}\0${slot}`;
+        if (!dbRows.has(k) || dbRows.get(k).fingerprint !== fingerprint)
+          dbRows.set(k, { attachment_key, fingerprint, slot, payload, updated_at: ++clockSeq });
+        return [];
+      }
       if (/INSERT OR IGNORE INTO comparison_cache/i.test(sql)) {
         const [attachment_key, slot, fingerprint, payload] = params;
         const k = `${attachment_key}\0${slot}`;
@@ -723,6 +730,12 @@ async function runTests() {
   headersInput.value = "{\"X-Test\":\"1\"}";
   headersInput.dispatchEvent({ type: "change" });
   assert.equal(prefDoc.getElementById("deepread-pref-llm-status").value, "", "valid extraHeaders clears previous error");
+  const baseInput = prefDoc.getElementById("deepread-pref-llm-baseurl");
+  baseInput.value = "https://other.example/v1";
+  baseInput.dispatchEvent({type:"input"});
+  assert.equal(prefs.api.get("deepread.llm.apiKey"), "", "changing endpoint clears old credentials");
+  assert.equal(prefs.api.get("deepread.llm.extraHeaders"), "", "changing endpoint clears old headers");
+  assert.equal(DeepRead.prefs.llmConfig().baseURL, "https://other.example/v1");
   assert.equal(prefDoc.getElementById("deepread-pref-prompt-reset").disabled, true, "prompt reset disabled when unmodified");
   reader.setStatus("错误测试", "error");
   assert.equal(reader.status.dataset.tone, "error", "reader error tone set");
@@ -752,6 +765,18 @@ async function runTests() {
   assert.equal(restored.translations[0].text, "译文一");
   assert.equal(await DeepRead.Store.hasComparisonBackup("1_ALIVE1", "fp-same", "page:0:zh"), false);
 
+  const firstRun = await DeepRead.Store.restartComparisonTranslations("1_ALIVE1", "fp-same", "zh", [0], "", true);
+  const secondRun = await DeepRead.Store.restartComparisonTranslations("1_ALIVE1", "fp-same", "zh", [0], "", false);
+  assert.equal(await DeepRead.Store.restoreComparisonBackup("1_ALIVE1", "fp-same", "page:0:zh", firstRun.generation), null,
+    "a stale rollback cannot overwrite a newer restart");
+  const guarded = await DeepRead.Store.restoreComparisonBackup("1_ALIVE1", "fp-same", "page:0:zh", secondRun.generation);
+  assert.equal(guarded.translations[0].text, "译文一");
+  await DeepRead.Store.savePaperTerms("1_ALIVE1", "terms-old", "zh", [{ source: "a", target: "旧" }]);
+  const newTerms = await DeepRead.Store.savePaperTerms("1_ALIVE1", "terms-new", "zh", [{ source: "a", target: "新" }]);
+  assert.equal(newTerms[0].target, "新", "a changed PDF fingerprint can replace stale local terms");
+  const sameTerms = await DeepRead.Store.savePaperTerms("1_ALIVE1", "terms-new", "zh", [{ source: "a", target: "覆盖" }]);
+  assert.equal(sameTerms[0].target, "新", "concurrent terms cannot overwrite the same document");
+  await DeepRead.Store.saveComparisonData("1_ALIVE1", "terms-new", "terms:v1:zh", null);
   // Stats, orphan prune, export, clear translations keeping OCR, import
   const stats1 = await DeepRead.Store.cacheStats();
   assert.equal(stats1.papers, 2);

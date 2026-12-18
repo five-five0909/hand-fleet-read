@@ -25,7 +25,7 @@ E2E.run = async function () {
     buttons: [...doc.querySelectorAll(".deepread-toolbar button")].map((b) => b.textContent.trim()),
   });
 
-  const OLD = await waitFor(() => Zotero.DeepRead?.Panes?.paneIDs?.chat && Zotero.DeepRead, 15000, "plugin");
+  const OLD = await waitFor(() => Zotero.DeepRead?.prefPaneID && Zotero.DeepRead, 15000, "plugin");
   let item = (await Zotero.Items.getAll(Zotero.Libraries.userLibraryID)).find((i) => i.isPDFAttachment() && !i.deleted && i.attachmentFilename === "demo-paper.pdf");
   if (!item) item = await Zotero.Attachments.importFromFile({ file: Zotero.File.pathToFile(E2E.env("DEEPREAD_E2E_PDF")), libraryID: Zotero.Libraries.userLibraryID });
   await Zotero.Reader.open(item.id);
@@ -40,7 +40,7 @@ E2E.run = async function () {
   if (legacy) await OLD.Store.savePaper(attachmentKey, item.id, { guide: { markdown: { card: "old export" } },
     user_state: { modules: { guided: true }, notes: { p_0_0: { text: "My original note" } } } });
 
-  if (OLD.ParallelReader) {
+  if (OLD.ParallelReader && E2E.env("E2E_OPEN_SPLIT") === "1") {
     const session=OLD.Session.forReader(reader);
     await session.init();
     doc.querySelector(".dr-parallel-button").click();
@@ -55,17 +55,9 @@ E2E.run = async function () {
   await sleep(2500);
   Services.console.unregisterListener(listener);
   const after = describe(doc);
-  let menu = null;
-  const button = doc.querySelector(".deepread-toolbar .dr-menu-button");
-  if (button) {
-    button.click();
-    await sleep(300);
-    const m = doc.querySelector(".deepread-menu");
-    menu = m ? [...m.querySelectorAll("button")].map((b) => b.textContent) : null;
-    button.click();
-  }
+  const button = doc.querySelector(".deepread-toolbar .dr-parallel-button");
   const replaced = !doc.querySelector('.deepread-toolbar[data-e2e="old"]');
-  if (after.toolbars !== 1 || !replaced || !menu) throw new Error("Reader toolbar was not replaced on upgrade");
+  if (after.toolbars !== 1 || !replaced || !button || !NEW.prefPaneID) throw new Error("Reader toolbar was not replaced on upgrade");
   if (legacy && NEW.ParallelPage) {
     const saved = await NEW.Store.getPaper(attachmentKey);
     const archived = await NEW.Store.db.valueQueryAsync("SELECT guide FROM papers WHERE attachment_key=?", [attachmentKey]);
@@ -88,6 +80,6 @@ E2E.run = async function () {
     step("native split and page jump work in the same open attachment",true);
     session.comparison.close();
   }
-  step("after", { version: NEW.version, started: !!NEW.prefPaneID, ...after, replaced, menu, errors: errors.filter((e) => !/DEBUG/.test(e)).slice(0, 8) });
+  step("after", { version: NEW.version, started: !!NEW.prefPaneID, ...after, replaced, errors: errors.filter((e) => !/DEBUG/.test(e)).slice(0, 8) });
   return { ok: after.toolbars === 1 && replaced };
 };

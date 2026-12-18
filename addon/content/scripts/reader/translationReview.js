@@ -140,7 +140,7 @@
     });
     dialog.addEventListener("close",() => {
       dialog.remove();
-      if (reader.reviewDialog === dialog) reader.reviewDialog = null;
+      if (reader.reviewDialog === dialog) { reader.reviewDialog = null; reader.queueAuto(); }
       if (reader.root) (reader.reviewButton || reader.exportControl).focus({preventScroll:true});
     },{once:true});
     reader.root.append(dialog);

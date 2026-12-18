@@ -412,10 +412,14 @@ DeepRead.Store = {
   async savePaperTerms(key, fingerprint, language, terms, suffix = "") {
     const slot = "terms:v1:"+language+suffix;
     await this.db.queryAsync(
-      "INSERT OR IGNORE INTO comparison_cache (attachment_key, fingerprint, slot, payload, updated_at) VALUES (?, ?, ?, ?, strftime('%s', 'now'))",
+      `INSERT INTO comparison_cache (attachment_key, fingerprint, slot, payload, updated_at)
+       VALUES (?, ?, ?, ?, strftime('%s', 'now'))
+       ON CONFLICT (attachment_key, slot) DO UPDATE SET fingerprint=excluded.fingerprint,
+         payload=excluded.payload, updated_at=excluded.updated_at
+       WHERE comparison_cache.fingerprint != excluded.fingerprint`,
       [key, fingerprint, slot, JSON.stringify(terms)]
     );
-    return this.comparisonData(key,fingerprint,slot);
+    return this.comparisonData(key, fingerprint, slot, { shared: false });
   },
 
   async restartComparisonTranslations(key, fingerprint, language, indices, suffix = "", backup = false, { clearTerms = true } = {}) {
@@ -442,9 +446,13 @@ DeepRead.Store = {
     return state;
   },
 
-  async restoreComparisonBackup(key, fingerprint, slot) {
+  async restoreComparisonBackup(key, fingerprint, slot, expectedGeneration) {
     let restored = null;
     await this.db.executeTransaction(async () => {
+      if (expectedGeneration !== undefined) {
+        const current = await this.comparisonData(key, fingerprint, slot, { shared: false });
+        if (!current || current.generation !== expectedGeneration || (current.translations ?? []).length) return;
+      }
       const backup = await this.comparisonData(key, fingerprint, "backup:" + slot, { shared: false });
       if (!backup) return;
       // A new generation rejects late results from any in-flight reader.

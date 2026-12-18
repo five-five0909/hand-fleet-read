@@ -134,7 +134,7 @@
             status.textContent += tr("（按模型与提示词独立缓存）", " (isolated cache per model/prompt)");
           }
           status.textContent += DeepRead.prefs.get("cache.backupOnRetranslate") !== false
-            ? tr("。开始前备份旧译文，失败自动恢复，也可手动恢复本页。", ". Previous translations are backed up and auto-restored on failure.")
+            ? tr("。逐页备份；未生成新译文的失败页自动恢复，部分完成的页可手动恢复。", ". Empty failed pages are restored automatically. Restore partial pages manually.")
             : tr("。旧译文将被清除，且不会备份。", ". Previous translations will be cleared without backup.");
         }
         range.removeAttribute("aria-invalid");
@@ -216,7 +216,7 @@
           if (pickedModel && (pickedModel !== prevCfg.model || pickedEffort !== prevCfg.reasoningEffort)) {
             await reader.useModel(pickedModel, { effort: pickedEffort });
           } else if (promptChanged && reader.cacheMode) {
-            await reader.readSignature();
+            await reader.syncExternalPrefs();
           }
         }
         if (exporting) {

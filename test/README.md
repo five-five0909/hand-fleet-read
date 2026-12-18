@@ -21,6 +21,14 @@ node test/llm.test.mjs
 
 原生脚本需要 Zotero，设置 `ZOTERO_BIN` 指向可执行程序。脚本使用隔离配置，须依次运行。下方用例使用模拟服务：`parallelTranslation` 检查译文重开与导出，`pageSelection` 检查选页重译、备份恢复和迟到请求，`nativeComparison` 检查双栏与跟随翻译。
 
+在一次性空配置中检查设置窗口和已打开附件的升级。下列命令在生成 parallel.pdf 后运行。旧版 1.18.1 无法打开对照，因此升级测试先打开原生 PDF，覆盖安装后再打开双栏并跳页。测试正常旧版本的分屏热升级时可另设 E2E_OPEN_SPLIT=1。
+
+```bash
+export E2E_SKIP_SERVICES=1 E2E_PDF="$PWD/test/fixtures/reading/parallel.pdf"
+E2E_BASE="$(mktemp -d)" bash scripts/e2e.sh test/e2e/ui.js
+E2E_BASE="$(mktemp -d)" E2E_BASE_XPI="$PWD/build/hand-fleet-read-1.18.1.xpi" E2E_UPDATE_XPI="$PWD/build/hand-fleet-read-1.18.2.xpi" bash scripts/e2e.sh test/e2e/upgrade.js
+```
+
 ## Self-contained reading fixtures
 
 The original-layout reader has a three-page fixture covering two columns, lists, a protected figure and equation, a rotated crop box and an OCR-only page. Run its native end-to-end checks with:

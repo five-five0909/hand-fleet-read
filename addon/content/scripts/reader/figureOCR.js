@@ -66,7 +66,7 @@
   }
 
   function captionsBelowImages(tsv, image, candidate, scale, chars) {
-    const labels = labelBoxes(tsv, image, candidate.rect, scale, chars);
+    const labels = labelBoxes(tsv, image, candidate.rect, scale, chars, false, true);
     const selected = [];
     for (const [left, bottom, right] of candidate.panels) {
       const matches = labels.filter(({mask, text}) => {
@@ -303,7 +303,7 @@
     return result;
   }
 
-  function labelBoxes(tsv, image, source, scale, chars, panelHeadingsOnly = false) {
+  function labelBoxes(tsv, image, source, scale, chars, panelHeadingsOnly = false, panelCaptions = false) {
     const labels = [];
     const lines = tsvLines(tsv);
     for (const line of lines) {
@@ -349,10 +349,9 @@
         }
       if (ink < 5 || colored > ink * 0.15) continue;
       let pad=2;
-      if (clear < ring * 0.93) {
+      if (clear < ring * 0.93 && !(panelCaptions && line.confidence >= 95 && clear >= ring * 0.92)) {
         // A one-pixel OCR underestimate can put the last stroke in the
-        // background sample. Require a second independent read of the same
-        // word and two completely empty outer perimeters before widening it.
+        // background sample. Require a second independent read before widening it.
         const confirmed=line.confidence>=94 && lines.some(l => l!==line && l.text===text &&
           l.confidence>=94 && Math.abs(l.X-l.x-X+x)<=3 && Math.abs(l.Y-l.y-Y+y)<=2);
         if (!confirmed || clear < ring*.80 || x<3 || y<3 || X+2>=image.width || Y+2>=image.height) continue;
@@ -569,15 +568,16 @@
       const existing = Array.isArray(current) ? [] : Array.isArray(recent) ? diagrams : [...diagrams, ...encoded];
       page.imageCandidates = Array.isArray(stripCache) ? existing : [...existing, ...strips];
     } catch (error) {
-      page.imageCandidates = [];
+      page.imageCandidates = undefined;
       page.figureError = true;
       DeepRead.log("Could not inspect embedded images", String(error));
     }
   }
 
   async function recognize(reader, page, signal) {
+    page.figureError = false;
     await discover(reader, page);
-    if (page.figureLabelsCached || signal.aborted) return;
+    if (page.figureLabelsCached || page.figureError || signal.aborted) return;
     const candidates=[...page.imageCandidates,...vectorCandidates(page)];
     if (!candidates.length) {
       await DeepRead.Store.saveComparisonData(reader.session.key,page.fingerprint,keyFor(page.index),page.rasterLabels);

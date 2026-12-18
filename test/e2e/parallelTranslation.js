@@ -117,7 +117,9 @@ E2E.run = async function () {
     check("normal comparison uses Zotero’s native split with two continuous PDF viewers",
       doc.body.classList.contains("enable-vertical-split-view") && left.scrollMode===0 && right.scrollMode===0 &&
       !doc.querySelector(".dr-parallel-next,dialog.deepread-parallel") && !doc.querySelector("dialog[open]"));
+    await until(() => doc.defaultView.performance.now() - native._lastScrollAt >= 150);
     const pair=actions[0];pair.dispatchEvent(new c.surface.doc.defaultView.PointerEvent("pointermove",{bubbles:true}));
+    await until(() => native.marked === pair);
     const relative=(o,div=o.parentNode)=>{
       const b=o.getBoundingClientRect(),p=div.getBoundingClientRect();
       return [(b.left-p.left-div.clientLeft)/div.clientWidth*c.page.width,(b.top-p.top-div.clientTop)/div.clientHeight*c.page.height,
@@ -149,6 +151,7 @@ E2E.run = async function () {
     sentence?.dispatchEvent(new c.surface.doc.defaultView.PointerEvent("pointermove",{
       bubbles:true,clientX:segment.left+segment.width/2,clientY:segment.top+segment.height/2
     }));
+    await until(() => native.markedSentence === 1);
     check("hovering one translated sentence highlights its matching source sentence",
       native.marked===list[0] && native.markedSentence===1 && native.outlines.length>=2 &&
       native.outlines.every(o=>o.classList.contains("dr-native-sentence-outline")) &&
@@ -161,6 +164,7 @@ E2E.run = async function () {
       bubbles:true,clientX:leftBox.left+leftPage.clientLeft+(glyph.left+glyph.width/2)*leftPage.clientWidth/c.page.width,
       clientY:leftBox.top+leftPage.clientTop+(glyph.top+glyph.height/2)*leftPage.clientHeight/c.page.height
     },sourceWindow)));
+    await until(() => native.markedSentence === 2);
     check("hovering a different source sentence tracks it within the same translated block",
       native.marked===list[0] && native.markedSentence===2);
     native.clearHighlight();
@@ -422,9 +426,11 @@ E2E.run = async function () {
       rotated && rotated.style.fontSize===originalBodySize && rotated.style.lineHeight===originalBodyStep);
     check('translated text rotates with its source', [...c.target.stage.querySelectorAll('.dr-parallel-text')].some((b) => b.style.transform === 'rotate(90deg)'));
     await c.showPage(2);
+    await until(() => c.target.stage.textContent.includes('扫描页正文'));
     check('OCR-only text keeps its known physical rectangle', c.target.stage.textContent.includes('扫描页正文'));
     check('uncertain mixed figure/text is preserved and translation is provided below', c.extra.textContent.includes('与图像重叠') && !c.target.stage.textContent.includes('与图像重叠'));
-    check('scan graphic keeps its original colour', transparent(c.target.canvas,220,660,1,1));
+    const scanScale = c.target.canvas.width / c.page.width;
+    check('scan graphic keeps its original colour', transparent(c.target.canvas,Math.round(110*scanScale),Math.round(330*scanScale),1,1));
     const inline=c.doc.createDocumentFragment();
     const math=()=>{const el=c.doc.createElementNS("http://www.w3.org/1999/xhtml","span");el.setAttribute("role","math");el.textContent="x";return el;};
     inline.append("比较",math()," 时，",math(),"。使用  MPC 方法。");
