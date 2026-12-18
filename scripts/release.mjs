@@ -91,6 +91,7 @@ entry.updates = [
     version,
     update_link: `https://github.com/${REPO}/releases/download/${tag}/${xpiName}`,
     update_hash: `sha256:${hash}`,
+    update_info_url: `https://github.com/${REPO}/releases/tag/${tag}`,
     applications: { zotero: { strict_min_version: zotero.strict_min_version, strict_max_version: zotero.strict_max_version } },
   },
   ...entry.updates.filter((u) => u.version !== version),

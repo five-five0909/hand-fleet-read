@@ -7,7 +7,7 @@
 /* global DeepRead, ChromeUtils, Zotero */
 
 DeepRead.Updater = {
-  RELEASES_URL: "https://github.com/solsongli/deepread/releases",
+  RELEASES_URL: "https://github.com/five-five0909/hand-fleet-read/releases",
 
   async _addon() {
     const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
@@ -42,7 +42,7 @@ DeepRead.Updater = {
     if (!last || last === DeepRead.version) return false;
     try {
       const progress = new Zotero.ProgressWindow({ closeOnClick: true });
-      progress.changeHeadline(DeepRead.bilingual(`DeepRead 已更新到 ${DeepRead.version}`, `DeepRead updated to ${DeepRead.version}`));
+      progress.changeHeadline(DeepRead.bilingual(`hand-fleet-read 已更新到 ${DeepRead.version}`, `hand-fleet-read updated to ${DeepRead.version}`));
       progress.addDescription(DeepRead.bilingual(`原版本 ${last} · 更新内容见 GitHub Releases`, `Previously ${last} · see GitHub Releases for changes`));
       DeepRead.log(`announced update ${last} -> ${DeepRead.version}`);
       progress.show();

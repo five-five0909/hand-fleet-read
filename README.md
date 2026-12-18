@@ -2,15 +2,23 @@
 
 Zotero 7–10 的 PDF 双栏对照阅读插件。在原生阅读器中保留原文、页码和目录，按需生成译文；翻译结果保存在本机，方便下次继续阅读。
 
-> 当前版本 **1.18.0**。新配置默认使用 PaddleOCR-VL，需要用户自己的 AI Studio Token；翻译还需要单独配置大模型接口。解析和翻译可能产生费用。
+> 当前版本 **1.18.1**。新配置默认使用 PaddleOCR-VL，需要用户自己的 AI Studio Token；翻译还需要单独配置大模型接口。解析和翻译可能产生费用。
+
+## 设计理念
+
+> 机器可以替你扫清语言的障碍，但不该替你走完思考的路。
+
+AI 擅长把一篇三十页的论文压缩成三百字结论，但真正让理解发生质变的，往往恰恰藏在被摘要顺手抹去的推导细节、实验边界、反例与一句不起眼的注脚里。略过阅读过程本身，换来的只是对二手结论的浅层占有，而不是属于你自己的判断力与问题意识。
+
+因此，`hand-fleet-read` 刻意克制了“AI 代读”功能的堆叠——不替你下判断，也不抢占视线替你消化全文，而是专注于做好一件事：把原文与译文安静、工整地并排放在一起，替你抹平跨语言的阅读摩擦，把专注力与思考的主权完整地还给读者自己。AI 负责搭桥，走过桥去看见风景的人，始终应该是你。
 
 ## 安装和升级
 
-1. 准备 Zotero 7–10，前往 [GitHub Releases](https://github.com/five-five0909/hand-fleet-read/releases/latest) 下载 `hand-fleet-read-1.18.0.xpi`（或从源码在项目根目录运行 `npm install` 和 `npm run build`，需要 Node.js、npm 和系统 zip，生成 `build/hand-fleet-read-1.18.0.xpi`）。
+1. 准备 Zotero 7–10，前往 [GitHub Releases](https://github.com/five-five0909/hand-fleet-read/releases/latest) 下载 `hand-fleet-read-1.18.1.xpi`（或从源码在项目根目录运行 `npm install` 和 `npm run build`，需要 Node.js、npm 和系统 zip，生成 `build/hand-fleet-read-1.18.1.xpi`）。
 2. 在 Zotero 中打开「工具 → 插件」，选择「从文件安装插件」，选中 XPI。
-3. 打开「设置 → hand-fleet-read」。已有安装可覆盖升级；插件保留上游 ID、偏好键和数据库名，以兼容旧配置与缓存。
+3. 打开「设置 → hand-fleet-read」。已有安装可覆盖升级；插件保留既有 ID、偏好键和数据库名，以兼容旧配置与缓存。
 
-本项目当前没有可用的自动更新源，需要手动安装新版。安装失败时先确认选择的是 XPI 文件和受支持的 Zotero 版本，不要删除数据库。
+从 **v1.18.1** 起已按 Zotero 7–10 官方标准配置自动更新源（`update.json`）。手动安装 `v1.18.1` 后，后续版本可直接在 Zotero「工具 → 插件 → ⚙ → 检查更新」或由 Zotero 自动检测并原地热更新（需 Zotero 可访问 `raw.githubusercontent.com` 与 `github.com`）。安装失败时先确认选择的是 XPI 文件和受支持的 Zotero 版本，不要删除数据库。
 
 ## 首次配置
 

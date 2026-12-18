@@ -1,6 +1,6 @@
 {
   "name": "hand-fleet-read",
-  "version": "1.18.0",
+  "version": "1.18.1",
   "private": true,
   "type": "module",
   "description": "hand-fleet-read: parallel PDF reader for Zotero 7-10",
@@ -20,7 +20,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/solsongli/deepread.git"
+    "url": "https://github.com/five-five0909/hand-fleet-read.git"
   },
-  "homepage": "https://github.com/solsongli/deepread"
+  "homepage": "https://github.com/five-five0909/hand-fleet-read"
 }

@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "name": "hand-fleet-read",
-  "version": "1.18.0",
+  "version": "1.18.1",
   "description": "在 Zotero 原生阅读器里对照原文与译文，按页或全文翻译，导出译文或双语 PDF。",
-  "author": "solsongli",
+  "author": "five-five0909",
   "icons": {
     "48": "content/icons/deepread.svg",
     "96": "content/icons/deepread.svg"
@@ -12,9 +12,9 @@
     "zotero": {
       "id": "deepread@lsy-aia.github.io",
       "strict_min_version": "7.0",
-      "strict_max_version": "10.9.9",
-      "update_url": "https://hand-fleet-read.invalid/update.json"
+      "strict_max_version": "10.*",
+      "update_url": "https://raw.githubusercontent.com/five-five0909/hand-fleet-read/main/update.json"
     }
   },
-  "homepage_url": "https://github.com/solsongli/deepread"
+  "homepage_url": "https://github.com/five-five0909/hand-fleet-read"
 }

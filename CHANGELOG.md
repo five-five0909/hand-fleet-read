@@ -1,5 +1,11 @@
 # 更新日志
 
+## v1.18.1
+
+- 按 Zotero 7–10 官方插件更新标准正式接入自动更新源：
+  - `addon/manifest.json` 的 `applications.zotero.update_url` 指向 `https://raw.githubusercontent.com/five-five0909/hand-fleet-read/main/update.json`，`strict_max_version` 设为标准通配符 `10.*`，并同步更新 `homepage_url`、`author`、`updater.js` 与 `package.json` 仓库地址。
+  - 清理 `update.json` 中历史残留的旧仓库条目，按 Gecko/Zotero 标准补齐 `update_info_url` 与 `sha256` 校验哈希。手动覆盖安装 `v1.18.1` 后，后续版本可直接在 Zotero「工具 → 插件 → ⚙ → 检查更新」或自动更新获取。
+
 ## v1.18.0
 
 - 翻页与双栏滚动全面性能优化（解决翻页卡顿与掉帧）：
