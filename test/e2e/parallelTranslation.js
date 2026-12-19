@@ -128,9 +128,14 @@ E2E.run = async function () {
     const sourceRect=pair.dataset.sourceRect.split(" ").map(Number);
     const rightPage=right.getPageView(0).div;
     const paintRect=relative(pair,rightPage);
+    const visibleOutline = o => {
+      const s = o.ownerDocument.defaultView.getComputedStyle(o);
+      return s.backgroundColor !== "rgba(0, 0, 0, 0)" && s.outlineStyle === "solid" &&
+        parseFloat(s.outlineWidth) >= 1 && parseFloat(s.borderTopLeftRadius) > 0;
+    };
     check("hover outlines use the physical source and rendered translation positions without blocking selection",
       native.marked===pair && native.outlines?.length===2 && native.outlines.every(o=>o.isConnected &&
-        o.style.pointerEvents==="none") && native.outlines.every((o,j)=>
+        o.style.pointerEvents==="none" && visibleOutline(o)) && native.outlines.every((o,j)=>
           relative(o).every((v,i)=>Math.abs(v-[sourceRect,paintRect][j][i])<.1)));
     const part=pair.cloneNode(false);
     Object.assign(part.style,{left:"12px",top:"31px",width:"36px",height:"10px"});
@@ -154,7 +159,7 @@ E2E.run = async function () {
     await until(() => native.markedSentence === 1);
     check("hovering one translated sentence highlights its matching source sentence",
       native.marked===list[0] && native.markedSentence===1 && native.outlines.length>=2 &&
-      native.outlines.every(o=>o.classList.contains("dr-native-sentence-outline")) &&
+      native.outlines.every(o=>o.classList.contains("dr-native-sentence-outline") && visibleOutline(o)) &&
       native.outlines[0].getBoundingClientRect().width<native.outlines[0].parentNode.clientWidth/3);
     const leftPage=left.getPageView(0).div;
     const glyph=D.ParallelInk.project(lead.sentenceRects[2][0],c.page.transform);

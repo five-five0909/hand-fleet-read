@@ -56,6 +56,7 @@
       this._settleTimer = 0;
       this._prefetchTimer = 0;
       this._hoverFrame = 0;
+      this._hoverTimer = 0;
       this._pendingHover = null;
     }
     async open() {
@@ -140,23 +141,44 @@
         listen("pagerendered", () => this.schedule());
         const queueHighlight = (e) => {
           if (this.closed || this.mode !== "parallel") return;
-          if (this.outer.defaultView.performance.now() - this._lastScrollAt < 140) return;
           this._pendingHover = { side, event: e };
+          const elapsed = this.outer.defaultView.performance.now() - this._lastScrollAt;
+          if (elapsed < 140) {
+            if (!this._hoverTimer) {
+              this._hoverTimer = setTimeout(() => {
+                this._hoverTimer = 0;
+                const pending = this._pendingHover;
+                this._pendingHover = null;
+                if (pending && !this.closed && pending.event.target?.isConnected &&
+                    this.outer.defaultView.performance.now() - this._lastScrollAt >= 140) {
+                  this.highlight(pending.side, pending.event);
+                }
+              }, Math.max(16, Math.ceil(140 - elapsed)));
+            }
+            return;
+          }
+          clearTimeout(this._hoverTimer);
+          this._hoverTimer = 0;
           if (this._hoverFrame) return;
           this._hoverFrame = this.outer.defaultView.requestAnimationFrame(() => {
             this._hoverFrame = 0;
             const pending = this._pendingHover;
             this._pendingHover = null;
-            if (pending && !this.closed && pending.event.target?.isConnected && this.outer.defaultView.performance.now() - this._lastScrollAt >= 140) {
+            if (pending && !this.closed && pending.event.target?.isConnected &&
+                this.outer.defaultView.performance.now() - this._lastScrollAt >= 140) {
               this.highlight(pending.side, pending.event);
             }
           });
         };
         const activate = (e) => {
+          clearTimeout(this._hoverTimer);
+          this._hoverTimer = 0;
           this._pendingHover = null;
           if (!e.target.closest?.("a,button,input,textarea,[role=button]")) this.highlight(side, e);
         };
         const leave = () => {
+          clearTimeout(this._hoverTimer);
+          this._hoverTimer = 0;
           this._pendingHover = null;
           this.clearHighlight();
         };
@@ -645,11 +667,16 @@
       const outlines = [];
       for (const [sideIndex, div] of pages.entries()) {
         for (const [l,t,w,h] of rectangles[sideIndex]) {
+          const isSentence = sentence >= 0;
           const outline = element(div.ownerDocument, "div",
-            sentence < 0 ? "dr-native-outline" : "dr-native-outline dr-native-sentence-outline");
+            isSentence ? "dr-native-outline dr-native-sentence-outline" : "dr-native-outline");
           outline.setAttribute("aria-hidden", "true");
+          // Style inline as well as via parallel.css because the original PDF
+          // iframe does not load parallel.css.
           Object.assign(outline.style, {
-            position:"absolute",pointerEvents:"none",zIndex:"5",outline:sentence < 0 ? "1px solid rgba(56, 122, 178, 0.45)" : "",
+            position:"absolute",pointerEvents:"none",zIndex:"5",borderRadius:"3px",
+            background:isSentence ? "rgba(55, 124, 192, 0.16)" : "rgba(56, 122, 178, 0.08)",
+            outline:isSentence ? "1.5px solid rgba(56, 122, 178, 0.72)" : "1.5px solid rgba(56, 122, 178, 0.55)",
             left:l/width*100+"%",top:t/height*100+"%",width:w/width*100+"%",height:h/height*100+"%"
           });
           div.append(outline);
@@ -684,7 +711,8 @@
       this.finish();
       clearTimeout(this._settleTimer);
       clearTimeout(this._prefetchTimer);
-      this._settleTimer = this._prefetchTimer = 0;
+      clearTimeout(this._hoverTimer);
+      this._settleTimer = this._prefetchTimer = this._hoverTimer = 0;
       if (this._hoverFrame) this.outer.defaultView.cancelAnimationFrame(this._hoverFrame);
       this._hoverFrame = 0;
       this._pendingHover = null;
