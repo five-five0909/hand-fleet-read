@@ -423,7 +423,18 @@ E2E.run = async function () {
     stall = true; const canceled = c.translateBook(); await until(() => pendingReplies.length); c.bookButton.click(); pendingReplies.splice(0).forEach(resolve => resolve()); await canceled; stall = false;
     check('stopping a book run discards a late reply', !c.book && !(await D.Store.comparisonData(s.key,c.page.fingerprint,'page:1:zh')));
     const before = calls; await c.translateBook();
-    check('whole document resumes from the first missing page and reuses parsed geometry', calls===before+2 && parseCalls===3 && !c.book);
+    const p0Saved = await D.Store.comparisonData(s.key,c.page.fingerprint,'page:0:zh');
+    const p1Saved = await D.Store.comparisonData(s.key,c.page.fingerprint,'page:1:zh');
+    const p0Rows = p0Saved?.translations || p0Saved || [];
+    const p1Rows = p1Saved?.translations || p1Saved || [];
+    const ownerRow = p0Rows.find(r => r.bridge?.kind === 'owner' && r.bridge?.peerPage === 1);
+    const stubRow = p1Rows.find(r => r.bridge?.kind === 'absorbed' && r.bridge?.peerPage === 0);
+    const bridgeEl = c.target.stage.querySelector('.dr-bridge-absorbed');
+    const bridgeColor = bridgeEl ? bridgeEl.ownerDocument.defaultView.getComputedStyle(bridgeEl).color : '';
+    check('whole document resumes from the first missing page and reuses parsed geometry',
+      calls===before+3 && parseCalls===3 && !c.book && !!ownerRow && !!stubRow &&
+      stubRow.text === '↑ 接上页' && !!bridgeEl && bridgeEl.textContent === '↑ 接上页' &&
+      /rgba\(\s*110,\s*118,\s*129,\s*0\.7\d*\)/.test(bridgeColor));
     check("the same PDF translation path accepts a terminal tool reply and compatible JSON",
       replyModes.has("tool") && replyModes.has("json"));
     const rotated=c.target.stage.querySelector('[data-type-role="body"]');

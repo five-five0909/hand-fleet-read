@@ -1515,6 +1515,7 @@
         u.manual = true;
         u.revisions = cached.revisions || [];
         u.termBase = cached.replaces;
+        u.bridge = null;
         continue;
       }
       if (u.translation && !translationIssue(u, u.translation)) {
@@ -1525,12 +1526,29 @@
         continue;
       }
       u.translation="";
+      u.bridge = null;
       if (!cached && valid(u.rect)) {
         const candidates = (legacy.get(JSON.stringify([u.source, u.marker])) || []).filter(({rect}) =>
           u.rect.every((v, i) => Math.abs(v - rect[i]) <= (i === 2 ? u.size * 1.15 : 0.75)));
         if (candidates.length === 1) cached = candidates[0].entry;
       }
       if (!cached) continue;
+      if (cached.bridge?.kind === "absorbed" && typeof cached.text === "string" && cached.text.trim()) {
+        u.translation = cached.text;
+        u.bridge = cached.bridge;
+        continue;
+      }
+      if ((cached.contract === wantContract || matchedByCore) &&
+          (cached.bridge?.kind === "owner" || cached.bridge?.kind === "suffix" || cached.bridge?.kind === "prefix" || cached.bridge?.kind === "split")) {
+        u.bridge = cached.bridge;
+        u.translation = cached.text;
+        if (cached.replaces) u.termBase = cached.replaces;
+        if (u.translation && translationIssue(u, u.translation)) {
+          u.translation = "";
+          u.bridge = null;
+        }
+        continue;
+      }
       if ((cached.contract === wantContract || matchedByCore) && DeepRead.ParallelInline.valid(u,cached.text)) {
         u.translation=cached.text;
         if (cached.replaces) u.termBase=cached.replaces;
@@ -1554,6 +1572,7 @@
   function records(units) {
     return units.filter((u) => u.translation).map((u) => ({ identity: identity(u), contract: contract(u), text: u.translation,
       ...(u.termBase ? {replaces:u.termBase} : {}),
+      ...(u.bridge ? {bridge:u.bridge} : {}),
       ...(u.manual ? {manual:true,revisions:u.revisions} : {}) }));
   }
 
@@ -1605,6 +1624,7 @@
   }
 
   function coversProse(unit, text) {
+    if (unit.bridge?.kind === "absorbed") return true;
     if (
       !/^zh(?:-|$)/iu.test(unit.language || "") ||
       unit.title ||
@@ -1617,7 +1637,7 @@
       return true;
     // Detect a paragraph returned as a short abstract. Test only unlocked
     // prose, since a long formula or bibliography entry may remain verbatim.
-    const prose = (unit.modelText || unit.source || "").replace(/⟦D+\d+⟧/gu, " ");
+    const prose = (unit.bridge?.ownedText || unit.modelText || unit.source || "").replace(/⟦D+\d+⟧/gu, " ");
     const words = prose.match(/\b[A-Za-z][A-Za-z'-]+\b/gu)?.length || 0;
     if (words < 24) return true;
     const output = text.replace(/⟦D+\d+⟧/gu, " ");
@@ -1627,6 +1647,7 @@
   }
 
   function translationIssue(unit, text = unit.translation) {
+    if (unit.bridge?.kind === "absorbed") return text?.trim() ? "" : "empty";
     return DeepRead.ParallelInline.issue(unit, text) || (coversProse(unit, text) ? "" : "coverage");
   }
 
@@ -1742,5 +1763,359 @@
     }
     for (const [u, text] of accepted) u.translation = text;
   }
-  DeepRead.ParallelPage = { fromPermille, restoreRunningTitle, plan, hydrate, records, translate, translationIssue, interruptedContext, setContext };
+  // Cross-page / cross-column broken-sentence stitching.
+  // Physical source units and rects stay untouched so scroll, hover outlines and
+  // PDF export remain aligned. Only the broken sentence is joined and translated
+  // once; when one side is short it is cleanly absorbed into the dominant side
+  // and marked with a faint gray pointer (e.g. "↓ 接下页" / "↑ 接上页").
+  const BRIDGE_TOKEN = /⟦D+\d+⟧/gu;
+  const BRIDGE_ROLES = new Set(["text", "text_with_equation", "paragraph"]);
+  const HEADING_START = /^(?:\d+(?:\.\d+)*\.?\s+[A-Z]|(?:Section|Chapter|Appendix|References|Acknowledgements?|Abstract|Introduction|Conclusion|Table|Fig(?:ure)?\.?|Algorithm|Theorem|Lemma|Proof|Corollary)\b)/u;
+
+  function bridgeLabel(dir, language) {
+    const zh = /^zh(?:-|$)/iu.test(language || "");
+    if (dir === "next") return zh ? "↓ 接下页" : "↓ Next page";
+    if (dir === "prev") return zh ? "↑ 接上页" : "↑ Prev page";
+    if (dir === "next-col") return zh ? "→ 接右栏" : "→ Right col";
+    return zh ? "← 接左栏" : "← Left col";
+  }
+
+  function isBridgeBody(u) {
+    if (!u || u.manual || u.title || u.verbatim || u.caption || u.panelCaption || u.panelHeading) return false;
+    if (u.marker || u.recoveredProse || u.layoutPart === "runningTitle") return false;
+    if (u.role && !BRIDGE_ROLES.has(u.role)) return false;
+    if (!Array.isArray(u.rect) || u.rect.length !== 4 || !u.rect.every(Number.isFinite)) return false;
+    const text = String(u.modelText || u.source || "").trim();
+    return text.length >= 6;
+  }
+
+  function sentenceRanges(text) {
+    if (DeepRead.ParallelSentences?.ranges) return DeepRead.ParallelSentences.ranges(text);
+    const matches = Array.from(text.matchAll(/[^.!?。！？]+(?:[.!?。！？]+["'”’)\]]*|$)/gu));
+    return matches.filter((m) => /[\p{L}\p{N}]/u.test(m[0])).map((m) => ({ start: m.index, end: m.index + m[0].length }));
+  }
+
+  function splitBridgeBoundary(unit, side) {
+    const text = String(unit.modelText || unit.source || "").trim();
+    const ranges = sentenceRanges(text);
+    if (!ranges.length) return { rest: "", fragment: text, fullText: text };
+    if (side === "left") {
+      const last = ranges.at(-1);
+      return {
+        rest: text.slice(0, last.start).trim(),
+        fragment: text.slice(last.start, last.end).trim(),
+        fullText: text
+      };
+    }
+    const first = ranges[0];
+    return {
+      rest: text.slice(first.end).trim(),
+      fragment: text.slice(first.start, first.end).trim(),
+      fullText: text
+    };
+  }
+
+  function joinBrokenFragments(left, right) {
+    const a = String(left || "").trim(), b = String(right || "").trim();
+    if (!a) return b;
+    if (!b) return a;
+    if (/[A-Za-z][-‐‑]$/u.test(a) && /^[a-z]/u.test(b)) {
+      return a.slice(0, -1) + b;
+    }
+    return `${a} ${b}`;
+  }
+
+  function countWords(text) {
+    const clean = String(text || "").replace(BRIDGE_TOKEN, " ").trim();
+    if (!clean) return 0;
+    const latin = clean.match(/[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*/gu)?.length || 0;
+    const cjk = clean.match(/\p{Script=Han}/gu)?.length || 0;
+    return latin + Math.ceil(cjk / 1.8);
+  }
+
+  function extractTokens(text) {
+    return [...new Set(String(text || "").match(BRIDGE_TOKEN) || [])];
+  }
+
+  function isUnfinishedSeam(leftFrag, rightFrag, rightFull = rightFrag) {
+    if (!leftFrag || !rightFrag) return false;
+    if (leftFrag.length < 4 || rightFrag.length < 2) return false;
+    if (HEADING_START.test(rightFull) || HEADING_START.test(rightFrag)) return false;
+    const hyphenEnd = /[A-Za-z][-‐‑]$/u.test(leftFrag) && /^[a-z]/u.test(rightFrag);
+    const etAl = /\bet\s+al\.$/iu.test(leftFrag) && /^[([]\s*(?:19|20)\d{2}/u.test(rightFrag);
+    const openEnd = !/[.!?。！？:：;；]["'”’)\]]*$/u.test(leftFrag);
+    if (!hyphenEnd && !etAl && !openEnd) return false;
+    if (!hyphenEnd && !etAl && !/^(?:\p{Ll}|[,;，；)\]]|[(（][\p{L}\d]|\d|⟦D+\d+⟧|\p{Script=Han})/u.test(rightFrag)) {
+      return false;
+    }
+    return true;
+  }
+
+  function canBridgePair(left, right, { pageBreak = true, leftHeight = 0, rightHeight = 0, skipPositions = false } = {}) {
+    if (!isBridgeBody(left) || !isBridgeBody(right)) return null;
+    if (left.bridge?.kind || right.bridge?.kind) return null;
+    if (left.size && right.size && Math.abs(left.size - right.size) / Math.max(left.size, right.size) > 0.25) return null;
+    const L = splitBridgeBoundary(left, "left");
+    const R = splitBridgeBoundary(right, "right");
+    if (!isUnfinishedSeam(L.fragment, R.fragment, R.fullText)) return null;
+    if (pageBreak && !skipPositions) {
+      // PDF coordinates have y=0 at the bottom. Be permissive for clearly unfinished mid-sentence tails,
+      // while rejecting pairs far from the page edges when punctuation is only mildly unusual.
+      const strictOpen = /[A-Za-z][-‐‑]$/u.test(L.fragment) || /^(?:\p{Ll}|[,;，；])/u.test(R.fragment);
+      if (leftHeight > 0 && left.rect[1] > leftHeight * (strictOpen ? 0.65 : 0.45)) return null;
+      if (rightHeight > 0 && right.rect[3] < rightHeight * (strictOpen ? 0.35 : 0.55)) return null;
+    }
+    return {
+      left,
+      right,
+      leftSplit: L,
+      rightSplit: R,
+      joined: joinBrokenFragments(L.fragment, R.fragment),
+      kind: pageBreak ? "page" : "column"
+    };
+  }
+
+  function findCrossPageSeam(leftUnits, rightUnits, { leftPageIndex, rightPageIndex, leftHeight = 0, rightHeight = 0 } = {}) {
+    const tail = [...(leftUnits || [])].reverse().find(isBridgeBody);
+    const head = (rightUnits || []).find(isBridgeBody);
+    if (!tail || !head) return null;
+    const seam = canBridgePair(tail, head, { pageBreak: true, leftHeight, rightHeight });
+    if (!seam) return null;
+    return { ...seam, leftPageIndex, rightPageIndex };
+  }
+
+  function findCrossColumnSeams(units, { pageIndex, pageHeight = 0 } = {}) {
+    const body = (units || []).filter(isBridgeBody);
+    const seams = [];
+    for (let i = 1; i < body.length; i++) {
+      const a = body[i - 1], b = body[i];
+      if (b.rect[0] <= a.rect[2] - 10) continue;
+      if (pageHeight > 0 && b.rect[3] <= a.rect[3] + pageHeight * 0.25) continue;
+      const seam = canBridgePair(a, b, { pageBreak: false });
+      if (seam) seams.push({ ...seam, leftPageIndex: pageIndex, rightPageIndex: pageIndex });
+    }
+    return seams;
+  }
+
+  function chooseBridgeMode(seam) {
+    const wL = countWords(seam.leftSplit.fragment);
+    const wR = countWords(seam.rightSplit.fragment);
+    const total = Math.max(1, wL + wR);
+    const shortRatio = Math.min(wL, wR) / total;
+    const tokL = extractTokens(seam.leftSplit.fragment).length;
+    const tokR = extractTokens(seam.rightSplit.fragment).length;
+    if (tokL === 0 && tokR === 0) {
+      if (Math.min(wL, wR) <= 14 || shortRatio < 0.42) {
+        return { mode: "absorb", owner: wL >= wR ? "left" : "right" };
+      }
+      return { mode: "split", fallbackOwner: wL >= wR ? "left" : "right" };
+    }
+    if (tokL > 0 && tokR === 0) {
+      return wR <= 16 || wR <= wL * 1.2
+        ? { mode: "absorb", owner: "left" }
+        : { mode: "split", fallbackOwner: "left" };
+    }
+    if (tokR > 0 && tokL === 0) {
+      return wL <= 16 || wL <= wR * 1.2
+        ? { mode: "absorb", owner: "right" }
+        : { mode: "split", fallbackOwner: "right" };
+    }
+    return { mode: "split", fallbackOwner: null };
+  }
+
+  function parseBridgeSplitJSON(response) {
+    const raw = typeof response?.content === "string" ? response.content : "";
+    const text = raw.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i, "")
+      .replace(/^\s*```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "").trim();
+    if (!text) return null;
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed?.joint === "string" && typeof parsed?.left === "string" && typeof parsed?.right === "string") {
+        return { joint: parsed.joint.trim(), left: parsed.left.trim(), right: parsed.right.trim() };
+      }
+    } catch { /* ignore malformed JSON */ }
+    return null;
+  }
+
+  function compactText(text) {
+    return String(text || "").replace(/\s+/gu, "");
+  }
+
+  async function applyAbsorbBridge(seam, owner, { language, request, signal }) {
+    const ownerIsLeft = owner === "left";
+    const ownerUnit = ownerIsLeft ? seam.left : seam.right;
+    const absorbedUnit = ownerIsLeft ? seam.right : seam.left;
+    const ownerPage = ownerIsLeft ? seam.leftPageIndex : seam.rightPageIndex;
+    const absorbedPage = ownerIsLeft ? seam.rightPageIndex : seam.leftPageIndex;
+    const ownerRest = ownerIsLeft ? seam.leftSplit.rest : seam.rightSplit.rest;
+    const absorbedRest = ownerIsLeft ? seam.rightSplit.rest : seam.leftSplit.rest;
+    const ownedText = ownerIsLeft
+      ? (ownerRest ? `${ownerRest} ${seam.joined}` : seam.joined)
+      : (ownerRest ? `${seam.joined} ${ownerRest}` : seam.joined);
+    const rows = [
+      {
+        id: "owner:u0",
+        kind: ownerUnit.role || "paragraph",
+        source_text: ownedText,
+        ...(ownerUnit.tokens?.length ? { protected: ownerUnit.tokens.map((t) => ({ id: t.id, source: t.source, meaning: t.display })) } : {})
+      }
+    ];
+    if (absorbedRest) {
+      rows.push({
+        id: "rest:u0",
+        kind: absorbedUnit.role || "paragraph",
+        source_text: absorbedRest,
+        ...(absorbedUnit.tokens?.length ? { protected: absorbedUnit.tokens.map((t) => ({ id: t.id, source: t.source, meaning: t.display })) } : {})
+      });
+    }
+    const replies = await DeepRead.TranslationLayout.requestUnits(rows, { request, targetLang: language, signal });
+    const byId = new Map(replies.map((r) => [r.id, r.translation]));
+    const ownerText = byId.get("owner:u0");
+    if (!ownerText) return { applied: false };
+    const ownerCheck = { ...ownerUnit, language, modelText: ownedText, bridge: { kind: "owner", ownedText } };
+    if (translationIssue(ownerCheck, ownerText)) return { applied: false };
+    let restText = "";
+    if (absorbedRest) {
+      restText = byId.get("rest:u0");
+      if (!restText) return { applied: false };
+      const restCheck = { ...absorbedUnit, language, modelText: absorbedRest, bridge: { kind: absorbedUnit === seam.left ? "suffix" : "prefix", ownedText: absorbedRest } };
+      if (translationIssue(restCheck, restText)) return { applied: false };
+    }
+    const nextDir = seam.kind === "page" ? "next" : "next-col";
+    const prevDir = seam.kind === "page" ? "prev" : "prev-col";
+    const absorbedDir = ownerIsLeft ? prevDir : nextDir;
+    const ownerDir = ownerIsLeft ? nextDir : prevDir;
+    const label = bridgeLabel(absorbedDir, language);
+    ownerUnit.translation = ownerText;
+    ownerUnit.bridge = { kind: "owner", dir: ownerDir, peerPage: absorbedPage, ownedText, version: 1 };
+    if (absorbedRest) {
+      absorbedUnit.translation = restText;
+      absorbedUnit.bridge = {
+        kind: ownerIsLeft ? "prefix" : "suffix",
+        dir: absorbedDir,
+        label,
+        peerPage: ownerPage,
+        ownedText: absorbedRest,
+        version: 1
+      };
+    } else {
+      absorbedUnit.translation = label;
+      absorbedUnit.bridge = {
+        kind: "absorbed",
+        dir: absorbedDir,
+        label,
+        peerPage: ownerPage,
+        version: 1
+      };
+    }
+    return { applied: true, left: seam.left, right: seam.right, mode: "absorb", owner };
+  }
+
+  async function stitchSeam(seam, { language, request, signal }) {
+    const plan = chooseBridgeMode(seam);
+    if (plan.mode === "absorb") {
+      return applyAbsorbBridge(seam, plan.owner, { language, request, signal });
+    }
+    // Split mode: translate the single broken sentence jointly with renumbered
+    // unique placeholders so tokens from both sides never collide.
+    const leftTokens = extractTokens(seam.leftSplit.fragment);
+    const rightTokens = extractTokens(seam.rightSplit.fragment);
+    const rename = (text, ids, prefix) => {
+      const forward = new Map();
+      const reverse = new Map();
+      let out = text;
+      ids.forEach((id, i) => {
+        const alias = `⟦${prefix}${i}⟧`;
+        forward.set(id, alias);
+        reverse.set(alias, id);
+      });
+      out = out.replace(BRIDGE_TOKEN, (id) => forward.get(id) || id);
+      return { text: out, forward, reverse };
+    };
+    const rL = rename(seam.leftSplit.fragment, leftTokens, "L");
+    const rR = rename(seam.rightSplit.fragment, rightTokens, "R");
+    const joinedAliased = joinBrokenFragments(rL.text, rR.text);
+    const langName = DeepRead.PARSE_LANGUAGES?.[language]?.instruction || (language === "zh" ? "Simplified Chinese" : language);
+    const response = await request({
+      system: `Translate ONE sentence broken across a page/column boundary into natural, fluent ${langName}. Do NOT repeat or omit words. Then split that exact translation into "left" and "right" at a natural punctuation/clause boundary matching the source halves. Copy every ⟦L...⟧ token into "left" exactly once and every ⟦R...⟧ token into "right" exactly once. Return JSON only: {"joint":"complete translation","left":"first half","right":"second half"}.`,
+      messages: [{ role: "user", content: JSON.stringify({ left_source: rL.text, right_source: rR.text, combined_sentence: joinedAliased }) }],
+      responseFormat: { type: "json_object" },
+      temperature: 0.1,
+      signal
+    });
+    if (signal?.aborted) { const e = new Error("Aborted"); e.name = "AbortError"; throw e; }
+    const split = parseBridgeSplitJSON(response);
+    const restore = (text, reverse) => text.replace(/⟦[LR]\d+⟧/gu, (m) => reverse.get(m) || m);
+    const validSplit = split && split.left && split.right &&
+      compactText(split.left + split.right) === compactText(split.joint) &&
+      [...rL.reverse.keys()].every((tok) => split.left.includes(tok) && !split.right.includes(tok)) &&
+      [...rR.reverse.keys()].every((tok) => split.right.includes(tok) && !split.left.includes(tok));
+    if (!validSplit) {
+      if (plan.fallbackOwner) return applyAbsorbBridge(seam, plan.fallbackOwner, { language, request, signal });
+      return { applied: false };
+    }
+    const leftFragTrans = restore(split.left, rL.reverse);
+    const rightFragTrans = restore(split.right, rR.reverse);
+    let leftRestTrans = "", rightRestTrans = "";
+    const restRows = [];
+    if (seam.leftSplit.rest) {
+      restRows.push({
+        id: "leftRest:u0",
+        kind: seam.left.role || "paragraph",
+        source_text: seam.leftSplit.rest,
+        ...(seam.left.tokens?.length ? {
+          protected: seam.left.tokens.filter((t) => seam.leftSplit.rest.includes(t.id)).map((t) => ({ id: t.id, source: t.source, meaning: t.display }))
+        } : {})
+      });
+    }
+    if (seam.rightSplit.rest) {
+      restRows.push({
+        id: "rightRest:u0",
+        kind: seam.right.role || "paragraph",
+        source_text: seam.rightSplit.rest,
+        ...(seam.right.tokens?.length ? {
+          protected: seam.right.tokens.filter((t) => seam.rightSplit.rest.includes(t.id)).map((t) => ({ id: t.id, source: t.source, meaning: t.display }))
+        } : {})
+      });
+    }
+    if (restRows.length) {
+      const replies = await DeepRead.TranslationLayout.requestUnits(restRows, { request, targetLang: language, signal });
+      const byId = new Map(replies.map((r) => [r.id, r.translation]));
+      if (seam.leftSplit.rest) {
+        leftRestTrans = byId.get("leftRest:u0") || "";
+        if (!leftRestTrans) return plan.fallbackOwner ? applyAbsorbBridge(seam, plan.fallbackOwner, { language, request, signal }) : { applied: false };
+      }
+      if (seam.rightSplit.rest) {
+        rightRestTrans = byId.get("rightRest:u0") || "";
+        if (!rightRestTrans) return plan.fallbackOwner ? applyAbsorbBridge(seam, plan.fallbackOwner, { language, request, signal }) : { applied: false };
+      }
+    }
+    const leftFull = leftRestTrans ? `${leftRestTrans} ${leftFragTrans}` : leftFragTrans;
+    const rightFull = rightRestTrans ? `${rightFragTrans} ${rightRestTrans}` : rightFragTrans;
+    if (translationIssue({ ...seam.left, language, bridge: { kind: "split" } }, leftFull) ||
+        translationIssue({ ...seam.right, language, bridge: { kind: "split" } }, rightFull)) {
+      return plan.fallbackOwner ? applyAbsorbBridge(seam, plan.fallbackOwner, { language, request, signal }) : { applied: false };
+    }
+    const nextDir = seam.kind === "page" ? "next" : "next-col";
+    const prevDir = seam.kind === "page" ? "prev" : "prev-col";
+    seam.left.translation = leftFull;
+    seam.left.bridge = { kind: "split", dir: nextDir, peerPage: seam.rightPageIndex, version: 1 };
+    seam.right.translation = rightFull;
+    seam.right.bridge = { kind: "split", dir: prevDir, peerPage: seam.leftPageIndex, version: 1 };
+    return { applied: true, left: seam.left, right: seam.right, mode: "split" };
+  }
+
+  const ParallelBridge = {
+    labelFor: bridgeLabel,
+    isBody: isBridgeBody,
+    splitBoundary: splitBridgeBoundary,
+    joinFragments: joinBrokenFragments,
+    canBridge: canBridgePair,
+    findCrossPageSeam,
+    findCrossColumnSeams,
+    chooseMode: chooseBridgeMode,
+    stitch: stitchSeam
+  };
+  DeepRead.ParallelBridge = ParallelBridge;
+  DeepRead.ParallelPage = { fromPermille, restoreRunningTitle, plan, hydrate, records, translate, translationIssue, interruptedContext, setContext, bridge: ParallelBridge };
 })();

@@ -1235,7 +1235,7 @@
       }
     }
 
-    async translateUnits(page, signal, concurrency, glossary, selection, request) {
+    async translateUnits(page, signal, concurrency, glossary, selection, request, partials = null) {
       if (page.bibliographyOnly) return;
       await this.preparePanelColors(page,signal);
       if (signal.aborted) return;
@@ -1247,7 +1247,7 @@
         }
       });
       const [text] = await Promise.allSettled([
-        this.translatePageText(page, signal, concurrency, glossary, selection, request),
+        this.translatePageText(page, signal, concurrency, glossary, selection, request, partials),
         artwork
       ]);
       if (signal.aborted) return;
@@ -1256,33 +1256,154 @@
         this.prepareUnits(page);
         if (page.rasterReady) await page.restoreLabels?.(signal);
         if (signal.aborted) return;
-        await this.translatePageText(page, signal, concurrency, glossary, selection, request);
+        await this.translatePageText(page, signal, concurrency, glossary, selection, request, partials);
       } else if (text.status === "rejected") throw text.reason;
     }
 
-    async translatePageText(page, signal, concurrency, glossary, selection, request) {
+    async loadNeighbourPage(index, referencePage, partials) {
+      if (!Number.isInteger(index) || index < 0 || index >= this.count) return null;
+      const mounted = this.native?.pages?.get(index)?.page;
+      if (mounted?.units?.length) return mounted;
+      const adapter = this.session.pdfAdapter();
+      const [geometry, data, saved] = await Promise.all([
+        adapter.pdfDocument.getPage(index + 1),
+        adapter.pdfDocument.getPageData({ pageIndex: index }),
+        DeepRead.Store.comparisonData(
+          this.session.key,
+          referencePage.fingerprint,
+          slotFor(index, referencePage.language, this.cacheSuffix)
+        )
+      ]);
+      const partial = partials?.get(index) || null;
+      const hasParsed = !!(partial?.items?.length ||
+        this.parsed?.items?.some((it) => it.page_idx === index) ||
+        this.legacyData?.contentList?.some((it) => it.page_idx === index));
+      if (!hasParsed && !(data?.chars?.length)) return null;
+      const neighbour = {
+        index,
+        language: referencePage.language,
+        fingerprint: referencePage.fingerprint,
+        view: geometry.view,
+        chars: data.chars || [],
+        saved,
+        partial
+      };
+      this.prepareUnits(neighbour);
+      return neighbour.units?.length ? neighbour : null;
+    }
+
+    async stitchPageSeams(page, signal, request, selection, partials) {
+      const BRIDGE = DeepRead.ParallelBridge;
+      if (!BRIDGE || !DeepRead.LLM.isConfigured() || page.bibliographyOnly || !page.units?.length) return;
+      this._stitchLocks ??= new Set();
+      const tryStitch = async (seam, peerPage) => {
+        const lockKey = `${page.fingerprint}:${seam.leftPageIndex}:${seam.rightPageIndex}:${seam.kind}:${seam.left.source.slice(-24)}:${seam.right.source.slice(0, 24)}`;
+        if (this._stitchLocks.has(lockKey)) return;
+        this._stitchLocks.add(lockKey);
+        try {
+          const result = await BRIDGE.stitch(seam, { language: page.language, request, signal });
+          if (signal.aborted || !result?.applied) return;
+          if (seam.kind === "column") {
+            await this.checkpoint(page, [seam.left, seam.right], signal);
+          } else if (peerPage) {
+            const ownUnit = peerPage.index > page.index ? seam.left : seam.right;
+            const peerUnit = peerPage.index > page.index ? seam.right : seam.left;
+            await this.checkpoint(page, [ownUnit], signal);
+            await this.checkpoint(peerPage, [peerUnit], signal);
+          }
+        } catch (error) {
+          if (error?.name === "AbortError" || signal.aborted) throw error;
+          DeepRead.log("Cross-page bridge skipped; falling back to context", String(error));
+        } finally {
+          this._stitchLocks.delete(lockKey);
+        }
+      };
+      // 1. Same-page cross-column broken sentences (e.g. foot of left column -> head of right column).
+      for (const seam of BRIDGE.findCrossColumnSeams(page.units, { pageIndex: page.index, pageHeight: page.height || page.view?.[3] || 0 })) {
+        if (signal.aborted) return;
+        if (seam.left.translation && seam.right.translation) continue;
+        await tryStitch(seam, null);
+      }
+      if (this.count <= 1 || signal.aborted) return;
+      // 2. Cross-page seam: current page tail -> next page head.
+      const tail = [...page.units].reverse().find(BRIDGE.isBody);
+      if (tail && !tail.translation && !tail.bridge?.kind && page.index + 1 < this.count && (!selection || selection.has(page.index + 1))) {
+        const nextPage = await this.loadNeighbourPage(page.index + 1, page, partials).catch(() => null);
+        if (signal.aborted) return;
+        const head = nextPage?.units?.find(BRIDGE.isBody);
+        if (nextPage && head && !head.manual && !head.bridge?.kind) {
+          const seam = BRIDGE.findCrossPageSeam(page.units, nextPage.units, {
+            leftPageIndex: page.index,
+            rightPageIndex: nextPage.index,
+            leftHeight: page.height || page.view?.[3] || 0,
+            rightHeight: nextPage.height || nextPage.view?.[3] || 0
+          });
+          if (seam) await tryStitch(seam, nextPage);
+        }
+      }
+      if (signal.aborted) return;
+      // 3. Cross-page seam: previous page tail -> current page head (also heals previously isolated previous page).
+      const head = page.units.find(BRIDGE.isBody);
+      if (head && !head.translation && !head.bridge?.kind && page.index - 1 >= 0 && (!selection || selection.has(page.index - 1))) {
+        const prevPage = await this.loadNeighbourPage(page.index - 1, page, partials).catch(() => null);
+        if (signal.aborted) return;
+        const prevTail = prevPage ? [...prevPage.units].reverse().find(BRIDGE.isBody) : null;
+        if (prevPage && prevTail && !prevTail.manual && !prevTail.bridge?.kind) {
+          const seam = BRIDGE.findCrossPageSeam(prevPage.units, page.units, {
+            leftPageIndex: prevPage.index,
+            rightPageIndex: page.index,
+            leftHeight: prevPage.height || prevPage.view?.[3] || 0,
+            rightHeight: page.height || page.view?.[3] || 0
+          });
+          if (seam) await tryStitch(seam, prevPage);
+        }
+      }
+    }
+
+    async translatePageText(page, signal, concurrency, glossary, selection, request, partials = null) {
       if (!page.units.some((u) => !u.translation) && !glossary?.length) return;
-      if (page.localItems?.length && this.count > 1) {
+      if (this.count > 1) {
         const pdf = this.session.pdfAdapter().pdfDocument;
         const neighbours = [page.index - 1, page.index + 1].filter(
           (index) => index >= 0 && index < this.count && (!selection || selection.has(index))
         );
+        const parsedAll = this.legacyData?.contentList?.length
+          ? this.legacyData.contentList
+          : this.parsed?.items || [];
         const edges = await Promise.all(
           neighbours.map(async (index) => {
+            const parsedItems = parsedAll.length
+              ? DeepRead.ParallelVisual.pageItems(parsedAll, index)
+              : (partials?.get(index)?.items || selection?.get?.(index)?.items || []);
+            if (parsedItems.length) return parsedItems;
+            // Lightweight local text-layer peek (zero cloud OCR upload) so
+            // PaddleOCR/MinerU single-page translations still see neighbour seams.
             const info = await pdf.getPageData({ pageIndex: index });
+            if (!info?.chars?.length) return [];
             return DeepRead.TextLayerParser.buildContentList([
               { pageIndex: index, viewBox: info.viewBox, chars: info.chars }
             ]);
           })
         );
         if (signal.aborted) return;
-        const ordered = [...page.localItems, ...edges.flat()].sort((a, b) => a.page_idx - b.page_idx);
-        page.context = PLAN.interruptedContext(ordered, page.index);
-        PLAN.setContext(page.units, page.context);
-        PLAN.hydrate(page.units, page.saved?.translations ?? page.saved);
+        const currentItems = page.localItems?.length
+          ? page.localItems
+          : (parsedAll.length ? DeepRead.ParallelVisual.pageItems(parsedAll, page.index) : (page.partial?.items || []));
+        const ordered = [...currentItems, ...edges.flat()].sort((a, b) => a.page_idx - b.page_idx);
+        if (ordered.length) {
+          page.context = PLAN.interruptedContext(ordered, page.index);
+          PLAN.setContext(page.units, page.context);
+          PLAN.hydrate(page.units, page.saved?.translations ?? page.saved);
+        }
       }
       glossary ??= await this.paperTerms(page, signal, false, request);
       if (signal.aborted) return;
+      // Join and translate broken cross-page / cross-column sentences once,
+      // absorbing short stubs into the dominant page with a faint gray pointer.
+      if (page.units.some((u) => !u.translation)) {
+        await this.stitchPageSeams(page, signal, request, selection, partials);
+        if (signal.aborted) return;
+      }
       let context = page.context;
       if (selection && !page.localItems?.length) {
         const source = this.legacyData?.contentList?.length
@@ -1419,7 +1540,7 @@
         if (!nextPage.units.some((u) => !u.translation)) return;
         const limit = Math.max(1, Math.min(4, Math.floor(DeepRead.prefs.llmConfig().concurrency)));
         const request = translationTransport(limit, signal);
-        await this.translateUnits(nextPage, signal, limit, undefined, new Map([[nextIndex, nextPage.partial]]), request);
+        await this.translateUnits(nextPage, signal, limit, undefined, null, request, partials);
         if (!signal.aborted && this.root) this.native?.accept(nextPage);
       } catch (error) {
         if (!signal.aborted) DeepRead.log("Prefetch next page skipped", String(error));
@@ -1518,9 +1639,10 @@
       this.showProgress(0, 0);
       this.setStatus(tr(`正在准备第 ${page.index + 1} 页…`, `Preparing page ${page.index + 1}…`), "busy");
       try {
+        let partials = null;
         if (forceParse || this.needsParse(page) || (this.parsed?.legacy && !page.partial)) {
           if (!DeepRead.LLM.isConfigured()) throw new Error(DeepRead.t("error.noLLM"));
-          const partials = await this.partialLayouts(page);
+          partials = await this.partialLayouts(page);
           const parse = () =>
             DeepRead.RangeParser.fill(this, page, [page.index], partials, signal, forceParse);
           if (forceParse) await parse();
@@ -1537,8 +1659,9 @@
           signal,
           limit,
           undefined,
-          new Map([[page.index, page.partial]]),
-          request
+          null,
+          request,
+          partials
         );
         if (this.alive(token) && !signal.aborted) this.paint();
       } catch (error) {
@@ -1629,6 +1752,7 @@
           if (selected.some(i => !existing.has(i))) throw new Error(tr("请填写 PaddleOCR 的 AI Studio Token", "Enter the PaddleOCR AI Studio token"));
         }
         if (restart) {
+          this._stitchLocks?.clear();
           if (!DeepRead.LLM.isConfigured()) throw new Error(DeepRead.t("error.noLLM"));
           this.status.textContent = tr("正在准备重新翻译所选页…", "Preparing to retranslate the selected pages…");
           // Only clear paper-level terms on full-document restart; per-page caches are
@@ -1752,7 +1876,7 @@
                 if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
                 this.prepareUnits(page);
               }
-              await this.translateUnits(page, signal, pageConcurrency, glossary, selection, request);
+              await this.translateUnits(page, signal, pageConcurrency, glossary, selection, request, partials);
               if (signal.aborted) return;
               if (page.saved?.translations?.length) backedUp.delete(index);
               this.native?.accept(page);
@@ -2002,6 +2126,42 @@
           }
           return null;
         });
+        const isAbsorbedStub = u.bridge?.kind === "absorbed";
+        if (isAbsorbedStub) {
+          if (!rects.length || colors.some((c) => !c)) continue;
+          const originalRect = project(u.rect, page.transform);
+          const block = h(hdoc, "div", "dr-parallel-text");
+          const angle = orientation(u, page);
+          block.style.transformOrigin = "0 0";
+          block.style.transform = `rotate(${angle * 90}deg)`;
+          block.style.left = `${originalRect.left + (angle === 1 || angle === 2 ? originalRect.width : 0)}px`;
+          block.style.top = `${originalRect.top + (angle === 2 || angle === 3 ? originalRect.height : 0)}px`;
+          block.style.width = `${angle % 2 ? originalRect.height : originalRect.width}px`;
+          block.style.height = `${angle % 2 ? originalRect.width : originalRect.height}px`;
+          block.style.overflow = "visible";
+          const note = h(hdoc, "div", "dr-bridge-note dr-bridge-absorbed");
+          note.dataset.dir = u.bridge.dir || "next";
+          note.textContent = u.bridge.label || DeepRead.ParallelBridge?.labelFor(u.bridge.dir, page.language) || u.translation;
+          Object.assign(note.style, {
+            color: "rgba(110, 118, 129, 0.72)",
+            fontSize: `${Math.max(8, Math.min(12, u.size * Math.hypot(page.transform[0], page.transform[1]) * 0.86))}px`,
+            fontWeight: "400",
+            fontStyle: "normal",
+            userSelect: "none",
+            pointerEvents: "none"
+          });
+          block.append(note);
+          target.stage.append(block);
+          const masks = rects.map(r => [Math.floor(r.left*kx), Math.floor(r.top*ky),
+            Math.ceil((r.left+r.width)*kx)-Math.floor(r.left*kx), Math.ceil((r.top+r.height)*ky)-Math.floor(r.top*ky)]);
+          page.dirtyRects.push(...rects);
+          for (let i = 0; i < masks.length; i++) {
+            if (patches[i]) { patches[i].erase(ctx); continue; }
+            ctx.fillStyle = `rgb(${colors[i].join(",")})`;
+            ctx.fillRect(...masks[i]);
+          }
+          continue;
+        }
         const originalFragment = hdoc.importNode(this.session.overlay._translationContent(u, u.translation, page.language), true);
         let fragment = materialize(hdoc,originalFragment,u,page,source.canvas,pixels);
         // A template often uses italics for the entire English abstract.
@@ -2012,6 +2172,16 @@
         }
         if (type?.role.endsWith("Caption")) DeepRead.PaperStyles.captionLabel(fragment);
         if(!u.title && !u.caption && /^zh(?:-|$)/i.test(page.language)) DeepRead.PaperType.separateLead(fragment,u.modelText);
+        if (u.bridge?.kind === "suffix" || u.bridge?.kind === "prefix") {
+          const tag = h(hdoc, "span", "dr-bridge-note");
+          const label = u.bridge.label || DeepRead.ParallelBridge?.labelFor(u.bridge.dir, page.language) || "";
+          if (label) {
+            tag.textContent = u.bridge.kind === "prefix" ? `${label}　` : `　${label}`;
+            tag.style.color = "rgba(110, 118, 129, 0.72)";
+            if (u.bridge.kind === "prefix") fragment.prepend(tag);
+            else fragment.append(tag);
+          }
+        }
         if (!rects.length || colors.some((c) => !c)) {
           if (artwork) page.originalArtwork++;
           else { notes.push([u, fragment]); page.supplements.push(u); }
