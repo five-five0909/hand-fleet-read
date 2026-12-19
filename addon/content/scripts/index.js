@@ -50,6 +50,8 @@
     "reader/parallelReader.js",
     "reader/session.js",
     "reader/toolbar.js",
+    "services/batchQueue.js",
+    "reader/contextMenu.js",
     "panes/common.js",
   ];
 
@@ -74,6 +76,7 @@
     });
 
     DeepRead.Toolbar.register(PLUGIN_ID);
+    DeepRead.ContextMenu.register(PLUGIN_ID);
 
     for (const win of Zotero.getMainWindows()) {
       DeepRead.onMainWindowLoad(win);
@@ -84,6 +87,7 @@
     if (windows.has(win)) return;
     windows.add(win);
     win.MozXULElement.insertFTLIfNeeded("deepread.ftl");
+    DeepRead.ContextMenu?.onWindowLoad(win);
   };
 
   DeepRead.onMainWindowUnload = function (win) {
@@ -92,6 +96,8 @@
 
   DeepRead.shutdown = async function () {
     DeepRead.log("shutting down");
+    DeepRead.BatchQueue?.shutdown();
+    DeepRead.ContextMenu?.unregister();
     DeepRead.Session.destroyAll();
     DeepRead.UI.closeAll();
     DeepRead.Toolbar.unregister();

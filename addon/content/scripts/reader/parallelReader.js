@@ -64,6 +64,11 @@
       this.session = session;
     }
 
+    static async computeCacheSuffix() {
+      if (DeepRead.prefs.get("cache.separateModels") !== true) return "";
+      return ":profile:" + await DeepRead.ParallelExport.digest(translationSignature());
+    }
+
     get translationScope() {
       return this.session.userState.translationScope || { figures: true, tables: true };
     }
@@ -2408,6 +2413,210 @@
       );
       dialog.showModal();
       close.focus();
+    }
+
+    /**
+     * Translate the entire PDF silently in the background without mounting the
+     * split-view UI or stealing tab focus. Reuses the exact same parser, term
+     * extraction, cross-page bridge stitching, backup and SQLite cache pipeline.
+     */
+    async runBackgroundBook({ restart = false, signal: externalSignal, onProgress, onStatus } = {}) {
+      if (this.book || this.exportJob) {
+        throw new Error(tr("该文献正在翻译或导出中。", "This paper is already translating or exporting."));
+      }
+      if (!DeepRead.LLM.isConfigured()) throw new Error(DeepRead.t("error.noLLM"));
+      const win = this.session.reader._iframeWindow;
+      const app = raw(win)?.PDFViewerApplication;
+      const pdfDoc = app?.pdfDocument;
+      if (!pdfDoc) throw new Error(tr("PDF 尚未就绪。", "PDF document is not ready."));
+      const adapter = this.session.pdfAdapter();
+      const fingerprint = Array.from(pdfDoc.fingerprints || []).join("/");
+      const count = pdfDoc.numPages;
+      if (!count || !fingerprint) throw new Error(tr("无法读取 PDF 页数或指纹。", "Could not read PDF page count or fingerprint."));
+      const language = DeepRead.prefs.language();
+      const provider = DeepRead.RangeParser.layoutKey();
+      this.cacheMode = DeepRead.prefs.get("cache.separateModels") === true;
+      this.cacheSuffix = await ParallelReader.computeCacheSuffix();
+      this.cacheSignature = translationSignature();
+      this.count = count;
+      if (this.parsed?.fingerprint !== fingerprint || this.parsed?.provider !== provider) this.parsed = null;
+      const controller = new AbortController();
+      const onExternalAbort = () => controller.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) return { status: "aborted", visited: 0, total: count, failedPages: [], skipped: false };
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+      const signal = controller.signal;
+      this.book = controller;
+      const prevStatus = this.status;
+      const sink = {
+        _text: "",
+        get textContent() { return this._text; },
+        set textContent(v) { this._text = String(v || ""); onStatus?.(this._text); }
+      };
+      const hadLiveUI = !!this.root;
+      if (!hadLiveUI) this.status = sink;
+      const backedUp = new Map();
+      const suffix = this.cacheSuffix;
+      const doBackup = DeepRead.prefs.get("cache.backupOnRetranslate") !== false;
+      const rollbackEmptyPages = async () => {
+        for (const [idx, generation] of backedUp) {
+          try {
+            const slot = slotFor(idx, language, suffix);
+            const restored = await DeepRead.Store.restoreComparisonBackup(this.session.key, fingerprint, slot, generation);
+            if (restored && this.native?.ready) this.native.accept({ index: idx, saved: restored, hasBackup: false });
+          } catch (rollbackError) {
+            DeepRead.log("Background auto-rollback failed", String(rollbackError));
+          }
+        }
+      };
+      let visited = 0, originals = 0, skippedPages = 0;
+      const failures = [];
+      let stoppedBy = null;
+      try {
+        // Load any existing document parse cache for the active provider.
+        if (provider !== "builtin" && !this.legacyData?.contentList && !this.parsed) {
+          const storedParse = await DeepRead.Store.comparisonData(this.session.key, fingerprint, `parse:${provider}`);
+          if (storedParse && !(provider.startsWith("paddleocr:") && storedParse.fallback)) {
+            this.parsed = {
+              provider,
+              items: Array.isArray(storedParse) ? storedParse : storedParse.items,
+              legacy: Array.isArray(storedParse),
+              fallback: !!storedParse.fallback,
+              downloadJob: storedParse.downloadJob,
+              fingerprint
+            };
+          }
+        }
+        const cfg = DeepRead.prefs.parserConfig();
+        const refPage = { index: 0, language, fingerprint, view: [0, 0, 612, 792], chars: [], saved: null, partial: null };
+        const [g0, d0] = await Promise.all([
+          adapter.pdfDocument.getPage(1),
+          adapter.pdfDocument.getPageData({ pageIndex: 0 })
+        ]);
+        refPage.view = g0.view;
+        refPage.chars = d0.chars || [];
+        const allIndices = Array.from({ length: count }, (_, i) => i);
+        if (cfg.provider === "paddleocr" && this.needsDocumentParse() && !cfg.paddleToken) {
+          const existing = await this.partialLayouts(refPage);
+          if (allIndices.some((i) => !existing.has(i))) {
+            throw new Error(tr("请填写 PaddleOCR 的 AI Studio Token", "Enter the PaddleOCR AI Studio token"));
+          }
+        }
+        if (restart) {
+          this._stitchLocks?.clear();
+          await DeepRead.Store.saveComparisonData(this.session.key, fingerprint, "terms:v1:" + language + suffix, null);
+          this.termCache = null;
+        }
+        if (signal.aborted) return { status: "aborted", visited: 0, total: count, failedPages: [], skipped: false };
+        let partials = null;
+        const missingDocument = this.needsDocumentParse() || this.parsed?.legacy;
+        if (missingDocument || this.parsed?.fallback) partials = await this.partialLayouts(refPage);
+        if (missingDocument && partials?.size) {
+          onStatus?.(tr("正在解析文档结构…", "Parsing document layout…"));
+          await DeepRead.RangeParser.fill(this, refPage, allIndices, partials, signal);
+          if (signal.aborted) return { status: "aborted", visited: 0, total: count, failedPages: [], skipped: false };
+          const items = allIndices.flatMap((i) => partials.get(i)?.items || []);
+          const fallback = allIndices.some((i) => partials.get(i)?.fallback);
+          this.parsed = { provider: DeepRead.RangeParser.layoutKey(), items, fallback, fingerprint };
+          await DeepRead.Store.saveComparisonData(
+            this.session.key, fingerprint, `parse:${DeepRead.RangeParser.layoutKey()}`, { version: 3, items, fallback }
+          );
+          if (!fallback) await DeepRead.Store.deleteRangeParses(this.session.key, fingerprint, DeepRead.RangeParser.layoutKey());
+        } else if (missingDocument) {
+          onStatus?.(tr("正在解析文档结构…", "Parsing document layout…"));
+          await this.parseDocument(refPage, signal);
+        }
+        if (signal.aborted) return { status: "aborted", visited: 0, total: count, failedPages: [], skipped: false };
+        refPage.partial = partials?.get(0) || null;
+        this.prepareUnits(refPage);
+        const limit = Math.max(1, Math.floor(DeepRead.prefs.llmConfig().concurrency));
+        const request = translationTransport(limit, signal);
+        this.termWarning = false;
+        const glossary = await this.paperTerms(refPage, signal, true, request, restart);
+        if (signal.aborted) return { status: "aborted", visited: 0, total: count, failedPages: [], skipped: false };
+        const { figures, tables } = this.translationScope;
+        const workers = Math.min(4, limit, count);
+        const pageConcurrency = workers === 1 ? limit : Math.max(2, Math.ceil(limit / workers));
+        let next = 0;
+        const run = async () => {
+          while (next < count && !signal.aborted && !stoppedBy) {
+            const index = next++;
+            try {
+              onProgress?.({ done: visited, total: count, pageIndex: index });
+              onStatus?.(tr(`第 ${index + 1}/${count} 页`, `Page ${index + 1}/${count}`));
+              let saved;
+              if (restart) {
+                const reset = await DeepRead.Store.restartComparisonTranslations(
+                  this.session.key, fingerprint, language, [index], suffix, doBackup, { clearTerms: false }
+                );
+                if (reset.backedUp?.length) backedUp.set(index, reset.generation);
+                saved = reset;
+              } else {
+                saved = await DeepRead.Store.comparisonData(this.session.key, fingerprint, slotFor(index, language, suffix));
+              }
+              if (signal.aborted) return;
+              const [geometry, data] = await Promise.all([
+                adapter.pdfDocument.getPage(index + 1),
+                adapter.pdfDocument.getPageData({ pageIndex: index })
+              ]);
+              if (signal.aborted) return;
+              const page = {
+                index,
+                language,
+                fingerprint,
+                view: geometry.view,
+                chars: data.chars || [],
+                saved,
+                partial: partials?.get(index) || null,
+                hasBackup: backedUp.has(index)
+              };
+              if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
+              this.prepareUnits(page);
+              if (!page.units.length) {
+                originals++;
+              } else if (!restart && !page.units.some((u) => !u.translation)) {
+                skippedPages++;
+              } else {
+                await this.translateUnits(page, signal, pageConcurrency, glossary, null, request, partials);
+              }
+              if (signal.aborted) return;
+              if (page.saved?.translations?.length) backedUp.delete(index);
+              if (this.native?.ready) this.native.accept(page);
+              visited++;
+              onProgress?.({ done: visited, total: count, pageIndex: index });
+            } catch (error) {
+              if (signal.aborted) return;
+              if (error?.incomplete) failures.push(index + 1);
+              else stoppedBy ||= { page: index + 1, error };
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: workers }, run));
+        if (signal.aborted) {
+          if (backedUp.size) await rollbackEmptyPages();
+          return { status: "aborted", visited, total: count, failedPages: failures, skipped: false };
+        }
+        if (stoppedBy) throw stoppedBy.error;
+        if (backedUp.size) await rollbackEmptyPages();
+        return {
+          status: failures.length ? "partial" : "done",
+          visited,
+          total: count,
+          originals,
+          skippedPages,
+          failedPages: failures.sort((a, b) => a - b),
+          skipped: skippedPages + originals >= count && !restart
+        };
+      } catch (error) {
+        if (backedUp.size) await rollbackEmptyPages();
+        if (signal.aborted) return { status: "aborted", visited, total: count, failedPages: failures, skipped: false };
+        throw error;
+      } finally {
+        if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+        if (!hadLiveUI) this.status = prevStatus;
+        if (this.book === controller) this.book = null;
+      }
     }
 
   };

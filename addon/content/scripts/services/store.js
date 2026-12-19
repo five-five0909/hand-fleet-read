@@ -246,6 +246,63 @@ DeepRead.Store = {
     return !!found;
   },
 
+  async comparisonProgress(key, language, suffix = "") {
+    if (!this.db || !key) return { fingerprint: "", translatedPages: 0, totalPages: 0, pageIndices: [] };
+    const fp = String((await this.db.valueQueryAsync(
+      "SELECT fingerprint FROM comparison_cache WHERE attachment_key=? AND fingerprint<>'' ORDER BY updated_at DESC LIMIT 1",
+      [key]
+    )) || "");
+    const primary = this._primaryFingerprint(fp);
+    const share = DeepRead.prefs?.get?.("cache.shareByFingerprint") !== false;
+    const prefix = "page:";
+    const ending = `:${language}${suffix}`;
+    let rows;
+    if (fp && share) {
+      const fpClause = primary ? "(fingerprint=? OR fingerprint=? OR fingerprint LIKE ?)" : "fingerprint=?";
+      const fpParams = primary ? [fp, primary, primary + "/%"] : [fp];
+      rows = await this.db.queryAsync(
+        `SELECT DISTINCT slot FROM comparison_cache WHERE ${fpClause} AND slot LIKE ?`,
+        [...fpParams, `${prefix}%${ending}`]
+      );
+    } else {
+      rows = await this.db.queryAsync(
+        "SELECT DISTINCT slot FROM comparison_cache WHERE attachment_key=? AND slot LIKE ?",
+        [key, `${prefix}%${ending}`]
+      );
+    }
+    const pageSet = new Set();
+    for (const row of rows || []) {
+      const slot = String(row.slot || "");
+      if (!slot.startsWith(prefix) || !slot.endsWith(ending)) continue;
+      const idx = Number(slot.slice(prefix.length, slot.length - ending.length));
+      if (Number.isInteger(idx) && idx >= 0) pageSet.add(idx);
+    }
+    let totalPages = 0;
+    if (fp) {
+      const parseRows = await this.db.queryAsync(
+        "SELECT slot, payload FROM comparison_cache WHERE attachment_key=? AND (slot LIKE ? OR slot LIKE ?)",
+        [key, "parse:%", "range-parse:%"]
+      );
+      let maxIdx = -1;
+      for (const row of parseRows || []) {
+        const slot = String(row.slot || "");
+        if (slot.startsWith("range-parse:")) {
+          const m = /:(\d+)$/.exec(slot);
+          if (m) maxIdx = Math.max(maxIdx, Number(m[1]));
+        } else if (slot.startsWith("parse:")) {
+          const data = this._parseJSON(row.payload, slot);
+          const items = Array.isArray(data) ? data : data?.items;
+          if (Array.isArray(items)) {
+            for (const it of items) if (Number.isInteger(it?.page_idx)) maxIdx = Math.max(maxIdx, it.page_idx);
+          }
+        }
+      }
+      if (maxIdx >= 0) totalPages = maxIdx + 1;
+    }
+    const pageIndices = [...pageSet].sort((a, b) => a - b);
+    return { fingerprint: fp, translatedPages: pageIndices.length, totalPages, pageIndices };
+  },
+
   async saveComparisonData(key, fingerprint, slot, data) {
     if (!fingerprint) return;
     if (data === null || data === undefined) {
@@ -271,15 +328,14 @@ DeepRead.Store = {
 
   async cacheStats() {
     if (!this.db) return { papers: 0, translatedPages: 0, parseEntries: 0, backups: 0, bytes: 0 };
-    const rows = await this.db.queryAsync(`
-      SELECT
-        COUNT(DISTINCT COALESCE(NULLIF(fingerprint, ''), attachment_key)) AS papers,
-        SUM(CASE WHEN slot LIKE 'page:%' THEN 1 ELSE 0 END) AS translatedPages,
-        SUM(CASE WHEN slot LIKE 'parse:%' OR slot LIKE 'range-parse:%' THEN 1 ELSE 0 END) AS parseEntries,
-        SUM(CASE WHEN slot LIKE 'backup:%' THEN 1 ELSE 0 END) AS backups,
+    // Zotero's queryAsync only returns rows when "SELECT" is followed by a space (not a newline), so keep the first column on that line.
+    const rows = await this.db.queryAsync(`SELECT COUNT(DISTINCT COALESCE(NULLIF(fingerprint, ''), attachment_key)) AS papers,
+        SUM(CASE WHEN slot LIKE ? THEN 1 ELSE 0 END) AS translatedPages,
+        SUM(CASE WHEN slot LIKE ? OR slot LIKE ? THEN 1 ELSE 0 END) AS parseEntries,
+        SUM(CASE WHEN slot LIKE ? THEN 1 ELSE 0 END) AS backups,
         COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS bytes
       FROM comparison_cache
-    `);
+    `, ["page:%", "parse:%", "range-parse:%", "backup:%"]);
     const r = (rows && rows[0]) || {};
     return {
       papers: Number(r.papers) || 0,
@@ -327,11 +383,10 @@ DeepRead.Store = {
 
   async clearCache({ keepParse = false } = {}) {
     if (!this.db) return { removedRows: 0 };
-    const where = keepParse
-      ? "WHERE slot LIKE 'page:%' OR slot LIKE 'backup:%' OR slot LIKE 'terms:%'"
-      : "";
-    const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache ${where}`)) || 0;
-    await this.db.queryAsync(`DELETE FROM comparison_cache ${where}`);
+    const where = keepParse ? "WHERE slot LIKE ? OR slot LIKE ? OR slot LIKE ?" : "";
+    const params = keepParse ? ["page:%", "backup:%", "terms:%"] : [];
+    const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache ${where}`, params)) || 0;
+    await this.db.queryAsync(`DELETE FROM comparison_cache ${where}`, params);
     if (removedRows > 0) {
       if (!keepParse) {
         try { await this.db.queryAsync("VACUUM"); } catch {}
@@ -344,7 +399,8 @@ DeepRead.Store = {
   async exportCacheSnapshot() {
     if (!this.db) throw new Error("Database not initialized");
     const rows = await this.db.queryAsync(
-      "SELECT attachment_key, slot, fingerprint, payload FROM comparison_cache WHERE slot NOT LIKE 'backup:%' AND slot NOT LIKE 'mineru-download:%'"
+      "SELECT attachment_key, slot, fingerprint, payload FROM comparison_cache WHERE slot NOT LIKE ? AND slot NOT LIKE ?",
+      ["backup:%", "mineru-download:%"]
     );
     const glossary = DeepRead.prefs?.json?.("translation.glossary", []) || [];
     return {

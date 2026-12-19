@@ -363,8 +363,15 @@ async function runTests() {
   let clockSeq = 1000;
   const existingItems = new Set(["1_ALIVE1"]);
   const fpMatchesPrimary = (fp, primary) => fp === primary || fp.startsWith(primary + "/");
+  // Rules the real Zotero DB layer enforces and that earlier versions of the Store broke (see CHANGELOG v1.18.5).
+  const zoteroSqlRules = (sql) => {
+    if (/\bLIKE\s+['"]/i.test(sql)) throw new Error("Please enter a LIKE clause with bindings");
+  };
   const mockDB = {
     async queryAsync(sql, params = []) {
+      zoteroSqlRules(sql);
+      // queryAsync only returns rows when the verb is followed by a space, not a newline.
+      if (/^\s*select(?! )/i.test(sql)) return undefined;
       if (/SELECT DISTINCT attachment_key FROM comparison_cache/i.test(sql)) {
         return [...new Set([...dbRows.values()].map((r) => r.attachment_key))].map((attachment_key) => ({ attachment_key }));
       }
@@ -421,7 +428,8 @@ async function runTests() {
         for (const [k, r] of [...dbRows.entries()]) if (r.attachment_key === params[0]) dbRows.delete(k);
         return [];
       }
-      if (/DELETE FROM comparison_cache WHERE slot LIKE 'page:%'/i.test(sql)) {
+      if (/DELETE FROM comparison_cache WHERE slot LIKE \? OR slot LIKE \? OR slot LIKE \?/i.test(sql)) {
+        assert.equal(JSON.stringify(params), JSON.stringify(["page:%", "backup:%", "terms:%"]));
         for (const [k, r] of [...dbRows.entries()]) {
           if (r.slot.startsWith("page:") || r.slot.startsWith("backup:") || r.slot.startsWith("terms:")) dbRows.delete(k);
         }
@@ -434,6 +442,7 @@ async function runTests() {
       return [];
     },
     async valueQueryAsync(sql, params = []) {
+      zoteroSqlRules(sql);
       if (/SELECT payload FROM comparison_cache WHERE attachment_key=\? AND fingerprint=\? AND slot=\?/i.test(sql)) {
         const r = dbRows.get(`${params[0]}\0${params[2]}`);
         return r && r.fingerprint === params[1] ? r.payload : null;
@@ -473,7 +482,7 @@ async function runTests() {
       if (/SELECT COUNT\(\*\) FROM comparison_cache WHERE attachment_key=\?/i.test(sql)) {
         return [...dbRows.values()].filter((r) => r.attachment_key === params[0]).length;
       }
-      if (/SELECT COUNT\(\*\) FROM comparison_cache WHERE slot LIKE 'page:%'/i.test(sql)) {
+      if (/SELECT COUNT\(\*\) FROM comparison_cache WHERE slot LIKE \? OR slot LIKE \? OR slot LIKE \?/i.test(sql)) {
         return [...dbRows.values()].filter((r) => r.slot.startsWith("page:") || r.slot.startsWith("backup:") || r.slot.startsWith("terms:")).length;
       }
       if (/SELECT COUNT\(\*\) FROM comparison_cache\s*$/i.test(sql)) {
