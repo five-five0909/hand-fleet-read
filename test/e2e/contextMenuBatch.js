@@ -126,6 +126,50 @@ E2E.run = async function () {
       win.ZoteroPane.getSelectedItems = origSelected;
     }
 
+    // 5a. Items without a PDF (a book with only an EPUB attachment, or no attachment at all) must keep the
+    // entry visible and explain why nothing can be run, instead of silently hiding the whole submenu.
+    const book = new Zotero.Item("book");
+    book.libraryID = Zotero.Libraries.userLibraryID;
+    book.setField("title", "Tabular foundation models");
+    await book.saveTx();
+    const bare = new Zotero.Item("book");
+    bare.libraryID = Zotero.Libraries.userLibraryID;
+    bare.setField("title", "Book without attachment");
+    await bare.saveTx();
+    try {
+      const epub = await Zotero.Attachments.importFromFile({
+        file: Zotero.File.pathToFile(E2E.env("DEEPREAD_E2E_PDF")),
+        libraryID: Zotero.Libraries.userLibraryID,
+        parentItemID: book.id
+      });
+      epub.attachmentContentType = "application/epub+zip";
+      await epub.saveTx();
+      const actionIDs = ["dr-ctx-open", "dr-ctx-translate", "dr-ctx-retranslate", "dr-ctx-export", "dr-ctx-batch"];
+      const prevSelected = win.ZoteroPane.getSelectedItems;
+      try {
+        for (const [label, picked] of [["a book that only has an EPUB attachment", [book]], ["a book without attachments", [bare]]]) {
+          win.ZoteroPane.getSelectedItems = () => picked;
+          itemPopup.dispatchEvent(new win.Event("popupshowing", { bubbles: false }));
+          await sleep(800);
+          const hint = doc.getElementById("dr-ctx-nopdf");
+          check(`${label}: the submenu stays visible`, !itemMenu.hidden);
+          check(`${label}: a disabled hint explains that no PDF is attached`,
+            !!hint && !hint.hidden && hint.disabled && /PDF/.test(hint.getAttribute("label") || ""));
+          check(`${label}: no translate action is offered`, actionIDs.every((id) => doc.getElementById(id).hidden));
+        }
+        // A real PDF still gets the normal actions and no hint.
+        win.ZoteroPane.getSelectedItems = () => [item];
+        itemPopup.dispatchEvent(new win.Event("popupshowing", { bubbles: false }));
+        await until(() => !doc.getElementById("dr-ctx-open").hidden, 3000);
+        check("a PDF item hides the hint and shows the actions", doc.getElementById("dr-ctx-nopdf").hidden && !doc.getElementById("dr-ctx-translate").hidden);
+      } finally {
+        win.ZoteroPane.getSelectedItems = prevSelected;
+      }
+    } finally {
+      await book.eraseTx().catch(() => {});
+      await bare.eraseTx().catch(() => {});
+    }
+
     // 5b. clearCache deletes translated pages through bound LIKE parameters (runs last: it empties the cache).
     const cleared = await D.Store.clearCache({ keepParse: true });
     const afterClear = await D.Store.cacheStats();

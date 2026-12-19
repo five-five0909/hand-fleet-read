@@ -64,12 +64,10 @@
     return node;
   }
 
-  function hasPotentialPDF(items) {
-    return (items || []).some((item) => {
-      if (!item || item.deleted) return false;
-      if (item.isAttachment?.()) return item.attachmentContentType === "application/pdf";
-      return !!item.isRegularItem?.();
-    });
+  // Regular items and attachments get the submenu; notes and annotations do not. When none of them
+  // resolves to a PDF the submenu stays visible with a disabled explanation instead of vanishing.
+  function hasCandidate(items) {
+    return (items || []).some((item) => !!item && !item.deleted && (item.isAttachment?.() || item.isRegularItem?.()));
   }
 
   function attachToWindow(win) {
@@ -90,6 +88,13 @@
       const sep = createXulEl(doc, "menuseparator", { id: "dr-ctx-sep" });
       const expItem = createXulEl(doc, "menuitem", { id: "dr-ctx-export", label: tr("导出双语 PDF 到附件", "Attach bilingual PDF") });
       const batchItem = createXulEl(doc, "menuitem", { id: "dr-ctx-batch", label: tr("批量翻译所选文献…", "Batch translate selected…") });
+      const noPdfItem = createXulEl(doc, "menuitem", {
+        id: "dr-ctx-nopdf",
+        disabled: true,
+        hidden: true,
+        label: tr("所选条目没有 PDF 附件（仅支持 PDF，不支持 EPUB）", "No PDF attachment (PDF only, EPUB is not supported)")
+      });
+      const actionItems = [openItem, trItem, reItem, sep, expItem, batchItem];
 
       openItem.addEventListener("command", async () => {
         const atts = await DeepRead.BatchQueue.resolveAttachments(selectedItems(win));
@@ -115,7 +120,7 @@
         });
       });
 
-      popup.append(openItem, trItem, reItem, sep, expItem, batchItem);
+      popup.append(openItem, trItem, reItem, sep, expItem, batchItem, noPdfItem);
       menu.append(popup);
       itemMenu.append(menu);
 
@@ -124,15 +129,20 @@
         if (event.target !== itemMenu) return;
         const myToken = ++token;
         const items = selectedItems(win);
-        menu.hidden = !hasPotentialPDF(items);
+        menu.hidden = !hasCandidate(items);
         if (menu.hidden) return;
         // Set immediate default visibility before async cache lookup.
         const multi = items.length >= 2;
+        noPdfItem.hidden = true;
         openItem.hidden = trItem.hidden = reItem.hidden = sep.hidden = expItem.hidden = multi;
         batchItem.hidden = !multi;
         const atts = await DeepRead.BatchQueue.resolveAttachments(items);
         if (myToken !== token) return;
-        menu.hidden = atts.length === 0;
+        if (atts.length === 0) {
+          for (const node of actionItems) node.hidden = true;
+          noPdfItem.hidden = false;
+          return;
+        }
         if (atts.length === 1) {
           const info = await DeepRead.BatchQueue.inspectAttachment(atts[0]);
           if (myToken !== token) return;
