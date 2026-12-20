@@ -35,6 +35,7 @@
     "services/paddleOCR.js",
     "services/parser.js",
     "services/cardGroups.js",
+    "services/retry.js",
     "pipeline/languages.js",
     "reader/paperType.js",
     "reader/overlay.js",

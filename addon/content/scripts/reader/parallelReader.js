@@ -1659,21 +1659,27 @@
         if (signal.aborted || !this.alive(token)) return;
         this.updateStatus();
         this.setStatus(tr(`正在翻译第 ${page.index + 1} 页…`, `Translating page ${page.index + 1}…`), "busy");
-        await this.translateUnits(
-          page,
-          signal,
-          limit,
-          undefined,
-          null,
-          request,
-          partials
+        // A failed or incomplete page is retried by itself; work saved by an earlier try is kept.
+        await DeepRead.Retry.run(
+          () => this.translateUnits(page, signal, limit, undefined, null, request, partials),
+          {
+            signal,
+            onRetry: (next, total) => {
+              if (!this.alive(token) || signal.aborted) return;
+              this.setStatus(
+                tr(`第 ${page.index + 1} 页未译完，正在自动重试（${next}/${total}）…`,
+                  `Page ${page.index + 1} incomplete; retrying automatically (${next}/${total})…`),
+                "busy"
+              );
+            }
+          }
         );
         if (this.alive(token) && !signal.aborted) this.paint();
       } catch (error) {
         if (automatic && !signal.aborted && this.alive(token)) this.setAuto(false);
         if (this.alive(token) && !signal.aborted)
           this.setStatus(
-            tr("本页翻译失败：", "Page translation failed: ") + DeepRead.util.formatError(error),
+            tr("本页翻译失败：", "Page translation failed: ") + DeepRead.util.formatError(error) + DeepRead.Retry.note(error),
             "error"
           );
       } finally {
@@ -1722,6 +1728,7 @@
         originals = 0,
         fallbackPages = 0,
         stoppedBy;
+      let failureNote = "";
       const failures = [];
       const backedUp = new Map();
       const suffix = this.cacheSuffix;
@@ -1823,26 +1830,54 @@
           while (next < order.length && !signal.aborted && !stoppedBy) {
             const index = order[next++];
             try {
-              this.status.textContent = tr(
-                `已处理 ${visited}/${selected.length} 页 · 正在翻译第 ${index + 1} 页`,
-                `Translating page ${index + 1} · ${visited} of ${selected.length} processed`
-              );
-              let page = current;
-              if (restart) {
-                const reset = await DeepRead.Store.restartComparisonTranslations(
-                  this.session.key, current.fingerprint, current.language, [index], suffix, doBackup, { clearTerms: false }
+              // A page that fails or stays incomplete is retried automatically (3 tries in total). The first
+              // try resets the page when retranslating; later tries continue from what was already saved.
+              await DeepRead.Retry.run(async (attempt) => {
+                this.status.textContent = tr(
+                  `已处理 ${visited}/${selected.length} 页 · 正在翻译第 ${index + 1} 页`,
+                  `Translating page ${index + 1} · ${visited} of ${selected.length} processed`
                 );
-                if (reset.backedUp?.length) backedUp.set(index, reset.generation);
-                if (signal.aborted || this.book !== token) return;
-                if (index === current.index) {
-                  current.saved = reset;
-                  current.hasBackup = backedUp.has(index);
-                  this.prepareUnits(current);
-                  this.paint();
-                } else {
-                  const [geometry, data] = await Promise.all([
+                const reset = restart && attempt === 1;
+                let page = current;
+                if (reset) {
+                  const cleared = await DeepRead.Store.restartComparisonTranslations(
+                    this.session.key, current.fingerprint, current.language, [index], suffix, doBackup, { clearTerms: false }
+                  );
+                  if (cleared.backedUp?.length) backedUp.set(index, cleared.generation);
+                  if (signal.aborted || this.book !== token) return;
+                  if (index === current.index) {
+                    current.saved = cleared;
+                    current.hasBackup = backedUp.has(index);
+                    this.prepareUnits(current);
+                    this.paint();
+                  } else {
+                    const [geometry, data] = await Promise.all([
+                      adapter.pdfDocument.getPage(index + 1),
+                      adapter.pdfDocument.getPageData({ pageIndex: index })
+                    ]);
+                    if (signal.aborted) return;
+                    page = {
+                      index,
+                      language: current.language,
+                      fingerprint: current.fingerprint,
+                      view: geometry.view,
+                      chars: data.chars || [],
+                      saved: cleared,
+                      partial: partials?.get(index), hasBackup: backedUp.has(index)
+                    };
+                    if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
+                    this.prepareUnits(page);
+                    this.native?.accept(page);
+                  }
+                } else if (index !== current.index) {
+                  const [geometry, data, saved] = await Promise.all([
                     adapter.pdfDocument.getPage(index + 1),
-                    adapter.pdfDocument.getPageData({ pageIndex: index })
+                    adapter.pdfDocument.getPageData({ pageIndex: index }),
+                    DeepRead.Store.comparisonData(
+                      this.session.key,
+                      current.fingerprint,
+                      slotFor(index, current.language, this.cacheSuffix)
+                    )
                   ]);
                   if (signal.aborted) return;
                   page = {
@@ -1851,46 +1886,34 @@
                     fingerprint: current.fingerprint,
                     view: geometry.view,
                     chars: data.chars || [],
-                    saved: reset,
-                    partial: partials?.get(index), hasBackup: backedUp.has(index)
+                    saved,
+                    partial: partials?.get(index),
+                    hasBackup: backedUp.has(index)
                   };
                   if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
                   this.prepareUnits(page);
-                  this.native?.accept(page);
                 }
-              } else if (index !== current.index) {
-                const [geometry, data, saved] = await Promise.all([
-                  adapter.pdfDocument.getPage(index + 1),
-                  adapter.pdfDocument.getPageData({ pageIndex: index }),
-                  DeepRead.Store.comparisonData(
-                    this.session.key,
-                    current.fingerprint,
-                    slotFor(index, current.language, this.cacheSuffix)
-                  )
-                ]);
+                await this.translateUnits(page, signal, pageConcurrency, glossary, selection, request, partials);
                 if (signal.aborted) return;
-                page = {
-                  index,
-                  language: current.language,
-                  fingerprint: current.fingerprint,
-                  view: geometry.view,
-                  chars: data.chars || [],
-                  saved,
-                  partial: partials?.get(index)
-                };
-                if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
-                this.prepareUnits(page);
-              }
-              await this.translateUnits(page, signal, pageConcurrency, glossary, selection, request, partials);
+                if (page.saved?.translations?.length) backedUp.delete(index);
+                this.native?.accept(page);
+                if (!page.units.length) originals++;
+                if (page.partial ? page.partial.fallback : this.parsed?.fallback) fallbackPages++;
+                visited++;
+              }, {
+                signal,
+                onRetry: (next, total) => {
+                  if (this.book !== token || signal.aborted) return;
+                  this.status.textContent = tr(
+                    `第 ${index + 1} 页未译完，正在自动重试（${next}/${total}）…`,
+                    `Page ${index + 1} incomplete; retrying automatically (${next}/${total})…`
+                  );
+                }
+              });
               if (signal.aborted) return;
-              if (page.saved?.translations?.length) backedUp.delete(index);
-              this.native?.accept(page);
-              if (!page.units.length) originals++;
-              if (page.partial ? page.partial.fallback : this.parsed?.fallback) fallbackPages++;
-              visited++;
             } catch (error) {
               if (signal.aborted) return;
-              if (error.incomplete) failures.push(index + 1);
+              if (error.incomplete) { failures.push(index + 1); failureNote ||= DeepRead.Retry.note(error); }
               else stoppedBy ||= { page: index + 1, error };
             } finally {
               if (this.book === token && !signal.aborted)
@@ -1914,8 +1937,8 @@
             : "") +
           (incomplete
             ? tr(
-                ` · 以下页仍有待译段落，可再次翻译所选页：${incomplete}`,
-                ` · Pending passages on pages ${incomplete}. Select those pages to resume.`
+                ` · 以下页仍有待译段落${failureNote}，可再次翻译所选页：${incomplete}`,
+                ` · Pending passages on pages ${incomplete}${failureNote}. Select those pages to resume.`
               )
             : "");
         if (autoRestored) this.status.textContent += tr(` · 已恢复 ${autoRestored} 页旧译文`, ` · Restored ${autoRestored} previous pages`);
@@ -1928,7 +1951,7 @@
           this.setStatus(
             (stoppedBy
               ? tr(`第 ${stoppedBy.page} 页未完成：`, `Page ${stoppedBy.page} failed: `)
-              : tr("翻译未完成：", "Translation incomplete: ")) + DeepRead.util.formatError(error) +
+              : tr("翻译未完成：", "Translation incomplete: ")) + DeepRead.util.formatError(error) + DeepRead.Retry.note(error) +
             (autoRestored ? tr(` · 已自动保留 ${autoRestored} 页原译文`, ` · Auto-restored ${autoRestored} previous page(s)`) : ""),
             "error"
           );
@@ -2422,9 +2445,9 @@
      */
     async runBackgroundBook({ restart = false, signal: externalSignal, onProgress, onStatus } = {}) {
       if (this.book || this.exportJob) {
-        throw new Error(tr("该文献正在翻译或导出中。", "This paper is already translating or exporting."));
+        throw Object.assign(new Error(tr("该文献正在翻译或导出中。", "This paper is already translating or exporting.")), { noRetry: true });
       }
-      if (!DeepRead.LLM.isConfigured()) throw new Error(DeepRead.t("error.noLLM"));
+      if (!DeepRead.LLM.isConfigured()) throw Object.assign(new Error(DeepRead.t("error.noLLM")), { noRetry: true });
       const win = this.session.reader._iframeWindow;
       const app = raw(win)?.PDFViewerApplication;
       const pdfDoc = app?.pdfDocument;
@@ -2432,7 +2455,9 @@
       const adapter = this.session.pdfAdapter();
       const fingerprint = Array.from(pdfDoc.fingerprints || []).join("/");
       const count = pdfDoc.numPages;
-      if (!count || !fingerprint) throw new Error(tr("无法读取 PDF 页数或指纹。", "Could not read PDF page count or fingerprint."));
+      if (!count || !fingerprint) {
+        throw Object.assign(new Error(tr("无法读取 PDF 页数或指纹。", "Could not read PDF page count or fingerprint.")), { noRetry: true });
+      }
       const language = DeepRead.prefs.language();
       const provider = DeepRead.RangeParser.layoutKey();
       this.cacheMode = DeepRead.prefs.get("cache.separateModels") === true;
@@ -2470,7 +2495,7 @@
           }
         }
       };
-      let visited = 0, originals = 0, skippedPages = 0;
+      let visited = 0, originals = 0, skippedPages = 0, failureAttempts = 0;
       const failures = [];
       let stoppedBy = null;
       try {
@@ -2500,7 +2525,7 @@
         if (cfg.provider === "paddleocr" && this.needsDocumentParse() && !cfg.paddleToken) {
           const existing = await this.partialLayouts(refPage);
           if (allIndices.some((i) => !existing.has(i))) {
-            throw new Error(tr("请填写 PaddleOCR 的 AI Studio Token", "Enter the PaddleOCR AI Studio token"));
+            throw Object.assign(new Error(tr("请填写 PaddleOCR 的 AI Studio Token", "Enter the PaddleOCR AI Studio token")), { noRetry: true });
           }
         }
         if (restart) {
@@ -2543,51 +2568,67 @@
           while (next < count && !signal.aborted && !stoppedBy) {
             const index = next++;
             try {
-              onProgress?.({ done: visited, total: count, pageIndex: index });
-              onStatus?.(tr(`第 ${index + 1}/${count} 页`, `Page ${index + 1}/${count}`));
-              let saved;
-              if (restart) {
-                const reset = await DeepRead.Store.restartComparisonTranslations(
-                  this.session.key, fingerprint, language, [index], suffix, doBackup, { clearTerms: false }
-                );
-                if (reset.backedUp?.length) backedUp.set(index, reset.generation);
-                saved = reset;
-              } else {
-                saved = await DeepRead.Store.comparisonData(this.session.key, fingerprint, slotFor(index, language, suffix));
-              }
-              if (signal.aborted) return;
-              const [geometry, data] = await Promise.all([
-                adapter.pdfDocument.getPage(index + 1),
-                adapter.pdfDocument.getPageData({ pageIndex: index })
-              ]);
-              if (signal.aborted) return;
-              const page = {
-                index,
-                language,
-                fingerprint,
-                view: geometry.view,
-                chars: data.chars || [],
-                saved,
-                partial: partials?.get(index) || null,
-                hasBackup: backedUp.has(index)
-              };
-              if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
-              this.prepareUnits(page);
-              if (!page.units.length) {
-                originals++;
-              } else if (!restart && !page.units.some((u) => !u.translation)) {
-                skippedPages++;
-              } else {
-                await this.translateUnits(page, signal, pageConcurrency, glossary, null, request, partials);
-              }
-              if (signal.aborted) return;
-              if (page.saved?.translations?.length) backedUp.delete(index);
-              if (this.native?.ready) this.native.accept(page);
-              visited++;
-              onProgress?.({ done: visited, total: count, pageIndex: index });
+              // A page that fails or stays incomplete is retried automatically (3 tries in total). The first
+              // try resets the page when retranslating; later tries continue from what was already saved.
+              await DeepRead.Retry.run(async (attempt) => {
+                onProgress?.({ done: visited, total: count, pageIndex: index });
+                onStatus?.(tr(`第 ${index + 1}/${count} 页`, `Page ${index + 1}/${count}`));
+                let saved;
+                if (restart && attempt === 1) {
+                  const reset = await DeepRead.Store.restartComparisonTranslations(
+                    this.session.key, fingerprint, language, [index], suffix, doBackup, { clearTerms: false }
+                  );
+                  if (reset.backedUp?.length) backedUp.set(index, reset.generation);
+                  saved = reset;
+                } else {
+                  saved = await DeepRead.Store.comparisonData(this.session.key, fingerprint, slotFor(index, language, suffix));
+                }
+                if (signal.aborted) return;
+                const [geometry, data] = await Promise.all([
+                  adapter.pdfDocument.getPage(index + 1),
+                  adapter.pdfDocument.getPageData({ pageIndex: index })
+                ]);
+                if (signal.aborted) return;
+                const page = {
+                  index,
+                  language,
+                  fingerprint,
+                  view: geometry.view,
+                  chars: data.chars || [],
+                  saved,
+                  partial: partials?.get(index) || null,
+                  hasBackup: backedUp.has(index)
+                };
+                if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
+                this.prepareUnits(page);
+                if (!page.units.length) {
+                  originals++;
+                } else if (!restart && !page.units.some((u) => !u.translation)) {
+                  skippedPages++;
+                } else if (restart && attempt > 1 && !page.units.some((u) => !u.translation)) {
+                  // A previous try already finished this page.
+                } else {
+                  await this.translateUnits(page, signal, pageConcurrency, glossary, null, request, partials);
+                }
+                if (signal.aborted) return;
+                if (page.saved?.translations?.length) backedUp.delete(index);
+                if (this.native?.ready) this.native.accept(page);
+                visited++;
+                onProgress?.({ done: visited, total: count, pageIndex: index });
+              }, {
+                signal,
+                onRetry: (next, total) => {
+                  if (!signal.aborted) {
+                    onStatus?.(tr(
+                      `第 ${index + 1} 页未译完，正在自动重试（${next}/${total}）…`,
+                      `Page ${index + 1} incomplete; retrying automatically (${next}/${total})…`
+                    ));
+                  }
+                }
+              });
             } catch (error) {
               if (signal.aborted) return;
-              if (error?.incomplete) failures.push(index + 1);
+              if (error?.incomplete) { failures.push(index + 1); failureAttempts = Math.max(failureAttempts, Number(error.attempts) || 0); }
               else stoppedBy ||= { page: index + 1, error };
             }
           }
@@ -2606,6 +2647,7 @@
           originals,
           skippedPages,
           failedPages: failures.sort((a, b) => a - b),
+          attempts: failureAttempts,
           skipped: skippedPages + originals >= count && !restart
         };
       } catch (error) {

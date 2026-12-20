@@ -15,6 +15,8 @@ E2E.run = async function () {
   };
   await wait(() => Zotero.DeepRead?.prefPaneID);
   const D = Zotero.DeepRead;
+  // This test covers page selection, not retry timing (see autoRetry.js): shorten the pause between automatic tries.
+  D.Retry.DELAYS[0] = D.Retry.DELAYS[1] = 30;
   D.prefs.set("parser.provider", "mineru");
   D.prefs.set("cards.autoExplain", false);
   const libraryID = Zotero.Libraries.userLibraryID;

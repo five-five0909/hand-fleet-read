@@ -593,28 +593,42 @@
       renderWidget();
       let handle = null;
       try {
-        handle = await acquireBackgroundReader(entry.item, win);
-        if (itemCtrl.signal.aborted) {
-          if (state.skipRequested) state.skipped++;
-          continue;
-        }
-        const session = DeepRead.Session.forReader(handle.reader);
-        if (!session) throw new Error(tr("无法初始化阅读器会话", "Could not initialize reader session"));
-        await session.init();
-        session.comparison ||= new DeepRead.ParallelReader(session);
-        const result = await session.comparison.runBackgroundBook({
-          restart: state.restart,
+        // Opening or parsing the paper is retried automatically (3 tries in total). Pages retry themselves
+        // inside runBackgroundBook and are not retried again here. An error that reaches this level happened
+        // before the page loop reset or translated anything, so repeating `restart` is safe, and pages that
+        // are already translated are read from the cache instead of being paid for twice.
+        const result = await DeepRead.Retry.run(async (attempt) => {
+          if (attempt > 1 && handle?.temporary) {
+            closeTemporaryReader(handle.reader, win);
+            handle = null;
+          }
+          handle ||= await acquireBackgroundReader(entry.item, win);
+          if (itemCtrl.signal.aborted) return { status: "aborted" };
+          const session = DeepRead.Session.forReader(handle.reader);
+          if (!session) throw new Error(tr("无法初始化阅读器会话", "Could not initialize reader session"));
+          await session.init();
+          session.comparison ||= new DeepRead.ParallelReader(session);
+          return await session.comparison.runBackgroundBook({
+            restart: state.restart,
+            signal: itemCtrl.signal,
+            onProgress: ({ done, total }) => {
+              if (state.itemController !== itemCtrl) return;
+              state.pageDone = done;
+              state.pageTotal = total;
+              state.statusText = tr(`第 ${done}/${total} 页`, `Page ${done}/${total}`);
+              renderWidget();
+            },
+            onStatus: (text) => {
+              if (state.itemController !== itemCtrl || !text) return;
+              state.statusText = text;
+              renderWidget();
+            }
+          });
+        }, {
           signal: itemCtrl.signal,
-          onProgress: ({ done, total }) => {
+          onRetry: (next, total) => {
             if (state.itemController !== itemCtrl) return;
-            state.pageDone = done;
-            state.pageTotal = total;
-            state.statusText = tr(`第 ${done}/${total} 页`, `Page ${done}/${total}`);
-            renderWidget();
-          },
-          onStatus: (text) => {
-            if (state.itemController !== itemCtrl || !text) return;
-            state.statusText = text;
+            state.statusText = tr(`出错，正在自动重试（${next}/${total}）…`, `Failed; retrying automatically (${next}/${total})…`);
             renderWidget();
           }
         });
@@ -625,7 +639,8 @@
         if (result.status === "partial" && result.failedPages?.length) {
           state.failed.push({
             entry,
-            error: tr(`第 ${result.failedPages.join(", ")} 页未完成`, `Pages ${result.failedPages.join(", ")} incomplete`)
+            error: tr(`第 ${result.failedPages.join(", ")} 页未完成`, `Pages ${result.failedPages.join(", ")} incomplete`) +
+              DeepRead.Retry.note({ attempts: result.attempts })
           });
         } else if (result.skipped) {
           state.skipped++;
@@ -639,7 +654,7 @@
         }
       } catch (error) {
         if (!itemCtrl.signal.aborted) {
-          state.failed.push({ entry, error: DeepRead.util.formatError(error) });
+          state.failed.push({ entry, error: DeepRead.util.formatError(error) + DeepRead.Retry.note(error) });
         } else if (state.skipRequested) {
           state.skipped++;
         }
@@ -870,6 +885,7 @@
       completed: state.completed,
       skipped: state.skipped,
       failed: state.failed.length,
+      failedMessages: state.failed.map((f) => String(f.error || "")),
       currentIndex: state.currentIndex,
       pageDone: state.pageDone,
       pageTotal: state.pageTotal
