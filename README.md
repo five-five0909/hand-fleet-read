@@ -14,6 +14,10 @@ AI 擅长把一篇三十页的论文压缩成三百字结论，但真正让理�
 
 ## 效果预览
 
+**使用演示**：
+
+![hand-fleet-read 插件演示](docs/assets/demo.gif)
+
 **双栏对照与句级联动高亮**（左侧原文与右侧译文同步滚动、缩放与悬停高亮框）：
 
 ![双栏对照与句级联动高亮](docs/assets/preview-parallel-hover.png)
