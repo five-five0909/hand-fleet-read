@@ -2,7 +2,7 @@
 
 Zotero 7–10 的 PDF 双栏对照阅读插件。在原生阅读器中保留原文、页码、目录、缩放与标注，按需生成工整的译文并保存在本机，专注于安静、流畅、不被 AI 喧宾夺主的人工精读体验。
 
-> 当前版本 **1.0.0**（整合发布版）。新配置默认使用 PaddleOCR-VL，需要用户自己的 AI Studio Token；翻译还需要单独配置兼容 OpenAI 接口的大模型。解析和翻译可能产生费用。
+> 当前版本 **1.0.0**（整合发布版）。新配置默认使用 PaddleOCR-VL，需在 [百度飞桨 AI Studio（PaddleOCR）](https://aistudio.baidu.com/paddleocr/task) 注册并获取自己的 Token；翻译还需要单独配置兼容 OpenAI 接口的大模型。解析和翻译可能产生费用。
 
 ## 设计理念
 
@@ -57,7 +57,7 @@ AI 擅长把一篇三十页的论文压缩成三百字结论，但真正让理�
 
 | 解析服务 | 用途与数据流 |
 | --- | --- |
-| PaddleOCR-VL | 新配置默认项；需单独填写 AI Studio Token，模型默认 `PaddleOCR-VL-1.8`，可修改。翻译时上传所选页或全文。失败时提示错误，不自动切换。 |
+| PaddleOCR-VL | 新配置默认项；需在 [AI Studio PaddleOCR](https://aistudio.baidu.com/paddleocr/task) 注册并获取 Token，模型默认 `PaddleOCR-VL-1.8`，可修改。翻译时上传所选页或全文。失败时提示错误，不自动切换。 |
 | 内置文字层 | 在本机提取 PDF 自带文字，不上传文件；没有文字层的扫描件需要 OCR 服务。 |
 | MinerU 官方 / 自建 | 使用用户配置的服务；外部服务会收到选页或全文 PDF。 |
 | GROBID | 使用配置的 GROBID 服务地址解析。 |
@@ -138,7 +138,7 @@ API Key 和 OCR Token 以明文存于本机 Zotero 偏好设置，请注意保�
 
 - **页面还有英文**：确认选中译文或对照视图，检查「查看待译/完整译文」并点「翻译本页」。代码块本体按设计保留原文，仅翻译自然语言注释。
 - **换了模型却还是旧译文**：共享缓存会复用旧结果；请点「重新翻译…」或在设置中开启「按翻译模型和提示词分开缓存」。
-- **PaddleOCR 报错或没有 Token**：检查设置中的 Token 与模型；不希望上传 PDF 时选择「内置文字层」。
+- **PaddleOCR 报错或没有 Token**：前往 [AI Studio PaddleOCR](https://aistudio.baidu.com/paddleocr/task) 注册获取 Token 并填入设置；不希望上传 PDF 时选择「内置文字层」。
 - **从 1.18.x 升级看不到 1.0.0 更新**：因版本号重置为 `1.0.0`（低于 `1.18.7`），请手动从 [Releases](https://github.com/five-five0909/hand-fleet-read/releases/latest) 下载安装一次，后续版本恢复自动更新。
 
 更多细节见[阅读与排错](docs/READING_EXPERIENCE.md)、[排版与导出](docs/TRANSLATION_LAYOUT.md)、[开发说明](docs/DEV_NOTES.md)、[测试说明](test/README.md)和[更新日志](CHANGELOG.md)。
