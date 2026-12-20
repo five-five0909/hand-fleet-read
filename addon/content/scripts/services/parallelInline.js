@@ -615,14 +615,23 @@
   }
 
   const pattern = /⟦D+\d+⟧/gu;
+  function isCodeFragment(raw) {
+    if (!raw) return false;
+    if (/[_:=<>`{}\[\];]|->|=>|::|--|\(\)|\/[A-Za-z0-9_.-]+/u.test(raw)) return true;
+    if (/\b[\w.-]+\.(?:py|js|ts|jsx|tsx|json|yaml|yml|toml|sh|bash|sql|c|cpp|h|hpp|rs|go|java|rb|md|csv|xml|html|css|urdf|usd)\b/iu.test(raw)) return true;
+    if (raw.trim().split(/\s+/u).every(w => /^[a-z]+[A-Z][A-Za-z0-9]*$/u.test(w) || /^[A-Z_][A-Z0-9_]{1,}$/u.test(w))) return true;
+    return false;
+  }
+
   // Match copied prose against this source. Method names, citations and formula
   // identifiers can legitimately remain Latin in the middle of a Chinese sentence.
   function copiedEnglish(unit, translation) {
     if (!isHan(unit.language) || unit.verbatim) return false;
-    const clean = s => (s || "").replace(pattern, " ").replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+/giu, " ").replace(/\*/gu, "");
+    const clean = s => (s || "").replace(pattern, " ").replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+/giu, " ")
+      .replace(/`[^`\n]+`/gu, " ").replace(/\*/gu, "");
     const source = clean(unit.modelText || unit.source);
     const target = clean(translation);
-    const phrase = /[A-Za-z][A-Za-z'-]*(?:[ \t]+[A-Za-z][A-Za-z'-]*)*/gu;
+    const phrase = /[A-Za-z][A-Za-z'._:-]*(?:[ \t]+[A-Za-z][A-Za-z'._:-]*)*/gu;
     const common = /\b(?:an?|the|is|are|for|from|with|which|that|this|these|we|our|was|were|can|has|have|using|each|between|within|into|results?|methods?|training|details|figure|table|introduction|conclusions?|discussion|appendix|abstract|overview|references|loss|average|grasp|task|mean|accuracy|architecture|model|masking|input|output|robot|conditioning|frozen|trainable|view|time|role|accuracy|score|exterior|predictor|encoder|parameters|setup|algorithm|resolution|minimizes)\b/iu;
     const fold = str => str.toLowerCase().replace(/[^a-z'-]+/gu, " ").trim();
     const haystack = " " + fold(source) + " ";
@@ -634,14 +643,16 @@
           .map(title => " " + fold(title) + " ")
       : [];
     for (const match of target.matchAll(phrase)) {
+      if (isCodeFragment(match[0])) continue;
       // Official publication names are normally retained in bibliographies.
       const venue = /\b(?:Journal|Conference|Proceedings|Transactions|Symposium|Workshop|Press)\b/u.test(match[0]) &&
         match[0].split(/\s+/u).every(w => /^(?:[A-Z][\p{L}'-]*|the|of|on|in|for|and|at)$/u.test(w));
       if (venue) continue;
       const words = fold(match[0]);
-      if (!haystack.includes(" " + words + " ") || !common.test(words)) continue;
+      if (!words || !haystack.includes(" " + words + " ") || !common.test(words)) continue;
       if (quotedTitles.some(title => title.includes(" " + words + " "))) continue;
       const count = words.split(" ").length;
+      if (unit.role === "code_comment" && count <= 2 && !/^(?:the|this|that|a|an|is|are|was|were)\s+/iu.test(words)) continue;
       if ((!hasHan && (count >= 2 || words === fold(source))) || (count >= 5 && /\b(?:the|is|are|that|we|our|was|were|with|this|these|can|have|has|which)\b/iu.test(words))) return true;
     }
     return false;

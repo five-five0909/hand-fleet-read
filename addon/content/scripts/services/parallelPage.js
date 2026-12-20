@@ -151,8 +151,137 @@
     };
   }
 
+  const CODE_EXT_RE = /\b[\w.-]+\.(?:py|js|ts|jsx|tsx|json|yaml|yml|toml|sh|bash|sql|c|cpp|h|hpp|rs|go|java|rb|md|csv|xml|html|css|urdf|usd)\b/giu;
+  const CODE_KEYWORD_LINE_RE = /^(?:from\s+[\w.]+\s+import\s|import\s+[\w.*{}, ]+|(?:async\s+)?def\s+\w+\s*\(|class\s+\w+(?:[\s(:]|$)|return(?:\s|$)|(?:const|let|var)\s+\w+\s*=|function\s+\w+\s*\(|(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE)\b|(?:public|private|protected)\s+(?:static\s+)?[\w<>\[\]]+\s+\w+|#include\s*<|elif\b|except(?:\s|:)|finally\s*:|try\s*:|for\s*\(|while\s*\(|if\s*\(|switch\s*\()/u;
+  const CODE_OP_RE = /=>|->|::|==|!=|<=|>=|&&|\|\||\+=|-=|\*=|\/=|\{\s*|\}\s*;?|;\s*$/u;
+  const CODE_IGNORE_COMMENT_RE = /^(?:!\/|include\b|define\b|pragma\b|ifdef\b|ifndef\b|endif\b|noqa\b|type:\s*ignore|eslint-|pylint:|fmt:\s*off|fmt:\s*on)/iu;
+
+  function stripCodeTokens(text) {
+    return String(text || "")
+      .replace(/⟦D+\d+⟧/gu, " ")
+      .replace(/`[^`\n]+`/gu, " ")
+      .replace(/https?:\/\/\S+/giu, " ")
+      .replace(CODE_EXT_RE, " ")
+      .replace(/\s--[\w-]+/gu, " ")
+      .replace(/\b[A-Za-z_]\w*\([^)\n]{0,80}\)/gu, " ")
+      .replace(/\b[A-Za-z_]\w*\[[^\]\n]{0,48}\]/gu, " ")
+      .replace(/\b[a-z0-9]+_[a-z0-9_]+\b/gu, " ")
+      .replace(/\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w+)+\b/gu, " ")
+      .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/gu, " ");
+  }
+
+  function codeDensity(text) {
+    const raw = String(text || "").replace(/⟦D+\d+⟧/gu, " ").trim();
+    const total = raw.match(/[A-Za-z0-9_./:-]+/gu)?.length || 0;
+    if (!total) return 0;
+    const codeHits =
+      (raw.match(/`[^`\n]+`/gu) || []).length * 2 +
+      (raw.match(CODE_EXT_RE) || []).length +
+      (raw.match(/\s--[\w-]+/gu) || []).length +
+      (raw.match(/\b[A-Za-z_]\w*\([^)\n]{0,80}\)/gu) || []).length +
+      (raw.match(/\b[A-Za-z_]\w*\[[^\]\n]{0,48}\]/gu) || []).length +
+      (raw.match(/\b[a-z0-9]+_[a-z0-9_]+\b/gu) || []).length +
+      (raw.match(/\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w+)+\b/gu) || []).length +
+      (raw.match(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/gu) || []).length +
+      (raw.match(/=>|->|::|==|!=|<=|>=|&&|\|\||\+=|-=|\*=/gu) || []).length;
+    return Math.max(0, Math.min(1, codeHits / total));
+  }
+
+  function isCodeExcerpt(text, { monoRatio = 0, lines = null } = {}) {
+    const raw = String(text || "").trim();
+    if (!raw || raw.length < 8) return false;
+    const rows = (lines?.length ? lines.map((r) => String(r.text || r).trim()) : raw.split(/\r?\n/u).map((s) => s.trim()))
+      .filter(Boolean);
+    if (!rows.length) return false;
+
+    const first = rows[0], last = rows.at(-1);
+    const program = /^([a-z][\w.-]*)\s+[a-z][\w./-]*(?:\s|$)/u.exec(first)?.[1];
+    const shell = rows.length >= 2 && program && rows.every((r) => r.startsWith(program + " ")) &&
+      rows.some((r) => /\s--[\w-]+/u.test(r));
+    const commandTranscript = /^\$\s+[\w./-]+/u.test(first);
+    const pythonImport = rows.some((r) => /^(?:from\s+[\w.]+\s+import\s|import\s+\w)/u.test(r)) &&
+      rows.some((r) => /^[\w.]+\s*=|^\w+\(/u.test(r));
+    const functionCall = /^[A-Za-z_][\w.]*\(\s*["'[{]/u.test(first) && /\)\s*;?$/u.test(last);
+    if (monoRatio >= 0.65 && (shell || commandTranscript || pythonImport || functionCall)) return true;
+
+    let signals = 0;
+    const keywordRows = rows.filter((r) => CODE_KEYWORD_LINE_RE.test(r)).length;
+    const assignRows = rows.filter((r) => /^[A-Za-z_][\w.]*\s*=\s*[\w"'\[({-]/u.test(r) && !/^[A-Z]\s*=\s*\d+(?:\.\d+)?$/u.test(r)).length;
+    const callRows = rows.filter((r) => /^[A-Za-z_][\w.]*\([^()\n]{0,80}\)\s*[;{:,]?$/u.test(r)).length;
+    const jsonLike = (/^\s*\{[\s\S]*\}\s*$/u.test(raw) && /"[\w.-]+"\s*:/u.test(raw)) ||
+      rows.filter((r) => /^"[\w.-]+"\s*:\s*\S/u.test(r)).length >= 2;
+    const yamlLike = rows.length >= 3 && rows.filter((r) => /^[A-Za-z_][\w.-]*:\s*(?:\S.*)?$/u.test(r)).length >= Math.max(3, Math.ceil(rows.length * 0.65));
+    const opHits = (raw.match(/=>|->|::|==|!=|<=|>=|&&|\|\||\+=|-=|\*=/gu) || []).length;
+    const semiEndRows = rows.filter((r) => /;\s*$/u.test(r)).length;
+    const commentRows = rows.filter((r) => /^(?:#|\/\/|--)\s+/u.test(r)).length;
+    const sqlStmt = /^\s*(?:SELECT\b[\s\S]*\bFROM\b|INSERT\s+INTO\b|UPDATE\b[\s\S]*\bSET\b|DELETE\s+FROM\b|CREATE\s+TABLE\b)/iu.test(raw);
+    const hasCodeSyntax = keywordRows > 0 || assignRows > 0 || callRows > 0 || jsonLike || yamlLike || opHits > 0 || semiEndRows > 0 || shell || commandTranscript || commentRows > 0 || sqlStmt;
+
+    // Monospace blocks with any concrete syntax signal are code (prose in
+    // monospace appendices has no code syntax and stays translatable).
+    if (monoRatio >= 0.65 && hasCodeSyntax) return true;
+
+    if (shell || commandTranscript || pythonImport || functionCall || sqlStmt) signals += 2;
+    if (keywordRows >= 2 || (keywordRows >= 1 && (assignRows >= 1 || callRows >= 1 || opHits >= 1 || semiEndRows >= 1))) signals += 2;
+    else if (keywordRows >= 1) signals += 1;
+    if (jsonLike || yamlLike) signals += 2;
+    if (assignRows >= 2) signals += 2;
+    if (callRows >= 2) signals += 1;
+    if (semiEndRows >= 2) signals += 2;
+    if (opHits >= 2) signals += 1;
+    if (commentRows >= 1 && (keywordRows + assignRows + callRows + semiEndRows >= 1)) signals += 1;
+
+    // Avoid misclassifying ordinary multi-sentence academic prose that happens
+    // to mention a keyword or equation.
+    const proseSentences = (raw.match(/\b(?:we|our|this|these|the|in|for|with)\s+[a-z][a-z\s,'()-]{18,}[.!?](?:\s|$)/giu) || []).length;
+    if (monoRatio < 0.5 && proseSentences >= 2 && !jsonLike && !yamlLike && keywordRows < 2 && semiEndRows < 2) {
+      return false;
+    }
+    if (monoRatio < 0.5 && codeDensity(raw) < 0.35 && !jsonLike && !yamlLike && !shell && !commandTranscript && !pythonImport && !sqlStmt && keywordRows < 2 && semiEndRows < 2) {
+      return false;
+    }
+    return signals >= 2;
+  }
+
+  function extractCommentFromLine(lineText) {
+    const t = String(lineText || "");
+    const whole = /^\s*(?:#|\/\/|--|%)\s+(.+?)\s*$/u.exec(t);
+    if (whole) {
+      const comment = whole[1].trim();
+      if (!CODE_IGNORE_COMMENT_RE.test(comment) && /[a-z]{2,}\s+[a-z]{2,}/iu.test(comment) && !/^\w+\s*=/u.test(comment)) {
+        return { comment, markerIndex: t.search(/[#/%-]/u) };
+      }
+      return null;
+    }
+    // Trailing inline comment after whitespace (skip URLs like https:// and # in quotes).
+    let quote = "";
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < t.length) i++;
+        else if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (i > 0 && /\s/u.test(t[i - 1])) {
+        const isHash = ch === "#";
+        const isSlash = ch === "/" && t[i + 1] === "/" && t[i - 1] !== ":";
+        const isDash = ch === "-" && t[i + 1] === "-" && /\s/u.test(t[i + 2] || "");
+        if (!isHash && !isSlash && !isDash) continue;
+        const start = i + (isHash ? 1 : 2);
+        const comment = t.slice(start).trim();
+        if (!CODE_IGNORE_COMMENT_RE.test(comment) && /[a-z]{2,}\s+[a-z]{2,}/iu.test(comment) && !/^\w+\s*=/u.test(comment)) {
+          return { comment, markerIndex: i };
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
   // Academic appendices also use TeX's variable-width typewriter for prose.
-  // A complete CLI or Python example keeps its literal source and line breaks.
+  // A complete CLI, Python, JS, SQL, JSON or YAML example keeps its literal
+  // source and line breaks; only natural-language comments are translated.
   function prepareTypewriterExcerpts(sources, chars, view) {
     const font = c => /(?:^|\+)SFVT\d+$/iu.test(c.fontName || "") || DeepRead.Typography.monospace(c);
     const printed = chars.filter(font);
@@ -168,32 +297,39 @@
       if (p.paragraphType !== "text" || !box) { output.push(p); continue; }
       const lines = rows.filter(({rect}) => rect[0] >= box[0]-1 && rect[2] <= box[2]+1 &&
         rect[1] >= box[1]-1 && rect[3] <= box[3]+1);
-      if (!lines.length || normalized(lines.map(r=>r.text).join(" ")) !== normalized(p.paragraphText)) {
-        output.push(p); continue;
+      const boxChars = chars.filter((c) => c.rect && c.rect[0] >= box[0]-1 && c.rect[2] <= box[2]+1 &&
+        c.rect[1] >= box[1]-1 && c.rect[3] <= box[3]+1 && glyphText(c).trim());
+      const monoChars = boxChars.filter(font).length;
+      const monoRatio = boxChars.length ? monoChars / boxChars.length : 0;
+      const exactMono = lines.length > 0 && normalized(lines.map(r=>r.text).join(" ")) === normalized(p.paragraphText);
+      const isCode = isCodeExcerpt(p.paragraphText, { monoRatio: exactMono ? 1 : monoRatio, lines: exactMono ? lines : null });
+      if (!lines.length || (!exactMono && monoRatio < 0.65)) {
+        if (isCode) output.push({ ...p, verbatim: true, codeVerbatim: true });
+        else output.push(p);
+        continue;
+      }
+      if (!isCode) {
+        output.push({...p,typewriterBody:true});
+        continue;
       }
       const program = /^([a-z][\w.-]*)\s+[a-z][\w-]*(?:\s|$)/u.exec(lines[0].text)?.[1];
       const shell = lines.length >= 2 && program && lines.every(r=>r.text.startsWith(program+" ")) &&
         lines.some(r=>/\s--[\w-]+/u.test(r.text));
-      const python = lines.some(r=>/^(?:from\s+[\w.]+\s+import\s|import\s+\w)/u.test(r.text)) &&
-        lines.some(r=>/^[\w.]+\s*=|^\w+\(/u.test(r.text));
-      const commandTranscript = /^\$\s+[\w./-]+/u.test(lines[0].text);
-      const functionCall = /^[A-Za-z_][\w.]*\(\s*["'[{]/u.test(lines[0].text) &&
-        /\)\s*;?$/u.test(lines.at(-1).text);
-      if (!shell && !python && !commandTranscript && !functionCall) {
-        output.push({...p,typewriterBody:true});
-        continue;
-      }
       if (shell) commands.add(program);
       for (const line of lines) codeRows.add(line);
       // The unpainted code remains on the source canvas; only an actual prose
       // comment can receive its own translation frame.
       for (const [i, row] of lines.entries()) {
-        if (!/^#/u.test(row.text)) continue;
-        const at = row.text.lastIndexOf("#") + 1, comment = row.text.slice(at).trim();
-        if (!/^[a-zA-Z]+\s+[a-zA-Z]/u.test(comment) || /^\w+\s*=/u.test(comment)) continue;
-        const mark = row.run.findLastIndex(c=>glyphText(c)==="#");
-        const run = row.run.slice(mark + 1);
-        output.push({...p, paragraphType:"code_comment", paragraphText:comment, inlineGlyphs:run,
+        const hit = extractCommentFromLine(row.text);
+        if (!hit) continue;
+        const rawText = glyphStream(row.run).text;
+        const pos = rawText.indexOf(hit.comment);
+        if (pos < 0) continue;
+        const startGlyph = row.run.findIndex((_, gi) => glyphStream(row.run.slice(0, gi + 1)).text.length > pos);
+        if (startGlyph < 0) continue;
+        const run = row.run.slice(startGlyph);
+        if (!run.length) continue;
+        output.push({...p, paragraphType:"code_comment", paragraphText:hit.comment, inlineGlyphs:run,
           rects:linesOf(run), typewriterBody:true, minerUid:String(p.minerUid)+":comment:"+i, points:[],translationLayout:null});
       }
     }
@@ -1107,6 +1243,11 @@
         if (p.flushLeft) block.flushLeft = true;
         if (p.flushRight) block.flushRight = true;
         block.verbatim = !!p.verbatim || !/[\p{L}\p{N}]/u.test(block.modelText.replace(/⟦D+\d+⟧/gu,""));
+        if (p.codeVerbatim || (!block.verbatim && !block.title && !block.caption && (type === "text" || type === "text_with_equation") &&
+            isCodeExcerpt(p.paragraphText, { monoRatio: local.length ? local.filter((c) => DeepRead.Typography.monospace(c)).length / local.length : 0 }))) {
+          block.verbatim = true;
+          block.codeVerbatim = true;
+        }
         block.context = p.context;
         block.hint = p.hint;
         if (p.panelCaption) block.panelCaption = true;
@@ -1538,6 +1679,12 @@
         u.bridge = cached.bridge;
         continue;
       }
+      if ((cached.codeVerbatim || cached.retainedOriginal) && typeof cached.text === "string") {
+        u.translation = cached.text;
+        if (cached.codeVerbatim) u.codeVerbatim = true;
+        if (cached.retainedOriginal) u.retainedOriginal = true;
+        continue;
+      }
       if ((cached.contract === wantContract || matchedByCore) &&
           (cached.bridge?.kind === "owner" || cached.bridge?.kind === "suffix" || cached.bridge?.kind === "prefix" || cached.bridge?.kind === "split")) {
         u.bridge = cached.bridge;
@@ -1573,6 +1720,8 @@
     return units.filter((u) => u.translation).map((u) => ({ identity: identity(u), contract: contract(u), text: u.translation,
       ...(u.termBase ? {replaces:u.termBase} : {}),
       ...(u.bridge ? {bridge:u.bridge} : {}),
+      ...(u.codeVerbatim ? {codeVerbatim:true} : {}),
+      ...(u.retainedOriginal ? {retainedOriginal:true} : {}),
       ...(u.manual ? {manual:true,revisions:u.revisions} : {}) }));
   }
 
@@ -1623,8 +1772,16 @@
     }
   }
 
+  function isCodeTolerantUnit(unit) {
+    if (!unit) return false;
+    if (unit.role === "code_comment" || unit.codeVerbatim) return true;
+    const codeTokens = (unit.tokens || []).filter((t) => t.kind === "code").length;
+    if (codeTokens >= 2) return true;
+    return codeDensity(unit.bridge?.ownedText || unit.modelText || unit.source || "") >= 0.45;
+  }
+
   function coversProse(unit, text) {
-    if (unit.bridge?.kind === "absorbed") return true;
+    if (unit.bridge?.kind === "absorbed" || unit.codeVerbatim || unit.retainedOriginal) return true;
     if (
       !/^zh(?:-|$)/iu.test(unit.language || "") ||
       unit.title ||
@@ -1635,9 +1792,10 @@
         ))
     )
       return true;
-    // Detect a paragraph returned as a short abstract. Test only unlocked
-    // prose, since a long formula or bibliography entry may remain verbatim.
-    const prose = (unit.bridge?.ownedText || unit.modelText || unit.source || "").replace(/⟦D+\d+⟧/gu, " ");
+    // Detect a paragraph returned as a short abstract. Exclude protected
+    // tokens and code-like identifiers so technical prose is never penalized
+    // for keeping API names, flags, paths or snippets intact.
+    const prose = stripCodeTokens(unit.bridge?.ownedText || unit.modelText || unit.source || "");
     const words = prose.match(/\b[A-Za-z][A-Za-z'-]+\b/gu)?.length || 0;
     if (words < 24) return true;
     const output = text.replace(/⟦D+\d+⟧/gu, " ");
@@ -1647,19 +1805,26 @@
   }
 
   function translationIssue(unit, text = unit.translation) {
-    if (unit.bridge?.kind === "absorbed") return text?.trim() ? "" : "empty";
+    if (unit.bridge?.kind === "absorbed" || unit.codeVerbatim || unit.retainedOriginal) return text?.trim() ? "" : "empty";
     return DeepRead.ParallelInline.issue(unit, text) || (coversProse(unit, text) ? "" : "coverage");
   }
 
   async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, preview=false, limits }) {
     setContext(units,context);
+    const localVerbatim = [];
     const copies = new Map(), pending = [];
     for (const u of units) {
       if (u.translation) continue;
+      if (u.codeVerbatim) {
+        u.translation = u.modelText || u.source;
+        localVerbatim.push(u);
+        continue;
+      }
       const key = JSON.stringify([u.source,u.role,u.marker,contract(u),context?.get(normalized(u.source))]);
       if (!copies.has(key)) { copies.set(key, []); pending.push(u); }
       copies.get(key).push(u);
     }
+    if (localVerbatim.length && onProgress) await onProgress(localVerbatim);
     const matches = new Map([...copies.values()].map(group => [group[0],group]));
     const batches = [];
     let batch = [], cost = 0;
@@ -1743,7 +1908,21 @@
           const remaining = await attempt(missing,true);
           for (const u of remaining) {
             const recovered = await recoverParts(u);
-            if (!recovered) { incomplete++; continue; }
+            if (!recovered) {
+              if (isCodeTolerantUnit(u)) {
+                const kept = u.modelText || u.source;
+                DeepRead.log?.("Retaining original code/comment text after validation failure", kept.slice(0, 80));
+                for (const copy of matches.get(u)) {
+                  copy.retainedOriginal = true;
+                  accepted.set(copy, kept);
+                  if (onProgress) copy.translation = kept;
+                }
+                if (onProgress) await onProgress(matches.get(u));
+                continue;
+              }
+              incomplete++;
+              continue;
+            }
             for (const copy of matches.get(u)) {
               accepted.set(copy,recovered);
               if (onProgress) copy.translation=recovered;
@@ -2117,5 +2296,5 @@
     stitch: stitchSeam
   };
   DeepRead.ParallelBridge = ParallelBridge;
-  DeepRead.ParallelPage = { fromPermille, restoreRunningTitle, plan, hydrate, records, translate, translationIssue, interruptedContext, setContext, bridge: ParallelBridge };
+  DeepRead.ParallelPage = { fromPermille, restoreRunningTitle, plan, hydrate, records, translate, translationIssue, interruptedContext, setContext, bridge: ParallelBridge, isCodeExcerpt, codeDensity, stripCodeTokens, extractCommentFromLine };
 })();

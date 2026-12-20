@@ -2135,6 +2135,7 @@
         if (!u.translation) continue;
         // A fully protected native unit (for example a file tree) already
         // has its exact source spelling, alignment and connectors on canvas.
+        if (u.codeVerbatim || u.retainedOriginal) continue;
         if (u.matched && u.verbatim && u.translation === u.modelText &&
             u.tokens.every(t => (t.display ?? t.source) === t.source)) continue;
         if (u.matched && u.rects.length && u.rects.every(rect => DeepRead.ParallelInk.flatSource(rect,page,pixels))) continue;

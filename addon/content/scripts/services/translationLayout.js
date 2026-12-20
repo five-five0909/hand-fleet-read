@@ -185,8 +185,14 @@
         received.set(id, "");
         continue;
       }
-      const text = row.translation.replace(/⟦\s*(D+)\s*([0-9０-９]+)\s*⟧/gu,
-        (_token, prefix, number) => `⟦${prefix}${number.normalize("NFKC")}⟧`);
+      const text = row.translation
+        .replace(/⟦\s*(D+)\s*([0-9０-９]+)\s*⟧/gu,
+          (_token, prefix, number) => `⟦${prefix}${number.normalize("NFKC")}⟧`)
+        // Heal accidental single-token wrappers emitted by models around code/math slots
+        // without masking genuinely mixed expressions like "$x + ⟦D0⟧$".
+        .replace(/`\s*(⟦D+\d+⟧)\s*`/gu, "$1")
+        .replace(/(?<!\$)\$\s*(⟦D+\d+⟧)\s*\$(?!\$)/gu, "$1")
+        .replace(/\\\(\s*(⟦D+\d+⟧)\s*\\\)/gu, "$1");
       received.set(id, trimTranslation(text, expected.get(id)));
     }
     return items.flatMap(({ id }) => received.get(id) ? [{ id, translation: received.get(id) }] : []);
