@@ -88,6 +88,30 @@
 }
 .deepread-cache-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 #deepread-cache-action-status { margin: 0 0 0 4px; }
+.deepread-health-panel {
+  margin: 6px 0 4px; padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 3%, transparent);
+  font-size: 0.92em; line-height: 1.5;
+}
+.deepread-health-row { display: flex; align-items: baseline; gap: 6px; margin: 2px 0; }
+.deepread-health-row[data-status="ok"] .deepread-health-icon { color: #1a7f37; }
+.deepread-health-row[data-status="warn"] .deepread-health-icon { color: #9a6700; }
+.deepread-health-row[data-status="error"] .deepread-health-icon { color: #cf222e; }
+.deepread-health-row[data-status="info"] .deepread-health-icon { color: #0969da; }
+.deepread-health-repair { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 8px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+.deepread-papers-details { margin-top: 6px; }
+.deepread-papers-details > summary { cursor: pointer; font-weight: 500; padding: 3px 0; }
+.deepread-papers-list { max-height: 240px; overflow: auto; margin-top: 4px; border: 1px solid color-mix(in srgb, currentColor 14%, transparent); border-radius: 6px; }
+.deepread-paper-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; font-size: 0.92em; }
+.deepread-paper-row + .deepread-paper-row { border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent); }
+.deepread-paper-meta { flex: 1 1 auto; min-width: 0; }
+.deepread-paper-title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.deepread-paper-sub { color: GrayText; font-size: 0.88em; }
+.deepread-paper-actions { flex: 0 0 auto; display: flex; gap: 4px; }
+.deepread-paper-actions button { padding: 2px 7px; font: inherit; font-size: 0.88em; }
+.deepread-sync-fields { margin: 4px 0; }
 .deepread-cards { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 8px; }
 .deepread-card {
   box-sizing: border-box;

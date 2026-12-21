@@ -106,6 +106,20 @@
       else delete this.status.dataset.tone;
     }
 
+    emitStage(page, step, detail = "", extra = {}) {
+      const total = this.count || 0;
+      const prefix = page && Number.isInteger(page.index)
+        ? (total ? tr(`第 ${page.index + 1}/${total} 页`, `Page ${page.index + 1}/${total}`) : tr(`第 ${page.index + 1} 页`, `Page ${page.index + 1}`))
+        : "";
+      const text = [prefix, detail].filter(Boolean).join(" · ");
+      const event = { pageIndex: page?.index, totalPages: total, step, detail, text, at: Date.now(), ...extra };
+      this.stageLog ??= [];
+      this.stageLog.push(event);
+      if (this.stageLog.length > 40) this.stageLog.shift();
+      if (text && this.status) this.status.textContent = text;
+      this._onStage?.(event);
+    }
+
     // The ticked models and the reasoning level of the one in use.
     fillModelPicks() {
       if (!this.modelPick) return;
@@ -1367,6 +1381,15 @@
 
     async translatePageText(page, signal, concurrency, glossary, selection, request, partials = null) {
       if (!page.units.some((u) => !u.translation) && !glossary?.length) return;
+      const totalUnits = page.units.length;
+      const cachedUnits = page.units.filter((u) => u.translation).length;
+      const pendingUnits = totalUnits - cachedUnits;
+      const pageStartedAt = Date.now();
+      this.emitStage(
+        page,
+        "prepare",
+        tr(`命中缓存 ${cachedUnits}/${totalUnits} 段，待译 ${pendingUnits} 段`, `Cache hit ${cachedUnits}/${totalUnits} · pending ${pendingUnits}`)
+      );
       if (this.count > 1) {
         const pdf = this.session.pdfAdapter().pdfDocument;
         const neighbours = [page.index - 1, page.index + 1].filter(
@@ -1406,6 +1429,7 @@
       // Join and translate broken cross-page / cross-column sentences once,
       // absorbing short stubs into the dominant page with a faint gray pointer.
       if (page.units.some((u) => !u.translation)) {
+        this.emitStage(page, "bridge", tr("检查跨页/跨栏断句…", "Checking cross-page/column seams…"));
         await this.stitchPageSeams(page, signal, request, selection, partials);
         if (signal.aborted) return;
       }
@@ -1452,6 +1476,7 @@
         }
         throw new Error(DeepRead.t("error.noLLM"));
       }
+      const modelName = DeepRead.prefs.llmConfig().model || "LLM";
       await PLAN.translate(work, {
         limits: batchLimits(),
         language: page.language,
@@ -1459,6 +1484,22 @@
         context,
         concurrency,
         request,
+        onStage: (ev) => {
+          if (ev.step === "code-skip") {
+            this.emitStage(page, "code-skip", tr(`识别代码块 ${ev.count} 处，原样保留`, `Kept ${ev.count} code block(s) verbatim`));
+          } else if (ev.step === "batch") {
+            this.emitStage(page, "batch", tr(`批次 ${ev.index}/${ev.total}（${ev.units} 段 · ${modelName}）`, `Batch ${ev.index}/${ev.total} (${ev.units} units · ${modelName})`));
+          } else if (ev.step === "repair") {
+            this.emitStage(page, "repair", tr(`校验修复 ${ev.count} 段…`, `Repairing ${ev.count} unit(s)…`));
+          } else if (ev.step === "retain") {
+            this.emitStage(page, "retain", tr(`代码/注释 ${ev.count} 处静默保留原文`, `Retained ${ev.count} code/comment unit(s)`));
+          } else if (ev.step === "done") {
+            const sec = ((Date.now() - pageStartedAt) / 1000).toFixed(1);
+            const parts = [tr(`新译 ${ev.translated}`, `new ${ev.translated}`), tr(`缓存 ${cachedUnits}`, `cached ${cachedUnits}`)];
+            if (ev.codeSkipped || ev.retained) parts.push(tr(`代码保留 ${ev.codeSkipped + ev.retained}`, `code kept ${ev.codeSkipped + ev.retained}`));
+            this.emitStage(page, "done", tr(`完成（${parts.join(" · ")} · ${sec}s）`, `Done (${parts.join(" · ")} · ${sec}s)`));
+          }
+        },
         onProgress: (changed) => {
           const accepted = changed.map((u) => {
             const entry = originals.get(u);
@@ -2475,6 +2516,10 @@
       const signal = controller.signal;
       this.book = controller;
       const prevStatus = this.status;
+      const prevOnStage = this._onStage;
+      this._onStage = (ev) => {
+        if (ev?.text) onStatus?.(ev.text);
+      };
       const sink = {
         _text: "",
         get textContent() { return this._text; },
@@ -2657,6 +2702,7 @@
         throw error;
       } finally {
         if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+        this._onStage = prevOnStage;
         if (!hadLiveUI) this.status = prevStatus;
         if (this.book === controller) this.book = null;
       }

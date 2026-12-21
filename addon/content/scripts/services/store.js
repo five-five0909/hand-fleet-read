@@ -327,22 +327,182 @@ DeepRead.Store = {
   },
 
   async cacheStats() {
-    if (!this.db) return { papers: 0, translatedPages: 0, parseEntries: 0, backups: 0, bytes: 0 };
+    const empty = {
+      papers: 0, translatedPages: 0, parseEntries: 0, backups: 0, bytes: 0, totalRows: 0,
+      byKind: { pages: 0, parses: 0, rangeParses: 0, backups: 0, terms: 0, figures: 0, other: 0 }
+    };
+    if (!this.db) return empty;
     // Zotero's queryAsync only returns rows when "SELECT" is followed by a space (not a newline), so keep the first column on that line.
     const rows = await this.db.queryAsync(`SELECT COUNT(DISTINCT COALESCE(NULLIF(fingerprint, ''), attachment_key)) AS papers,
+        COUNT(*) AS totalRows,
         SUM(CASE WHEN slot LIKE ? THEN 1 ELSE 0 END) AS translatedPages,
-        SUM(CASE WHEN slot LIKE ? OR slot LIKE ? THEN 1 ELSE 0 END) AS parseEntries,
+        SUM(CASE WHEN slot LIKE ? THEN 1 ELSE 0 END) AS fullParses,
+        SUM(CASE WHEN slot LIKE ? THEN 1 ELSE 0 END) AS rangeParses,
         SUM(CASE WHEN slot LIKE ? THEN 1 ELSE 0 END) AS backups,
+        SUM(CASE WHEN slot LIKE ? THEN 1 ELSE 0 END) AS terms,
+        SUM(CASE WHEN slot LIKE ? THEN 1 ELSE 0 END) AS figures,
         COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS bytes
       FROM comparison_cache
-    `, ["page:%", "parse:%", "range-parse:%", "backup:%"]);
+    `, ["page:%", "parse:%", "range-parse:%", "backup:%", "terms:%", "figure-labels:%"]);
     const r = (rows && rows[0]) || {};
+    const totalRows = Number(r.totalRows) || 0;
+    const pages = Number(r.translatedPages) || 0;
+    const parses = Number(r.fullParses) || 0;
+    const rangeParses = Number(r.rangeParses) || 0;
+    const backups = Number(r.backups) || 0;
+    const terms = Number(r.terms) || 0;
+    const figures = Number(r.figures) || 0;
+    const other = Math.max(0, totalRows - pages - parses - rangeParses - backups - terms - figures);
     return {
       papers: Number(r.papers) || 0,
-      translatedPages: Number(r.translatedPages) || 0,
-      parseEntries: Number(r.parseEntries) || 0,
-      backups: Number(r.backups) || 0,
+      translatedPages: pages,
+      parseEntries: parses + rangeParses,
+      backups,
       bytes: Number(r.bytes) || 0,
+      totalRows,
+      byKind: { pages, parses, rangeParses, backups, terms, figures, other },
+    };
+  },
+
+  async _resolveAttachmentMeta(attachmentKey) {
+    const m = /^(\d+)_([A-Za-z0-9]+)$/.exec(String(attachmentKey || ""));
+    if (!m) return { title: attachmentKey, deleted: false };
+    try {
+      if (typeof Zotero !== "undefined" && Zotero.Items?.getByLibraryAndKeyAsync) {
+        const item = await Zotero.Items.getByLibraryAndKeyAsync(Number(m[1]), m[2]);
+        if (!item || item.deleted) return { title: attachmentKey, deleted: true };
+        let title = "";
+        if (item.parentItemID) {
+          const parent = Zotero.Items.get?.(item.parentItemID);
+          if (parent?.getField) title = String(parent.getField("title") || "").trim();
+        }
+        if (!title) title = String(item.attachmentFilename || item.getField?.("title") || attachmentKey).replace(/\.pdf$/iu, "");
+        return { title, deleted: false };
+      }
+    } catch {}
+    return { title: attachmentKey, deleted: false };
+  },
+
+  async listCachedPapers() {
+    if (!this.db) return [];
+    const rows = await this.db.queryAsync(
+      "SELECT attachment_key, slot, fingerprint, payload, LENGTH(CAST(payload AS BLOB)) AS byteLen, updated_at FROM comparison_cache ORDER BY updated_at DESC"
+    );
+    const map = new Map();
+    for (const row of rows || []) {
+      const k = String(row.attachment_key || "");
+      let entry = map.get(k);
+      if (!entry) {
+        entry = {
+          attachmentKey: k,
+          fingerprint: "",
+          primaryFingerprint: "",
+          title: k,
+          deleted: false,
+          pages: 0,
+          parseCount: 0,
+          rangeParseCount: 0,
+          backupCount: 0,
+          figureCount: 0,
+          manualCount: 0,
+          retainedCount: 0,
+          bytes: 0,
+          updatedAt: 0,
+        };
+        map.set(k, entry);
+      }
+      const fp = String(row.fingerprint || "");
+      if (fp && !entry.fingerprint) {
+        entry.fingerprint = fp;
+        entry.primaryFingerprint = this._primaryFingerprint(fp) || fp;
+      }
+      entry.bytes += Number(row.byteLen) || 0;
+      entry.updatedAt = Math.max(entry.updatedAt, Number(row.updated_at) || 0);
+      const slot = String(row.slot || "");
+      if (slot.startsWith("page:")) {
+        entry.pages++;
+        const data = this._parseJSON(row.payload, slot);
+        const list = Array.isArray(data) ? data : (Array.isArray(data?.translations) ? data.translations : []);
+        for (const rec of list) {
+          if (rec?.manual) entry.manualCount++;
+          if (rec?.retainedOriginal) entry.retainedCount++;
+        }
+      } else if (slot.startsWith("parse:")) entry.parseCount++;
+      else if (slot.startsWith("range-parse:")) entry.rangeParseCount++;
+      else if (slot.startsWith("backup:")) entry.backupCount++;
+      else if (slot.startsWith("figure-labels:")) entry.figureCount++;
+    }
+    const list = [...map.values()];
+    for (const entry of list) {
+      const meta = await this._resolveAttachmentMeta(entry.attachmentKey);
+      entry.title = meta.title;
+      entry.deleted = meta.deleted;
+    }
+    return list.sort((a, b) => b.updatedAt - a.updatedAt);
+  },
+
+  async deletePaperCache(attachmentKey, { keepParse = false } = {}) {
+    if (!this.db || !attachmentKey) return { removedRows: 0 };
+    const where = keepParse
+      ? "attachment_key=? AND (slot LIKE ? OR slot LIKE ? OR slot LIKE ?)"
+      : "attachment_key=?";
+    const params = keepParse
+      ? [attachmentKey, "page:%", "backup:%", "terms:%"]
+      : [attachmentKey];
+    const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache WHERE ${where}`, params)) || 0;
+    await this.db.queryAsync(`DELETE FROM comparison_cache WHERE ${where}`, params);
+    if (!keepParse) {
+      await this.db.queryAsync("DELETE FROM papers WHERE attachment_key=?", [attachmentKey]);
+      await this.db.queryAsync("DELETE FROM chats WHERE attachment_key=?", [attachmentKey]);
+    }
+    if (removedRows > 0) DeepRead.prefs?.set?.("cache.revision", String(Date.now()));
+    return { removedRows };
+  },
+
+  /**
+   * Smart segment-level merge for two page translation payloads.
+   * Rules: manual reviewed edits always beat automated translations; otherwise
+   * the newer updated_at wins per segment identity.
+   */
+  mergePagePayloads(localData, remoteData, localUpdatedAt = 0, remoteUpdatedAt = 0) {
+    const asList = (d) => (Array.isArray(d) ? d : (Array.isArray(d?.translations) ? d.translations : []));
+    const localList = asList(localData);
+    const remoteList = asList(remoteData);
+    const localMap = new Map(localList.filter((r) => r?.identity).map((r) => [r.identity, r]));
+    const remoteMap = new Map(remoteList.filter((r) => r?.identity).map((r) => [r.identity, r]));
+    const merged = new Map();
+    let changed = false;
+    let conflictsKeptManual = 0;
+    const allIds = new Set([...localMap.keys(), ...remoteMap.keys()]);
+    for (const id of allIds) {
+      const l = localMap.get(id);
+      const r = remoteMap.get(id);
+      if (l && !r) { merged.set(id, l); continue; }
+      if (!l && r) { merged.set(id, r); changed = true; continue; }
+      const lStr = JSON.stringify(l);
+      const rStr = JSON.stringify(r);
+      if (lStr === rStr) { merged.set(id, l); continue; }
+      if (l.manual && !r.manual) {
+        merged.set(id, l);
+        conflictsKeptManual++;
+      } else if (!l.manual && r.manual) {
+        merged.set(id, r);
+        changed = true;
+      } else if (Number(remoteUpdatedAt) > Number(localUpdatedAt)) {
+        merged.set(id, r);
+        changed = true;
+      } else {
+        merged.set(id, l);
+      }
+    }
+    const list = [...merged.values()];
+    const gen = Number(remoteUpdatedAt) > Number(localUpdatedAt)
+      ? (remoteData?.generation || localData?.generation)
+      : (localData?.generation || remoteData?.generation);
+    return {
+      value: gen ? { generation: gen, translations: list } : list,
+      changed,
+      conflictsKeptManual,
     };
   },
 
@@ -352,18 +512,8 @@ DeepRead.Store = {
     const orphans = [];
     for (const row of keyRows || []) {
       const k = String(row.attachment_key || "");
-      const m = /^(\d+)_([A-Za-z0-9]+)$/.exec(k);
-      if (!m) continue;
-      let exists = true;
-      try {
-        if (typeof Zotero !== "undefined" && Zotero.Items?.getByLibraryAndKeyAsync) {
-          const item = await Zotero.Items.getByLibraryAndKeyAsync(Number(m[1]), m[2]);
-          exists = !!(item && !item.deleted);
-        }
-      } catch (e) {
-        exists = true;
-      }
-      if (!exists) orphans.push(k);
+      const meta = await this._resolveAttachmentMeta(k);
+      if (meta.deleted) orphans.push(k);
     }
     let removedRows = 0;
     if (orphans.length) {
@@ -396,73 +546,313 @@ DeepRead.Store = {
     return { removedRows };
   },
 
-  async exportCacheSnapshot() {
+  async exportCacheSnapshot({ attachmentKey = null } = {}) {
     if (!this.db) throw new Error("Database not initialized");
-    const rows = await this.db.queryAsync(
-      "SELECT attachment_key, slot, fingerprint, payload FROM comparison_cache WHERE slot NOT LIKE ? AND slot NOT LIKE ?",
-      ["backup:%", "mineru-download:%"]
-    );
-    const glossary = DeepRead.prefs?.json?.("translation.glossary", []) || [];
+    const sql = attachmentKey
+      ? "SELECT attachment_key, slot, fingerprint, payload, updated_at FROM comparison_cache WHERE attachment_key=? AND slot NOT LIKE ? AND slot NOT LIKE ?"
+      : "SELECT attachment_key, slot, fingerprint, payload, updated_at FROM comparison_cache WHERE slot NOT LIKE ? AND slot NOT LIKE ?";
+    const params = attachmentKey
+      ? [attachmentKey, "backup:%", "mineru-download:%"]
+      : ["backup:%", "mineru-download:%"];
+    const rows = await this.db.queryAsync(sql, params);
+    const glossary = attachmentKey ? [] : (DeepRead.prefs?.json?.("translation.glossary", []) || []);
     return {
-      format: "hand-fleet-read-cache-v1",
+      format: "hand-fleet-read-cache-v2",
+      schemaVersion: this.SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
       rows: (rows || []).map((r) => ({
         attachment_key: r.attachment_key,
         slot: r.slot,
         fingerprint: r.fingerprint,
         payload: r.payload,
+        updated_at: Number(r.updated_at) || 0,
       })),
       glossary: Array.isArray(glossary) ? glossary : [],
     };
   },
 
+  async exportPaperSnapshot(attachmentKey) {
+    return this.exportCacheSnapshot({ attachmentKey });
+  },
+
   async importCacheSnapshot(snapshot) {
     if (!this.db) throw new Error("Database not initialized");
-    if (!snapshot || snapshot.format !== "hand-fleet-read-cache-v1" || !Array.isArray(snapshot.rows)) {
+    const okFormat = snapshot && (snapshot.format === "hand-fleet-read-cache-v1" || snapshot.format === "hand-fleet-read-cache-v2");
+    if (!okFormat || !Array.isArray(snapshot.rows)) {
       throw new Error(DeepRead.bilingual("缓存文件格式不受支持。", "Unsupported cache file format."));
     }
     let importedRows = 0;
+    let mergedRows = 0;
     let skippedRows = 0;
+    let conflictsKeptManual = 0;
     await this.db.executeTransaction(async () => {
       for (const r of snapshot.rows) {
         if (!r || typeof r.attachment_key !== "string" || typeof r.slot !== "string" ||
-            typeof r.fingerprint !== "string" || typeof r.payload !== "string" ||
-            this._parseJSON(r.payload, "import:" + r.slot) === null) {
+            typeof r.fingerprint !== "string" || typeof r.payload !== "string") {
           skippedRows++;
           continue;
         }
-        const exists = await this.db.valueQueryAsync(
-          "SELECT 1 FROM comparison_cache WHERE attachment_key=? AND slot=? LIMIT 1",
+        const remoteParsed = this._parseJSON(r.payload, "import:" + r.slot);
+        if (remoteParsed === null) {
+          skippedRows++;
+          continue;
+        }
+        const remoteUpdatedAt = Number(r.updated_at) || Math.floor(Date.now() / 1000);
+        const existingRows = await this.db.queryAsync(
+          "SELECT payload, updated_at FROM comparison_cache WHERE attachment_key=? AND slot=? LIMIT 1",
           [r.attachment_key, r.slot]
         );
-        if (exists) {
-          skippedRows++;
+        const existing = existingRows?.[0];
+        if (!existing) {
+          await this.db.queryAsync(
+            "INSERT INTO comparison_cache (attachment_key, slot, fingerprint, payload, updated_at) VALUES (?, ?, ?, ?, ?)",
+            [r.attachment_key, r.slot, r.fingerprint, r.payload, remoteUpdatedAt]
+          );
+          importedRows++;
           continue;
         }
-        await this.db.queryAsync(
-          "INSERT OR IGNORE INTO comparison_cache (attachment_key, slot, fingerprint, payload, updated_at) VALUES (?, ?, ?, ?, strftime('%s', 'now'))",
-          [r.attachment_key, r.slot, r.fingerprint, r.payload]
-        );
-        importedRows++;
+        const localUpdatedAt = Number(existing.updated_at) || 0;
+        if (r.slot.startsWith("page:")) {
+          const localParsed = this._parseJSON(existing.payload, "local:" + r.slot);
+          const merged = this.mergePagePayloads(localParsed, remoteParsed, localUpdatedAt, remoteUpdatedAt);
+          conflictsKeptManual += merged.conflictsKeptManual;
+          if (merged.changed) {
+            await this.db.queryAsync(
+              "UPDATE comparison_cache SET fingerprint=?, payload=?, updated_at=? WHERE attachment_key=? AND slot=?",
+              [r.fingerprint, JSON.stringify(merged.value), Math.max(localUpdatedAt, remoteUpdatedAt), r.attachment_key, r.slot]
+            );
+            mergedRows++;
+          } else {
+            skippedRows++;
+          }
+        } else if (remoteUpdatedAt > localUpdatedAt && existing.payload !== r.payload) {
+          await this.db.queryAsync(
+            "UPDATE comparison_cache SET fingerprint=?, payload=?, updated_at=? WHERE attachment_key=? AND slot=?",
+            [r.fingerprint, r.payload, remoteUpdatedAt, r.attachment_key, r.slot]
+          );
+          mergedRows++;
+        } else {
+          skippedRows++;
+        }
       }
     });
+    let glossaryAdded = 0;
     if (Array.isArray(snapshot.glossary) && snapshot.glossary.length && DeepRead.prefs?.json) {
       const current = DeepRead.prefs.json("translation.glossary", []);
       const existing = Array.isArray(current) ? current.slice() : [];
       const seen = new Set(existing.map((e) => `${e.language || ""}\n${(e.source || "").toLowerCase()}`));
-      let added = false;
       for (const entry of snapshot.glossary) {
         if (!entry?.source || !entry?.target) continue;
         const key = `${entry.language || ""}\n${String(entry.source).toLowerCase()}`;
         if (seen.has(key)) continue;
         seen.add(key);
         existing.push(entry);
-        added = true;
+        glossaryAdded++;
       }
-      if (added) DeepRead.prefs.set("translation.glossary", JSON.stringify(existing));
+      if (glossaryAdded > 0) DeepRead.prefs.set("translation.glossary", JSON.stringify(existing));
     }
-    if (importedRows > 0) DeepRead.prefs?.set?.("cache.revision", String(Date.now()));
-    return { importedRows, skippedRows };
+    if (importedRows > 0 || mergedRows > 0) DeepRead.prefs?.set?.("cache.revision", String(Date.now()));
+    return { importedRows, mergedRows, skippedRows, conflictsKeptManual, glossaryAdded };
+  },
+
+  /**
+   * Run a granular 6-step database integrity and health inspection.
+   * Emits real-time step updates via onStep({ step, totalSteps, id, label, status, detail, count, progress, total }).
+   */
+  async inspectDatabase({ onStep } = {}) {
+    if (!this.db) throw new Error("Database not initialized");
+    const tr = (zh, en) => DeepRead.bilingual(zh, en);
+    const totalSteps = 6;
+    const steps = [];
+    const emit = (entry) => {
+      steps.push(entry);
+      onStep?.(entry);
+    };
+
+    // Step 1: SQLite schema & PRAGMA quick_check
+    const schemaVer = Number(await this.db.valueQueryAsync("SELECT version FROM version WHERE schema='deepread'")) || 0;
+    let quickCheck = "ok";
+    try {
+      const res = await this.db.valueQueryAsync("PRAGMA quick_check");
+      quickCheck = String(res || "ok");
+    } catch (e) {
+      quickCheck = "error: " + String(e?.message || e);
+    }
+    const schemaOk = quickCheck.toLowerCase() === "ok" && schemaVer === this.SCHEMA_VERSION;
+    emit({
+      step: 1, totalSteps, id: "schema",
+      label: tr("SQLite 结构与版本", "SQLite structure & schema"),
+      status: schemaOk ? "ok" : "warn",
+      count: schemaOk ? 0 : 1,
+      detail: schemaOk
+        ? tr(`结构正常（schema v${schemaVer}）`, `Healthy (schema v${schemaVer})`)
+        : tr(`检查结果：${quickCheck}（schema v${schemaVer}，期望 v${this.SCHEMA_VERSION}）`, `Check: ${quickCheck} (schema v${schemaVer}, expected v${this.SCHEMA_VERSION})`)
+    });
+
+    // Load all rows once for steps 2-6.
+    const rows = (await this.db.queryAsync(
+      "SELECT attachment_key, slot, fingerprint, payload, LENGTH(CAST(payload AS BLOB)) AS byteLen, updated_at FROM comparison_cache"
+    )) || [];
+
+    // Step 2: JSON payload integrity
+    const corruptRows = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (typeof r.payload !== "string" || !r.payload.length) {
+        corruptRows.push({ attachmentKey: r.attachment_key, slot: r.slot, reason: "empty" });
+      } else {
+        try { JSON.parse(r.payload); } catch (e) {
+          corruptRows.push({ attachmentKey: r.attachment_key, slot: r.slot, reason: String(e?.message || "invalid JSON") });
+        }
+      }
+    }
+    emit({
+      step: 2, totalSteps, id: "json",
+      label: tr("JSON 载荷完整性", "JSON payload integrity"),
+      status: corruptRows.length ? "error" : "ok",
+      count: corruptRows.length,
+      detail: corruptRows.length
+        ? tr(`发现 ${corruptRows.length}/${rows.length} 条损坏 JSON 记录`, `${corruptRows.length}/${rows.length} corrupt JSON row(s)`)
+        : tr(`已校验 ${rows.length} 条记录，全部可正常解析`, `All ${rows.length} rows parse cleanly`)
+    });
+
+    // Step 3: Fingerprint consistency
+    const brokenFingerprints = [];
+    for (const r of rows) {
+      if (!r.fingerprint || typeof r.fingerprint !== "string" || !r.fingerprint.trim()) {
+        brokenFingerprints.push({ attachmentKey: r.attachment_key, slot: r.slot });
+      }
+    }
+    emit({
+      step: 3, totalSteps, id: "fingerprint",
+      label: tr("PDF 指纹完整性", "PDF fingerprint integrity"),
+      status: brokenFingerprints.length ? "warn" : "ok",
+      count: brokenFingerprints.length,
+      detail: brokenFingerprints.length
+        ? tr(`发现 ${brokenFingerprints.length} 条缺少指纹的记录`, `${brokenFingerprints.length} row(s) missing fingerprint`)
+        : tr("所有记录均具备有效 PDF 指纹", "All rows have valid PDF fingerprints")
+    });
+
+    // Step 4: Orphan attachments
+    const uniqueKeys = [...new Set(rows.map((r) => String(r.attachment_key || "")))];
+    const orphanKeys = [];
+    let orphanRows = 0, orphanBytes = 0;
+    for (const k of uniqueKeys) {
+      const meta = await this._resolveAttachmentMeta(k);
+      if (meta.deleted) {
+        orphanKeys.push(k);
+        for (const r of rows) {
+          if (r.attachment_key === k) { orphanRows++; orphanBytes += Number(r.byteLen) || 0; }
+        }
+      }
+    }
+    emit({
+      step: 4, totalSteps, id: "orphans",
+      label: tr("孤儿附件关联", "Orphan attachment links"),
+      status: orphanKeys.length ? "warn" : "ok",
+      count: orphanRows,
+      detail: orphanKeys.length
+        ? tr(`${orphanKeys.length} 篇已删文献（${orphanRows} 条记录，约 ${Math.round(orphanBytes / 1024)} KB）`,
+             `${orphanKeys.length} deleted item(s) (${orphanRows} rows, ~${Math.round(orphanBytes / 1024)} KB)`)
+        : tr("未发现已删文献残留缓存", "No orphan caches found")
+    });
+
+    // Step 5: Redundant caches (range-parse superseded by parse, mineru-download handles, backups)
+    const fullParses = new Set();
+    for (const r of rows) {
+      const slot = String(r.slot || "");
+      if (slot.startsWith("parse:")) fullParses.add(`${r.attachment_key}\0${r.fingerprint}\0${slot.slice(6)}`);
+    }
+    const redundantRows = [];
+    const backupRows = [];
+    for (const r of rows) {
+      const slot = String(r.slot || "");
+      if (slot.startsWith("range-parse:")) {
+        const provider = slot.slice("range-parse:".length).replace(/:\d+$/, "");
+        if (fullParses.has(`${r.attachment_key}\0${r.fingerprint}\0${provider}`)) {
+          redundantRows.push({ attachmentKey: r.attachment_key, slot, kind: "range-parse" });
+        }
+      } else if (slot.startsWith("mineru-download:")) {
+        redundantRows.push({ attachmentKey: r.attachment_key, slot, kind: "mineru-download" });
+      } else if (slot.startsWith("backup:")) {
+        backupRows.push({ attachmentKey: r.attachment_key, slot });
+      }
+    }
+    emit({
+      step: 5, totalSteps, id: "redundant",
+      label: tr("冗余分段与临时备份", "Redundant parses & backups"),
+      status: redundantRows.length ? "warn" : "ok",
+      count: redundantRows.length,
+      detail: tr(
+        `可清理冗余 ${redundantRows.length} 条 · 旧备份 ${backupRows.length} 条`,
+        `${redundantRows.length} redundant row(s) · ${backupRows.length} backup(s)`
+      )
+    });
+
+    // Step 6: Degraded / retainedOriginal / empty page entries
+    const degradedPages = [];
+    for (const r of rows) {
+      const slot = String(r.slot || "");
+      if (!slot.startsWith("page:")) continue;
+      const parsed = this._parseJSON(r.payload, slot);
+      if (!parsed) continue;
+      const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.translations) ? parsed.translations : []);
+      const retained = list.filter((u) => u?.retainedOriginal).length;
+      if (retained > 0) degradedPages.push({ attachmentKey: r.attachment_key, slot, retained });
+    }
+    emit({
+      step: 6, totalSteps, id: "degraded",
+      label: tr("异常与代码回退页", "Fallback / degraded pages"),
+      status: degradedPages.length ? "info" : "ok",
+      count: degradedPages.length,
+      detail: degradedPages.length
+        ? tr(`${degradedPages.length} 页包含保留原文的代码/注释回退`, `${degradedPages.length} page(s) retained original code/comments`)
+        : tr("所有译文页均无回退记录", "No fallback records across translated pages")
+    });
+
+    return {
+      checkedAt: new Date().toISOString(),
+      schemaVer,
+      quickCheck,
+      totalRows: rows.length,
+      steps,
+      corruptRows,
+      brokenFingerprints,
+      orphanKeys,
+      orphanRows,
+      redundantRows,
+      backupRows,
+      degradedPages,
+    };
+  },
+
+  async repairDatabase(report, { corrupt = true, orphans = false, redundant = true, backups = false, brokenFingerprints = false } = {}) {
+    if (!this.db || !report) return { removedRows: 0 };
+    let removedRows = 0;
+    await this.db.executeTransaction(async () => {
+      const delRow = async (attachmentKey, slot) => {
+        await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=? AND slot=?", [attachmentKey, slot]);
+        removedRows++;
+      };
+      if (corrupt) for (const r of report.corruptRows || []) await delRow(r.attachmentKey, r.slot);
+      if (brokenFingerprints) for (const r of report.brokenFingerprints || []) await delRow(r.attachmentKey, r.slot);
+      if (redundant) for (const r of report.redundantRows || []) await delRow(r.attachmentKey, r.slot);
+      if (backups) for (const r of report.backupRows || []) await delRow(r.attachmentKey, r.slot);
+      if (orphans) {
+        for (const k of report.orphanKeys || []) {
+          const cnt = Number(await this.db.valueQueryAsync("SELECT COUNT(*) FROM comparison_cache WHERE attachment_key=?", [k])) || 0;
+          removedRows += cnt;
+          await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=?", [k]);
+          await this.db.queryAsync("DELETE FROM papers WHERE attachment_key=?", [k]);
+          await this.db.queryAsync("DELETE FROM chats WHERE attachment_key=?", [k]);
+        }
+      }
+    });
+    if (removedRows > 0) {
+      try { await this.db.queryAsync("VACUUM"); } catch {}
+      DeepRead.prefs?.set?.("cache.revision", String(Date.now()));
+    }
+    return { removedRows };
   },
 
   async savePaperTerms(key, fingerprint, language, terms, suffix = "") {

@@ -266,8 +266,51 @@
 			<html:div class="deepread-pref-row deepread-pref-buttons deepread-cache-actions">
 				<button id="deepread-cache-export" data-l10n-id="deepread-cache-export"/>
 				<button id="deepread-cache-import" data-l10n-id="deepread-cache-import"/>
+				<button id="deepread-cache-check" label="检查数据库完整性"/>
 				<html:span id="deepread-cache-action-status" class="deepread-pref-hint" role="status"/>
 			</html:div>
+			<html:div id="deepread-cache-health" class="deepread-health-panel" hidden="hidden"/>
+			<html:details id="deepread-cache-papers-details" class="deepread-papers-details">
+				<html:summary id="deepread-cache-papers-summary">按篇管理缓存</html:summary>
+				<html:div id="deepread-cache-papers-list" class="deepread-papers-list"/>
+			</html:details>
+		</groupbox>
+
+		<!-- WebDAV cross-device cache sync -->
+		<groupbox aria-labelledby="deepread-sync-title">
+			<label><html:h2 id="deepread-sync-title">WebDAV 跨设备同步</html:h2></label>
+			<html:div class="deepread-pref-hint">把翻译与 OCR 解析缓存按论文分片同步到 WebDAV 的独立目录（/hand-fleet-read/），绝不同步运行中的 SQLite 文件，也不污染 Zotero 附件列表。同一页两台设备冲突时优先保留人工校译，否则保留较新版本。</html:div>
+			<hbox align="center" class="deepread-pref-row">
+				<label control="deepread-sync-mode" value="同步源："/>
+				<menulist id="deepread-sync-mode" preference="extensions.zotero.deepread.sync.webdav.mode">
+					<menupopup>
+						<menuitem label="复用 Zotero WebDAV 设置（推荐）" value="zotero"/>
+						<menuitem label="使用自定义 WebDAV 地址" value="custom"/>
+					</menupopup>
+				</menulist>
+			</hbox>
+			<html:div id="deepread-sync-detected" class="deepread-pref-hint"/>
+			<html:div id="deepread-sync-override" class="deepread-sync-fields">
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-url" value="WebDAV 地址：" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-url" type="url" flex="1" preference="extensions.zotero.deepread.sync.webdav.url" placeholder="https://dav.jianguoyun.com/dav/zotero"/>
+				</hbox>
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-username" value="用户名：" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-username" type="text" flex="1" preference="extensions.zotero.deepread.sync.webdav.username"/>
+				</hbox>
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-password" value="密码 / 应用密码：" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-password" type="password" flex="1" preference="extensions.zotero.deepread.sync.webdav.password" placeholder="复用 Zotero 钥匙串失败时填写"/>
+				</hbox>
+			</html:div>
+			<html:div class="deepread-pref-row deepread-pref-buttons deepread-cache-actions">
+				<button id="deepread-sync-test" label="测试连接"/>
+				<button id="deepread-sync-preview" label="预览差异"/>
+				<button id="deepread-sync-now" label="立即同步"/>
+				<html:span id="deepread-sync-status" class="deepread-pref-hint" role="status"/>
+			</html:div>
+			<html:div id="deepread-sync-log" class="deepread-health-panel" hidden="hidden"/>
 		</groupbox>
 
 		<!-- Privacy -->

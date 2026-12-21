@@ -14,6 +14,7 @@
     "l10n.js",
     "ui.js",
     "services/store.js",
+    "services/sync.js",
     "services/llm.js",
     "services/typography.js",
     "services/translationPrompts.js",

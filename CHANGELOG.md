@@ -1,5 +1,14 @@
 # 更新日志
 
+## v1.0.1
+
+- **精细化缓存统计与逐篇管理**：`cacheStats()` 细分为译文页、全文解析、分段解析、备份、术语、图注与其他条目；设置页缓存区新增可折叠逐篇缓存列表，支持单篇导出、仅清译文、彻底删除。
+- **智能段级合并导入（`v2` 快照）**：`exportCacheSnapshot()` 输出 `hand-fleet-read-cache-v2`（附带 `schemaVersion`、`updated_at`），`importCacheSnapshot()` 兼容 `v1/v2` 并按段落 `identity` 合并（`manual` 人工校译永远优先于自动译文，其余取较新 `updated_at`），汇总新增/合并/跳过/保留校译/新增术语数。
+- **6 步实时数据库体检与选择性修复**：新增 `inspectDatabase({ onStep })`（SQLite 结构与 `PRAGMA quick_check`、JSON 载荷完整性、PDF 指纹完整性、孤儿附件关联、冗余分段/旧备份、`retainedOriginal` 回退页）与按勾选项清理的 `repairDatabase()`。
+- **粒子化翻译阶段日志**：`parallelPage.js` 与 `parallelReader.js` 细粒度上报 `prepare / bridge / code-skip / batch / repair / retain / done` 与耗时，并维护最近 40 条滚动 `stageLog`。
+- **WebDAV 分片增量跨设备同步（`services/sync.js`）**：默认复用 Zotero 自身 WebDAV 配置（`sync.storage.*` 与系统钥匙串密码），支持自定义覆盖地址与凭据；按 `<webdavURL>/hand-fleet-read/` 目录分片同步 `manifest.json`、`glossary.json` 与 `papers/<primaryFP>/<encodedSlot>.json`，不碰运行中的 `deepread.sqlite` 与 Zotero 附件，自动排除 `backup:` / `mineru-download:` / `export:`；提供连接测试（含缺失地址/密码提示）、差异预览（dry-run）、8 步实时日志、失败分片清单保护及 `manual > updated_at` 冲突合并。
+- 新增 `test/storeHealth.test.mjs`、`test/webdavSync.test.mjs`，全部 27 组单元测试通过。
+
 ## v1.0.0（整合发布版）
 
 将此前所有迭代整合为统一正式版 **v1.0.0**，同时新增代码块保护与注释翻译改造。从 `1.18.x` 升级的用户请手动覆盖安装一次（因 `1.0.0 < 1.18.7`），此后版本可直接在 Zotero 内检查更新。

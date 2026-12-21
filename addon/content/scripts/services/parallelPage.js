@@ -1809,7 +1809,7 @@
     return DeepRead.ParallelInline.issue(unit, text) || (coversProse(unit, text) ? "" : "coverage");
   }
 
-  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, preview=false, limits }) {
+  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, onStage, preview=false, limits }) {
     setContext(units,context);
     const localVerbatim = [];
     const copies = new Map(), pending = [];
@@ -1824,7 +1824,10 @@
       if (!copies.has(key)) { copies.set(key, []); pending.push(u); }
       copies.get(key).push(u);
     }
-    if (localVerbatim.length && onProgress) await onProgress(localVerbatim);
+    if (localVerbatim.length) {
+      onStage?.({ step: "code-skip", count: localVerbatim.length });
+      if (onProgress) await onProgress(localVerbatim);
+    }
     const matches = new Map([...copies.values()].map(group => [group[0],group]));
     const batches = [];
     let batch = [], cost = 0;
@@ -1898,19 +1901,26 @@
       const text=parts.join("");
       return translationIssue(u, text) ? "" : text;
     }
-    let next = 0, failure, incomplete = 0;
+    let next = 0, failure, incomplete = 0, retainedCount = 0, translatedCount = 0, batchDone = 0;
     async function worker() {
       while (next < batches.length && !failure && !signal?.aborted) {
-        const group = batches[next++];
+        const batchIdx = next++;
+        const group = batches[batchIdx];
+        onStage?.({ step: "batch", index: batchIdx + 1, total: batches.length, units: group.length });
         try {
           const missing = await attempt(group, false);
-          if (!missing.length || preview) continue;
+          translatedCount += Math.max(0, group.length - missing.length);
+          if (!missing.length || preview) { batchDone++; continue; }
+          onStage?.({ step: "repair", count: missing.length, index: batchIdx + 1, total: batches.length });
           const remaining = await attempt(missing,true);
+          translatedCount += Math.max(0, missing.length - remaining.length);
           for (const u of remaining) {
             const recovered = await recoverParts(u);
             if (!recovered) {
               if (isCodeTolerantUnit(u)) {
                 const kept = u.modelText || u.source;
+                retainedCount++;
+                onStage?.({ step: "retain", count: retainedCount });
                 DeepRead.log?.("Retaining original code/comment text after validation failure", kept.slice(0, 80));
                 for (const copy of matches.get(u)) {
                   copy.retainedOriginal = true;
@@ -1923,12 +1933,14 @@
               incomplete++;
               continue;
             }
+            translatedCount++;
             for (const copy of matches.get(u)) {
               accepted.set(copy,recovered);
               if (onProgress) copy.translation=recovered;
             }
             if (onProgress) await onProgress(matches.get(u));
           }
+          batchDone++;
         } catch (error) { failure ||= error; }
       }
     }
@@ -1941,6 +1953,7 @@
       throw error;
     }
     for (const [u, text] of accepted) u.translation = text;
+    onStage?.({ step: "done", translated: translatedCount, codeSkipped: localVerbatim.length, retained: retainedCount, batches: batchDone });
   }
   // Cross-page / cross-column broken-sentence stitching.
   // Physical source units and rects stay untouched so scroll, hover outlines and

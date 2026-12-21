@@ -376,17 +376,39 @@ async function runTests() {
         return [...new Set([...dbRows.values()].map((r) => r.attachment_key))].map((attachment_key) => ({ attachment_key }));
       }
       if (/COUNT\(DISTINCT .*\) AS papers/i.test(sql)) {
+        assert.equal(JSON.stringify(params), JSON.stringify(["page:%", "parse:%", "range-parse:%", "backup:%", "terms:%", "figure-labels:%"]));
         const vals = [...dbRows.values()];
         return [{
           papers: new Set(vals.map((r) => r.fingerprint || r.attachment_key)).size,
+          totalRows: vals.length,
           translatedPages: vals.filter((r) => r.slot.startsWith("page:")).length,
-          parseEntries: vals.filter((r) => r.slot.startsWith("parse:") || r.slot.startsWith("range-parse:")).length,
+          fullParses: vals.filter((r) => r.slot.startsWith("parse:")).length,
+          rangeParses: vals.filter((r) => r.slot.startsWith("range-parse:")).length,
           backups: vals.filter((r) => r.slot.startsWith("backup:")).length,
+          terms: vals.filter((r) => r.slot.startsWith("terms:")).length,
+          figures: vals.filter((r) => r.slot.startsWith("figure-labels:")).length,
           bytes: vals.reduce((sum, r) => sum + Buffer.byteLength(r.payload, "utf8"), 0),
         }];
       }
-      if (/SELECT attachment_key, slot, fingerprint, payload FROM comparison_cache/i.test(sql)) {
+      if (/SELECT attachment_key, slot, fingerprint, payload, updated_at FROM comparison_cache/i.test(sql)) {
+        if (/attachment_key=\?/i.test(sql)) {
+          return [...dbRows.values()].filter((r) => r.attachment_key === params[0] && !r.slot.startsWith("backup:") && !r.slot.startsWith("mineru-download:"));
+        }
         return [...dbRows.values()].filter((r) => !r.slot.startsWith("backup:") && !r.slot.startsWith("mineru-download:"));
+      }
+      if (/SELECT payload, updated_at FROM comparison_cache WHERE attachment_key=\? AND slot=\?/i.test(sql)) {
+        const hit = dbRows.get(`${params[0]}\0${params[1]}`);
+        return hit ? [{ payload: hit.payload, updated_at: hit.updated_at }] : [];
+      }
+      if (/UPDATE comparison_cache SET fingerprint=\?, payload=\?, updated_at=\? WHERE attachment_key=\? AND slot=\?/i.test(sql)) {
+        const [fingerprint, payload, updated_at, attachment_key, slot] = params;
+        dbRows.set(`${attachment_key}\0${slot}`, { attachment_key, fingerprint, slot, payload, updated_at });
+        return [];
+      }
+      if (/INSERT INTO comparison_cache \(attachment_key, slot, fingerprint, payload, updated_at\)/i.test(sql)) {
+        const [attachment_key, slot, fingerprint, payload, updated_at] = params;
+        dbRows.set(`${attachment_key}\0${slot}`, { attachment_key, slot, fingerprint, payload, updated_at });
+        return [];
       }
       if (/INSERT OR REPLACE INTO comparison_cache/i.test(sql)) {
         const [attachment_key, fingerprint, slot, payload] = params;
@@ -794,7 +816,7 @@ async function runTests() {
   const pruned = await DeepRead.Store.pruneOrphanCache();
   assert.equal(pruned.removedPapers, 1, "deleted attachment pruned");
   const exported = await DeepRead.Store.exportCacheSnapshot();
-  assert.equal(exported.format, "hand-fleet-read-cache-v1");
+  assert.equal(exported.format, "hand-fleet-read-cache-v2");
   assert.equal(exported.rows.length, 2);
   await DeepRead.Store.clearCache({ keepParse: true });
   const afterClearTrans = await DeepRead.Store.cacheStats();

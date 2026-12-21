@@ -1093,13 +1093,23 @@
       try {
         var info = await s.cacheStats();
         lastStats = info;
-        var hasAny = info.papers > 0 || info.translatedPages > 0 || info.parseEntries > 0;
+        var hasAny = info.papers > 0 || info.translatedPages > 0 || info.parseEntries > 0 || info.backups > 0;
+        var bk = info.byKind || {};
         statsEl.textContent = hasAny
           ? tr(
-              "已缓存 " + info.papers + " 篇文献 · " + info.translatedPages + " 页译文 · " +
-                info.parseEntries + " 份解析 · 约 " + formatBytes(info.bytes),
-              info.papers + " papers · " + info.translatedPages + " translated pages · " +
-                info.parseEntries + " parse entries · ~" + formatBytes(info.bytes)
+              "已缓存 " + info.papers + " 篇文献 · 译文 " + (bk.pages ?? info.translatedPages) +
+                " 页 · 解析 " + (bk.parses ?? info.parseEntries) +
+                (bk.rangeParses ? "（分段残余 " + bk.rangeParses + "）" : "") +
+                (bk.figures ? " · 图内 " + bk.figures : "") +
+                (bk.terms ? " · 术语 " + bk.terms : "") +
+                (bk.backups ? " · 备份 " + bk.backups : "") +
+                " · 约 " + formatBytes(info.bytes),
+              info.papers + " papers · " + (bk.pages ?? info.translatedPages) +
+                " pages · " + (bk.parses ?? info.parseEntries) + " parses" +
+                (bk.rangeParses ? " (" + bk.rangeParses + " range)" : "") +
+                (bk.figures ? " · " + bk.figures + " figures" : "") +
+                (bk.backups ? " · " + bk.backups + " backups" : "") +
+                " · ~" + formatBytes(info.bytes)
             )
           : tr("暂无本地缓存", "No local cache yet");
         applyCacheButtonStates(false);
@@ -1194,17 +1204,309 @@
         }
         var res = await store().importCacheSnapshot(parsed);
         if (statusEl) statusEl.textContent = tr(
-          "已导入 " + res.importedRows + " 条新记录（跳过已有 " + res.skippedRows + " 条）。",
-          "Imported " + res.importedRows + " new entries (" + res.skippedRows + " skipped)."
+          "已导入新增 " + res.importedRows + " 条 · 智能合并 " + (res.mergedRows || 0) +
+            " 条 · 保留人工校译 " + (res.conflictsKeptManual || 0) +
+            " 处 · 跳过 " + res.skippedRows + " 条" +
+            (res.glossaryAdded ? " · 术语 +" + res.glossaryAdded : "") + "。",
+          "Imported " + res.importedRows + " · Merged " + (res.mergedRows || 0) +
+            " · Kept manual " + (res.conflictsKeptManual || 0) +
+            " · Skipped " + res.skippedRows +
+            (res.glossaryAdded ? " · Glossary +" + res.glossaryAdded : "") + "."
         );
       });
     });
+
+    // Granular 6-step database health inspection & selective repair.
+    var checkBtn = $("deepread-cache-check");
+    var healthEl = $("deepread-cache-health");
+    var lastReport = null;
+    function renderHealthReport(report, running) {
+      if (!healthEl) return;
+      healthEl.hidden = false;
+      healthEl.textContent = "";
+      var icons = { ok: "✓", warn: "!", error: "×", info: "i" };
+      (report.steps || []).forEach(function (st) {
+        var row = document.createElementNS(HTML_NS, "div");
+        row.className = "deepread-health-row";
+        row.dataset.status = st.status || "info";
+        var icon = document.createElementNS(HTML_NS, "span");
+        icon.className = "deepread-health-icon";
+        icon.textContent = icons[st.status] || "•";
+        var txt = document.createElementNS(HTML_NS, "span");
+        txt.textContent = "[" + st.step + "/" + st.totalSteps + "] " + st.label + "：" + st.detail;
+        row.append(icon, txt);
+        healthEl.append(row);
+      });
+      if (running) return;
+      var fixable = [];
+      if (report.corruptRows && report.corruptRows.length) fixable.push(["corrupt", tr("损坏 JSON (" + report.corruptRows.length + ")", "Corrupt JSON (" + report.corruptRows.length + ")"), true]);
+      if (report.redundantRows && report.redundantRows.length) fixable.push(["redundant", tr("冗余分段/句柄 (" + report.redundantRows.length + ")", "Redundant rows (" + report.redundantRows.length + ")"), true]);
+      if (report.orphanKeys && report.orphanKeys.length) fixable.push(["orphans", tr("孤儿附件 (" + report.orphanKeys.length + " 篇)", "Orphans (" + report.orphanKeys.length + ")"), false]);
+      if (report.backupRows && report.backupRows.length) fixable.push(["backups", tr("旧备份 (" + report.backupRows.length + ")", "Backups (" + report.backupRows.length + ")"), false]);
+      if (report.brokenFingerprints && report.brokenFingerprints.length) fixable.push(["brokenFingerprints", tr("缺少指纹 (" + report.brokenFingerprints.length + ")", "Missing FP (" + report.brokenFingerprints.length + ")"), false]);
+      if (!fixable.length) return;
+      var bar = document.createElementNS(HTML_NS, "div");
+      bar.className = "deepread-health-repair";
+      var checks = {};
+      fixable.forEach(function (item) {
+        var lbl = document.createElementNS(HTML_NS, "label");
+        lbl.style.cssText = "display:inline-flex;align-items:center;gap:4px;cursor:pointer;";
+        var box = document.createElementNS(HTML_NS, "input");
+        box.type = "checkbox";
+        box.checked = item[2];
+        checks[item[0]] = box;
+        lbl.append(box, document.createTextNode(item[1]));
+        bar.append(lbl);
+      });
+      var fixBtn = document.createElementNS(HTML_NS, "button");
+      fixBtn.type = "button";
+      fixBtn.textContent = tr("修复选中项", "Repair selected");
+      fixBtn.addEventListener("click", function () {
+        var opts = {};
+        Object.keys(checks).forEach(function (k) { opts[k] = !!checks[k].checked; });
+        runAction(async function () {
+          var res = await store().repairDatabase(lastReport, opts);
+          if (statusEl) statusEl.textContent = tr("已修复并清理 " + res.removedRows + " 条记录。", "Repaired and removed " + res.removedRows + " row(s).");
+          var nextReport = await store().inspectDatabase();
+          lastReport = nextReport;
+          renderHealthReport(nextReport, false);
+          if (papersDetails && papersDetails.open) await refreshPapers();
+        });
+      });
+      bar.append(fixBtn);
+      healthEl.append(bar);
+    }
+    if (checkBtn) checkBtn.addEventListener("command", function () {
+      runAction(async function () {
+        var live = { steps: [] };
+        renderHealthReport(live, true);
+        var report = await store().inspectDatabase({
+          onStep: function (st) {
+            live.steps.push(st);
+            renderHealthReport(live, true);
+          }
+        });
+        lastReport = report;
+        renderHealthReport(report, false);
+        if (statusEl) statusEl.textContent = tr("数据库体检完成（共 " + report.totalRows + " 条记录）。", "DB inspection done (" + report.totalRows + " rows).");
+      });
+    });
+
+    // Per-paper granular cache management list.
+    var papersDetails = $("deepread-cache-papers-details");
+    var papersList = $("deepread-cache-papers-list");
+    async function refreshPapers() {
+      var s = store();
+      if (!s || typeof s.listCachedPapers !== "function" || !papersList) return;
+      papersList.textContent = "";
+      var items = await s.listCachedPapers();
+      if (!items.length) {
+        var empty = document.createElementNS(HTML_NS, "div");
+        empty.className = "deepread-paper-row";
+        empty.textContent = tr("暂无可管理的单篇缓存。", "No cached papers.");
+        papersList.append(empty);
+        return;
+      }
+      items.forEach(function (p) {
+        var row = document.createElementNS(HTML_NS, "div");
+        row.className = "deepread-paper-row";
+        var meta = document.createElementNS(HTML_NS, "div");
+        meta.className = "deepread-paper-meta";
+        var title = document.createElementNS(HTML_NS, "div");
+        title.className = "deepread-paper-title";
+        title.textContent = p.title + (p.deleted ? tr("（原条目已删）", " (deleted)") : "");
+        var sub = document.createElementNS(HTML_NS, "div");
+        sub.className = "deepread-paper-sub";
+        sub.textContent = tr(
+          "译文 " + p.pages + " 页 · 解析 " + p.parseCount +
+            (p.manualCount ? " · 校译 " + p.manualCount : "") +
+            (p.retainedCount ? " · 代码保留 " + p.retainedCount : "") +
+            " · " + formatBytes(p.bytes),
+          p.pages + " pages · " + p.parseCount + " parses" +
+            (p.manualCount ? " · " + p.manualCount + " manual" : "") +
+            " · " + formatBytes(p.bytes)
+        );
+        meta.append(title, sub);
+        var actions = document.createElementNS(HTML_NS, "div");
+        actions.className = "deepread-paper-actions";
+        var expB = document.createElementNS(HTML_NS, "button");
+        expB.type = "button";
+        expB.textContent = tr("导出", "Export");
+        expB.addEventListener("click", function () {
+          runAction(async function () {
+            var snap = await store().exportPaperSnapshot(p.attachmentKey);
+            var { FilePicker } = ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
+            var picker = new FilePicker();
+            picker.init(window, tr("导出单篇缓存", "Export paper cache"), picker.modeSave);
+            picker.defaultString = "paper-cache-" + p.attachmentKey + ".json";
+            picker.defaultExtension = "json";
+            picker.appendFilter("JSON", "*.json");
+            var rv = await picker.show();
+            if (rv !== picker.returnOK && rv !== picker.returnReplace) return;
+            await IOUtils.writeUTF8(picker.file, JSON.stringify(snap));
+            if (statusEl) statusEl.textContent = tr("已导出 " + snap.rows.length + " 条记录。", "Exported " + snap.rows.length + " rows.");
+          });
+        });
+        var clrB = document.createElementNS(HTML_NS, "button");
+        clrB.type = "button";
+        clrB.textContent = tr("清译文", "Clear text");
+        clrB.addEventListener("click", function () {
+          if (!window.confirm(tr("清空《" + p.title + "》的译文缓存（保留 OCR 解析）？", "Clear translations for this paper (keep OCR)?"))) return;
+          runAction(async function () {
+            var res = await store().deletePaperCache(p.attachmentKey, { keepParse: true });
+            if (statusEl) statusEl.textContent = tr("已清理 " + res.removedRows + " 条译文记录。", "Cleared " + res.removedRows + " rows.");
+            await refreshPapers();
+          });
+        });
+        var delB = document.createElementNS(HTML_NS, "button");
+        delB.type = "button";
+        delB.textContent = tr("删除", "Delete");
+        delB.addEventListener("click", function () {
+          if (!window.confirm(tr("删除《" + p.title + "》的全部本地缓存？", "Delete all cached data for this paper?"))) return;
+          runAction(async function () {
+            var res = await store().deletePaperCache(p.attachmentKey, { keepParse: false });
+            if (statusEl) statusEl.textContent = tr("已删除 " + res.removedRows + " 条缓存记录。", "Deleted " + res.removedRows + " rows.");
+            await refreshPapers();
+          });
+        });
+        actions.append(expB, clrB, delB);
+        row.append(meta, actions);
+        papersList.append(row);
+      });
+    }
+    if (papersDetails) papersDetails.addEventListener("toggle", function () {
+      if (papersDetails.open) refreshPapers();
+    });
+
     refreshStats();
     var onFocusStats = function () { refreshStats(); };
     window.addEventListener("focus", onFocusStats);
     window.addEventListener("unload", function () {
       window.removeEventListener("focus", onFocusStats);
     }, { once: true });
+  }
+
+  function wireWebDAVSync() {
+    var modeEl = $("deepread-sync-mode");
+    var urlEl = $("deepread-sync-url");
+    var userEl = $("deepread-sync-username");
+    var passEl = $("deepread-sync-password");
+    var detectedEl = $("deepread-sync-detected");
+    var statusEl = $("deepread-sync-status");
+    var logEl = $("deepread-sync-log");
+    var testBtn = $("deepread-sync-test");
+    var previewBtn = $("deepread-sync-preview");
+    var syncBtn = $("deepread-sync-now");
+    if (!testBtn || !syncBtn) return;
+    var bindPrefInput = function (el, key) {
+      if (!el) return;
+      el.value = String(Zotero.Prefs.get("deepread." + key) || "");
+      el.addEventListener("input", function () {
+        Zotero.Prefs.set("deepread." + key, el.value.trim());
+      });
+    };
+    bindPrefInput(urlEl, "sync.webdav.url");
+    bindPrefInput(userEl, "sync.webdav.username");
+    bindPrefInput(passEl, "sync.webdav.password");
+    var tr = Zotero.DeepRead.bilingual;
+    var syncMod = function () { return Zotero.DeepRead && Zotero.DeepRead.Sync; };
+    function refreshDetected() {
+      var mod = syncMod();
+      if (!mod || !detectedEl) return;
+      var z = mod.zoteroWebDAVInfo();
+      var last = String(Zotero.Prefs.get("deepread.sync.lastAt") || "");
+      var base = z.enabled
+        ? tr(
+            "已检测到 Zotero WebDAV：" + z.url + (z.hasPassword ? "（已读取钥匙串密码）" : "（未读到钥匙串密码，请在下方填写密码）"),
+            "Detected Zotero WebDAV: " + z.url + (z.hasPassword ? " (password loaded)" : " (enter password below)")
+          )
+        : tr("未检测到启用的 Zotero WebDAV，请先在 Zotero 同步设置启用或选择自定义地址。", "Zotero WebDAV not detected. Enable it in Zotero Sync settings or choose Custom.");
+      detectedEl.textContent = last ? base + tr(" · 上次同步：" + last.replace("T", " ").slice(0, 19), " · Last sync: " + last.slice(0, 19)) : base;
+    }
+    function setBusy(busy) {
+      [testBtn, previewBtn, syncBtn].forEach(function (b) { if (b) b.disabled = !!busy; });
+    }
+    function appendLog(line, status) {
+      if (!logEl) return;
+      logEl.hidden = false;
+      var row = document.createElementNS(HTML_NS, "div");
+      row.className = "deepread-health-row";
+      row.dataset.status = status || "info";
+      var icon = document.createElementNS(HTML_NS, "span");
+      icon.className = "deepread-health-icon";
+      icon.textContent = status === "ok" ? "✓" : status === "error" ? "×" : "•";
+      var txt = document.createElementNS(HTML_NS, "span");
+      txt.textContent = line;
+      row.append(icon, txt);
+      logEl.append(row);
+    }
+    async function runSyncAction(fn) {
+      setBusy(true);
+      if (logEl) { logEl.textContent = ""; logEl.hidden = false; }
+      try {
+        await fn();
+      } catch (e) {
+        var msg = String((e && e.message) || e);
+        if (statusEl) statusEl.textContent = msg;
+        appendLog(msg, "error");
+      } finally {
+        setBusy(false);
+        refreshDetected();
+      }
+    }
+    if (modeEl) modeEl.addEventListener("command", refreshDetected);
+    testBtn.addEventListener("command", function () {
+      runSyncAction(async function () {
+        var mod = syncMod();
+        var cfg = mod.resolveConfig();
+        if (!cfg.url) {
+          throw new Error(tr("尚未检测到 WebDAV 地址。请先在 Zotero 同步设置中启用 WebDAV，或在下方填写自定义 WebDAV 地址。", "No WebDAV URL configured. Enable WebDAV in Zotero Sync settings or enter a custom URL below."));
+        }
+        if (cfg.missingPassword) {
+          throw new Error(tr("已检测到 Zotero WebDAV 地址，但未能从系统钥匙串自动读取密码，请在下方补充 WebDAV 密码。", "Detected Zotero WebDAV URL, but could not read password from keychain. Please enter it below."));
+        }
+        if (statusEl) statusEl.textContent = tr("正在测试 WebDAV 连接…", "Testing WebDAV…");
+        var res = await mod.createWebDAVTransport(cfg).test();
+        if (statusEl) statusEl.textContent = tr("连接成功！", "Connected!");
+        appendLog(tr("WebDAV 可读写：" + res.rootURL, "WebDAV ready: " + res.rootURL), "ok");
+      });
+    });
+    if (previewBtn) previewBtn.addEventListener("command", function () {
+      runSyncAction(async function () {
+        var res = await syncMod().syncNow({
+          dryRun: true,
+          onStage: function (ev) {
+            appendLog("[" + ev.step + "/8] " + ev.label + (ev.detail ? "：" + ev.detail : ""), "info");
+          }
+        });
+        if (statusEl) statusEl.textContent = tr(
+          "待上传 " + res.toUpload + " · 待下载 " + res.toDownload + " · 待合并 " + res.toMerge,
+          "Up " + res.toUpload + " · Down " + res.toDownload + " · Merge " + res.toMerge
+        );
+      });
+    });
+    syncBtn.addEventListener("command", function () {
+      runSyncAction(async function () {
+        var res = await syncMod().syncNow({
+          dryRun: false,
+          onStage: function (ev) {
+            appendLog("[" + ev.step + "/8] " + ev.label + (ev.detail ? "：" + ev.detail : ""), "info");
+          }
+        });
+        if (res.failed > 0) {
+          res.failures.slice(0, 6).forEach(function (f) {
+            appendLog(f.file + ": " + f.error, "error");
+          });
+        } else {
+          appendLog(tr("全部同步成功（耗时 " + (res.elapsedMs / 1000).toFixed(1) + "s）", "All synced (" + (res.elapsedMs / 1000).toFixed(1) + "s)"), "ok");
+        }
+        if (statusEl) statusEl.textContent = tr(
+          "上传 " + res.uploaded + " · 下载 " + res.downloaded + " · 合并 " + res.merged + " · 保留校译 " + res.conflictsKeptManual + " · 失败 " + res.failed,
+          "Up " + res.uploaded + " · Down " + res.downloaded + " · Merged " + res.merged + " · Kept manual " + res.conflictsKeptManual + " · Failed " + res.failed
+        );
+      });
+    });
+    refreshDetected();
   }
 
   function init() {
@@ -1267,6 +1569,7 @@
     wireTest("deepread-pref-parser-test", "deepread-pref-parser-status", function () {
       return Zotero.DeepRead && Zotero.DeepRead.Parser;
     });
+    wireWebDAVSync();
   }
 
   // Zotero loads this script before inserting the pane fragment, then dispatches a
