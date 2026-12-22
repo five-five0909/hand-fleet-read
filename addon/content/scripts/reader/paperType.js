@@ -23,6 +23,7 @@
     const state = documents.get(doc);
     if (!state) return;
     state.finish();
+    state.link.embedded?.remove();
     state.link.remove();
     documents.delete(doc);
   }
@@ -31,7 +32,8 @@
     const state = install(doc);
     const simplified = /^(?:zh|zh-CN|zh-Hans)$/i.test(language);
     if (!state.loads.has(simplified)) {
-      const loading = state.sheet.then(() => {
+      state.embedded ??= state.sheet.then(() => DeepRead.util.embedFonts(doc, state.link));
+      const loading = state.embedded.then(() => {
         const styles = ["normal", "bold", "italic", "italic bold"];
         const loads = styles.map(style => doc.fonts.load(style + ' 12px "DeepRead Roman"', "Aa1"));
         if (simplified) loads.push(doc.fonts.load('500 12px "DeepRead Song"', "论文"));

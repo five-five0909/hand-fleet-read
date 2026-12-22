@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { DBConnection } from "./zoteroDB.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -359,161 +360,8 @@ async function runTests() {
   });
 
   // Minimal in-memory comparison_cache DB mock to test Store v1.16–1.17+ cache features
-  const dbRows = new Map(); // key + "\0" + slot -> { attachment_key, slot, fingerprint, payload, updated_at }
-  let clockSeq = 1000;
+  const database = DBConnection();
   const existingItems = new Set(["1_ALIVE1"]);
-  const fpMatchesPrimary = (fp, primary) => fp === primary || fp.startsWith(primary + "/");
-  // Rules the real Zotero DB layer enforces and that earlier versions of the Store broke (see CHANGELOG v1.18.5).
-  const zoteroSqlRules = (sql) => {
-    if (/\bLIKE\s+['"]/i.test(sql)) throw new Error("Please enter a LIKE clause with bindings");
-  };
-  const mockDB = {
-    async queryAsync(sql, params = []) {
-      zoteroSqlRules(sql);
-      // queryAsync only returns rows when the verb is followed by a space, not a newline.
-      if (/^\s*select(?! )/i.test(sql)) return undefined;
-      if (/SELECT DISTINCT attachment_key FROM comparison_cache/i.test(sql)) {
-        return [...new Set([...dbRows.values()].map((r) => r.attachment_key))].map((attachment_key) => ({ attachment_key }));
-      }
-      if (/COUNT\(DISTINCT .*\) AS papers/i.test(sql)) {
-        assert.equal(JSON.stringify(params), JSON.stringify(["page:%", "parse:%", "range-parse:%", "backup:%", "terms:%", "figure-labels:%"]));
-        const vals = [...dbRows.values()];
-        return [{
-          papers: new Set(vals.map((r) => r.fingerprint || r.attachment_key)).size,
-          totalRows: vals.length,
-          translatedPages: vals.filter((r) => r.slot.startsWith("page:")).length,
-          fullParses: vals.filter((r) => r.slot.startsWith("parse:")).length,
-          rangeParses: vals.filter((r) => r.slot.startsWith("range-parse:")).length,
-          backups: vals.filter((r) => r.slot.startsWith("backup:")).length,
-          terms: vals.filter((r) => r.slot.startsWith("terms:")).length,
-          figures: vals.filter((r) => r.slot.startsWith("figure-labels:")).length,
-          bytes: vals.reduce((sum, r) => sum + Buffer.byteLength(r.payload, "utf8"), 0),
-        }];
-      }
-      if (/SELECT attachment_key, slot, fingerprint, payload, updated_at FROM comparison_cache/i.test(sql)) {
-        if (/attachment_key=\?/i.test(sql)) {
-          return [...dbRows.values()].filter((r) => r.attachment_key === params[0] && !r.slot.startsWith("backup:") && !r.slot.startsWith("mineru-download:"));
-        }
-        return [...dbRows.values()].filter((r) => !r.slot.startsWith("backup:") && !r.slot.startsWith("mineru-download:"));
-      }
-      if (/SELECT payload, updated_at FROM comparison_cache WHERE attachment_key=\? AND slot=\?/i.test(sql)) {
-        const hit = dbRows.get(`${params[0]}\0${params[1]}`);
-        return hit ? [{ payload: hit.payload, updated_at: hit.updated_at }] : [];
-      }
-      if (/UPDATE comparison_cache SET fingerprint=\?, payload=\?, updated_at=\? WHERE attachment_key=\? AND slot=\?/i.test(sql)) {
-        const [fingerprint, payload, updated_at, attachment_key, slot] = params;
-        dbRows.set(`${attachment_key}\0${slot}`, { attachment_key, fingerprint, slot, payload, updated_at });
-        return [];
-      }
-      if (/INSERT INTO comparison_cache \(attachment_key, slot, fingerprint, payload, updated_at\)/i.test(sql)) {
-        const [attachment_key, slot, fingerprint, payload, updated_at] = params;
-        dbRows.set(`${attachment_key}\0${slot}`, { attachment_key, slot, fingerprint, payload, updated_at });
-        return [];
-      }
-      if (/INSERT OR REPLACE INTO comparison_cache/i.test(sql)) {
-        const [attachment_key, fingerprint, slot, payload] = params;
-        dbRows.set(`${attachment_key}\0${slot}`, { attachment_key, fingerprint, slot, payload, updated_at: ++clockSeq });
-        return [];
-      }
-      if (/INSERT INTO comparison_cache/i.test(sql) && /ON CONFLICT/i.test(sql)) {
-        const [attachment_key, fingerprint, slot, payload] = params;
-        const k = `${attachment_key}\0${slot}`;
-        if (!dbRows.has(k) || dbRows.get(k).fingerprint !== fingerprint)
-          dbRows.set(k, { attachment_key, fingerprint, slot, payload, updated_at: ++clockSeq });
-        return [];
-      }
-      if (/INSERT OR IGNORE INTO comparison_cache/i.test(sql)) {
-        const [attachment_key, slot, fingerprint, payload] = params;
-        const k = `${attachment_key}\0${slot}`;
-        if (!dbRows.has(k)) dbRows.set(k, { attachment_key, slot, fingerprint, payload, updated_at: ++clockSeq });
-        return [];
-      }
-      if (/DELETE FROM comparison_cache WHERE attachment_key=\? AND fingerprint=\? AND slot LIKE \?/i.test(sql)) {
-        const [k, fp, like] = params;
-        const prefix = like.replace(/%$/, "");
-        for (const [key, r] of [...dbRows.entries()]) {
-          if (r.attachment_key === k && r.fingerprint === fp && r.slot.startsWith(prefix)) dbRows.delete(key);
-        }
-        return [];
-      }
-      if (/DELETE FROM comparison_cache WHERE attachment_key=\? AND fingerprint=\? AND slot=\?/i.test(sql)) {
-        const [k, fp, slot] = params;
-        const entry = dbRows.get(`${k}\0${slot}`);
-        if (entry && entry.fingerprint === fp) dbRows.delete(`${k}\0${slot}`);
-        return [];
-      }
-      if (/DELETE FROM comparison_cache WHERE attachment_key=\? AND slot=\?/i.test(sql)) {
-        dbRows.delete(`${params[0]}\0${params[1]}`);
-        return [];
-      }
-      if (/DELETE FROM comparison_cache WHERE attachment_key=\?/i.test(sql)) {
-        for (const [k, r] of [...dbRows.entries()]) if (r.attachment_key === params[0]) dbRows.delete(k);
-        return [];
-      }
-      if (/DELETE FROM comparison_cache WHERE slot LIKE \? OR slot LIKE \? OR slot LIKE \?/i.test(sql)) {
-        assert.equal(JSON.stringify(params), JSON.stringify(["page:%", "backup:%", "terms:%"]));
-        for (const [k, r] of [...dbRows.entries()]) {
-          if (r.slot.startsWith("page:") || r.slot.startsWith("backup:") || r.slot.startsWith("terms:")) dbRows.delete(k);
-        }
-        return [];
-      }
-      if (/DELETE FROM comparison_cache\s*$/i.test(sql)) {
-        dbRows.clear();
-        return [];
-      }
-      return [];
-    },
-    async valueQueryAsync(sql, params = []) {
-      zoteroSqlRules(sql);
-      if (/SELECT payload FROM comparison_cache WHERE attachment_key=\? AND fingerprint=\? AND slot=\?/i.test(sql)) {
-        const r = dbRows.get(`${params[0]}\0${params[2]}`);
-        return r && r.fingerprint === params[1] ? r.payload : null;
-      }
-      if (/SELECT payload FROM comparison_cache WHERE attachment_key=\? AND slot=\? AND \(fingerprint=\? OR fingerprint LIKE \?\)/i.test(sql)) {
-        const [k, slot, primary] = params;
-        const hit = [...dbRows.values()]
-          .filter((r) => r.attachment_key === k && r.slot === slot && fpMatchesPrimary(r.fingerprint, primary))
-          .sort((a, b) => b.updated_at - a.updated_at)[0];
-        return hit ? hit.payload : null;
-      }
-      if (/SELECT payload FROM comparison_cache WHERE fingerprint=\? AND slot=\? AND attachment_key<>\?/i.test(sql)) {
-        const hit = [...dbRows.values()]
-          .filter((r) => r.fingerprint === params[0] && r.slot === params[1] && r.attachment_key !== params[2])
-          .sort((a, b) => b.updated_at - a.updated_at)[0];
-        return hit ? hit.payload : null;
-      }
-      if (/SELECT payload FROM comparison_cache WHERE slot=\? AND attachment_key<>\? AND \(fingerprint=\? OR fingerprint LIKE \?\)/i.test(sql)) {
-        const [slot, k, primary] = params;
-        const hit = [...dbRows.values()]
-          .filter((r) => r.slot === slot && r.attachment_key !== k && fpMatchesPrimary(r.fingerprint, primary))
-          .sort((a, b) => b.updated_at - a.updated_at)[0];
-        return hit ? hit.payload : null;
-      }
-      if (/SELECT 1 FROM comparison_cache WHERE attachment_key=\? AND fingerprint=\? AND slot=\?/i.test(sql)) {
-        const r = dbRows.get(`${params[0]}\0${params[2]}`);
-        return r && r.fingerprint === params[1] ? 1 : null;
-      }
-      if (/SELECT 1 FROM comparison_cache WHERE attachment_key=\? AND slot=\? AND \(fingerprint=\? OR fingerprint LIKE \?\)/i.test(sql)) {
-        const [k, slot, primary] = params;
-        const hit = [...dbRows.values()].find((r) => r.attachment_key === k && r.slot === slot && fpMatchesPrimary(r.fingerprint, primary));
-        return hit ? 1 : null;
-      }
-      if (/SELECT 1 FROM comparison_cache WHERE attachment_key=\? AND slot=\?/i.test(sql)) {
-        return dbRows.has(`${params[0]}\0${params[1]}`) ? 1 : null;
-      }
-      if (/SELECT COUNT\(\*\) FROM comparison_cache WHERE attachment_key=\?/i.test(sql)) {
-        return [...dbRows.values()].filter((r) => r.attachment_key === params[0]).length;
-      }
-      if (/SELECT COUNT\(\*\) FROM comparison_cache WHERE slot LIKE \? OR slot LIKE \? OR slot LIKE \?/i.test(sql)) {
-        return [...dbRows.values()].filter((r) => r.slot.startsWith("page:") || r.slot.startsWith("backup:") || r.slot.startsWith("terms:")).length;
-      }
-      if (/SELECT COUNT\(\*\) FROM comparison_cache\s*$/i.test(sql)) {
-        return dbRows.size;
-      }
-      return null;
-    },
-    async executeTransaction(fn) { return await fn(); },
-  };
 
   const DeepRead = {
     version: "1.16.0",
@@ -532,6 +380,8 @@ async function runTests() {
       Prefs: prefs.api,
       DeepRead,
       debug() {},
+      DBConnection: function () { return database; },
+      addShutdownListener() {},
       Items: {
         async getByLibraryAndKeyAsync(libID, key) {
           return existingItems.has(`${libID}_${key}`) ? { id: 1, deleted: false } : null;
@@ -551,8 +401,9 @@ async function runTests() {
   vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/prefs.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/services/translationPrompts.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/services/store.js"), "utf8"), sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/services/paperCache.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/services/llm.js"), "utf8"), sandbox);
-  DeepRead.Store.db = mockDB;
+  await DeepRead.Store.init();
 
   // Stub modelCatalog to return 3 models with contexts
   DeepRead.LLM.modelCatalog = async () => [
@@ -829,6 +680,7 @@ async function runTests() {
   // 6. Test PDF primary-ID fallback (modID changed after annotation), freshest-row ordering, corrupt JSON guard, and range-parse cleanup
   await DeepRead.Store.saveComparisonData("1_ALIVE1", "orig12345678/modA", "page:2:zh", [{ identity: "p2", text: "旧版本" }]);
   await DeepRead.Store.saveComparisonData("1_COPY2", "orig12345678/modA", "page:2:zh", [{ identity: "p2", text: "最新共享版" }]);
+  database.raw.exec("UPDATE comparison_cache SET updated_at = updated_at + 10 WHERE attachment_key='1_COPY2'");
   // Same attachment after PDF annotation updated modID still finds its own cache!
   const annotatedHit = await DeepRead.Store.comparisonData("1_ALIVE1", "orig12345678/modB", "page:2:zh");
   assert.equal(annotatedHit?.[0]?.text, "旧版本", "annotating PDF (modID change) retains same-attachment cache via primary fingerprint");
@@ -836,7 +688,7 @@ async function runTests() {
   const freshestShared = await DeepRead.Store.comparisonData("1_COPY3", "orig12345678/modC", "page:2:zh");
   assert.equal(freshestShared?.[0]?.text, "最新共享版", "cross-attachment share selects freshest updated row");
   // Corrupt JSON in cache degrades gracefully to null instead of crashing page load
-  dbRows.set("1_ALIVE1\0page:9:zh", { attachment_key: "1_ALIVE1", fingerprint: "orig12345678/modA", slot: "page:9:zh", payload: "{broken-json", updated_at: ++clockSeq });
+  database.put({ attachment_key: "1_ALIVE1", fingerprint: "orig12345678/modA", slot: "page:9:zh", payload: "{broken-json", updated_at: 1 });
   assert.equal(await DeepRead.Store.comparisonData("1_ALIVE1", "orig12345678/modA", "page:9:zh"), null, "corrupt JSON safely returns null");
   // Saving null deletes slot, and deleteRangeParses removes redundant per-page OCR entries
   await DeepRead.Store.saveComparisonData("1_ALIVE1", "orig12345678/modA", "range-parse:paddleocr:v1:0", { items: [] });

@@ -57,7 +57,7 @@ continuation grouping without rewriting paragraph keys) and `services/highlights
 Current regression: `test/readingFlow.test.mjs` and offline `test/e2e/readingFlow.js`; research rationale:
 `docs/READING_METHODS.md`. UI navigation opens cards explicitly; only source pointer clicks request toggling.
 
-DeepRead is a separately maintained Zotero 7–10 plugin (bootstrapped, no build step for runtime code). Its reader
+DeepRead is a separately maintained Zotero 7–11 plugin (bootstrapped, no build step for runtime code). Its reader
 pipeline parses PDF structure, maps paragraphs to source positions, generates summaries and translations, and
 renders reading aids in the PDF viewer. The current modules also include reading goals, evidence notes, structured
 translation and AI chat. Service calls use the providers **the user configures with their own keys**.

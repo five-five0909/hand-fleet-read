@@ -63,6 +63,8 @@
       const { reader } = this,
         outer = (this.outer = reader.doc),
         host = (this.host = outer.getElementById("split-view"));
+      // Zotero 7 names the two panes only by id.
+      for (const name of ["primary-view", "secondary-view"]) outer.getElementById(name)?.classList.add(name);
       const internal = (this.internal = raw(reader.session.reader._internalReader));
       const primary = internal._primaryView;
       this.left = appOf(primary);
@@ -81,6 +83,7 @@
       else internal.toggleVerticalSplit(true);
       const secondary = (this.secondary = internal._secondaryView);
       await Promise.race([secondary.initializedPromise, this.ended]);
+      await DeepRead.util.pdfReady(secondary, { stopped: () => this.closed });
       if (this.closed) return;
       this.right = appOf(secondary);
       const rightDoc = (this.rightDoc = Components.utils.unwaiveXrays(secondary._iframeWindow.document));

@@ -99,6 +99,85 @@
       return true;
     }
 
+    // ---- The paper's cache (services/paperCache.js) ----
+    /** Finds the paper this PDF belongs to and loads what was saved for it, from any copy of it. */
+    async loadPaper(fingerprint, language) {
+      const key = JSON.stringify([fingerprint, language, this.cacheSuffix || "", DeepRead.prefs.get("cache.revision") || "",
+        DeepRead.prefs.get("cache.shareByFingerprint") !== false, DeepRead.RangeParser.layoutKey()]);
+      if (this.paper?.key === key) return this.paper.promise;
+      const load = async () => {
+        const id = fingerprint ? await DeepRead.Papers.identify(this.session, fingerprint) : "";
+        const provider = DeepRead.RangeParser.layoutKey();
+        const [entries, layouts] = fingerprint ? await Promise.all([
+          DeepRead.Papers.translations(id, fingerprint, language, this.cacheSuffix || ""),
+          DeepRead.Papers.layouts(id, this.session.key, fingerprint, provider)
+        ]) : [[], []];
+        return { id, library: PLAN.library(entries), layouts };
+      };
+      const promise = load().catch((error) => {
+        DeepRead.log("Paper cache unavailable", String(error));
+        return { id: "", library: null, layouts: [] };
+      });
+      const paper = this.paper = { key, promise };
+      const loaded = await promise;
+      if (this.paper === paper) Object.assign(paper, loaded);
+      return loaded;
+    }
+
+    /**
+     * Uses a layout already saved for this paper instead of parsing the page again. The result is
+     * put into `partials` like a freshly parsed page. `redo`: the page is being redone with the
+     * current parser, so only layouts of that parser count.
+     */
+    async reuseLayouts(pages, partials, { redo = false } = {}) {
+      const sources = this.paper?.layouts;
+      if (!sources?.length || this.legacyData?.contentList?.length) return;
+      const own = DeepRead.RangeParser.layoutKey();
+      for (const page of pages) {
+        const wanted = redo ? "" : page.saved?.layout || "";
+        const current = partials.get(page.index);
+        if (wanted === "builtin") continue;
+        if (current && !current.fallback && (!wanted || wanted === (current.provider || own))) continue;
+        // The page already has its own layout from the current parser.
+        if (!wanted && this.parsed?.provider === own && !this.parsed.fallback && !this.parsed.legacy) continue;
+        const found = DeepRead.Papers.layoutFor(sources, page, { count: this.count, wanted, only: redo ? own : "" });
+        if (found && !(wanted && wanted === own && this.parsed?.provider === own)) partials.set(page.index, { ...found, follow: !!wanted });
+      }
+    }
+
+    /** Layouts for these pages that need no parsing: this file's own pages, then the paper's other copies. */
+    async collectLayouts(reference, indices, { redo = false } = {}) {
+      const sources = this.paper?.layouts?.length;
+      if (!sources && !this.needsDocumentParse() && !this.parsed?.legacy && !this.parsed?.fallback) return null;
+      const partials = await this.partialLayouts(reference);
+      const own = DeepRead.RangeParser.layoutKey();
+      if (redo) for (const index of indices) if ((partials.get(index)?.provider || own) !== own) partials.delete(index);
+      if (!sources) return partials;
+      const pdf = this.session.pdfAdapter().pdfDocument;
+      for (const index of indices) {
+        const [data, saved] = await Promise.all([
+          pdf.getPageData({ pageIndex: index }),
+          redo ? null : DeepRead.Store.comparisonData(this.session.key, reference.fingerprint, slotFor(index, reference.language, this.cacheSuffix))
+        ]);
+        await this.reuseLayouts([{ index, chars: data.chars || [], view: data.viewBox || reference.view, saved }], partials, { redo });
+      }
+      return partials;
+    }
+
+    /** Saves passages taken over from another copy as this page's own. */
+    async keepAdopted(page) {
+      const list = page.adopted;
+      if (!list?.length || !page.fingerprint) return;
+      page.adopted = null;
+      try {
+        const at = new Map(list.map((item) => [item.unit, item.at]));
+        const units = page.units.filter((unit) => at.has(unit));
+        const saved = await DeepRead.Store.mergeComparisonTranslations(this.session.key, page.fingerprint,
+          slotFor(page.index, page.language, this.cacheSuffix), PLAN.records(units).map((row, i) => ({ ...row, at: at.get(units[i]) })), page.saved);
+        if (saved) page.saved = saved;
+      } catch (error) { DeepRead.log("Could not keep reused translations", String(error)); }
+    }
+
     setStatus(text, tone = "") {
       if (!this.status) return;
       this.status.textContent = text;
@@ -541,6 +620,7 @@
       this.target = null;
       this.scopedParse = null;
       this.termCache = null;
+      this.paper = null;
       this.controller = null;
       this.following = null;
       this.doc.getElementById("deepread-parallel-css")?.remove();
@@ -778,6 +858,7 @@
         DeepRead.Store.hasComparisonBackup(this.session.key, fingerprint, slot),
         DeepRead.PaperStyles.resolve(this.session),
         DeepRead.PaperType.ready(surface.doc, language),
+        this.loadPaper(fingerprint, language),
         enrichTask
       ]);
       if (token.signal.aborted) return;
@@ -816,7 +897,7 @@
       target.stage.style.height = height + "px";
       const { figures, tables } = this.translationScope;
       const [partials] = await Promise.all([
-        this.needsDocumentParse() || this.parsed?.legacy || this.parsed?.fallback
+        this.needsDocumentParse() || this.parsed?.legacy || this.parsed?.fallback || this.paper?.layouts?.length
           ? this.partialLayouts(page)
           : null,
         figures
@@ -824,8 +905,13 @@
           : tables ? DeepRead.FigureOCR.restoreCached(this, page) : null
       ]);
       if (token.signal.aborted) return;
-      if (partials) page.partial = partials.get(index);
+      if (partials) {
+        await this.reuseLayouts([page], partials);
+        page.partial = partials.get(index);
+      }
       this.prepareUnits(page);
+      await this.keepAdopted(page);
+      if (token.signal.aborted) return;
       page.restoreLabels = async signal => {
         try {
           const lib = raw(win).pdfjsLib, replay = (canvas, filter) => renderInto(canvas, page.rasterScale || 1.5, filter);
@@ -876,7 +962,7 @@
     }
 
     needsParse(page=this.page) {
-      return this.needsDocumentParse() && !page?.partial && (!page?.bibliographyOnly || DeepRead.prefs.parserConfig().provider === "paddleocr");
+      return this.needsDocumentParse() && !page?.partial && page?.saved?.layout !== "builtin" && (!page?.bibliographyOnly || DeepRead.prefs.parserConfig().provider === "paddleocr");
     }
 
     partialLayouts(page) {
@@ -892,17 +978,22 @@
 
     prepareUnits(page) {
       const s = this.session;
-      const provider = DeepRead.RangeParser.layoutKey();
       const oldData = this.legacyData;
+      const builtin = page.saved?.layout === "builtin" && !oldData?.contentList?.length;
+      let provider = builtin ? "builtin" : DeepRead.RangeParser.layoutKey();
       let source = oldData?.contentList;
-      if (!source?.length && this.parsed?.provider === provider) source = this.parsed.items;
-      const usePartial = page.partial && !oldData?.contentList?.length && (!source?.length || this.parsed?.legacy || this.parsed?.fallback);
-      if (usePartial) source = page.partial.items;
+      if (!source?.length && !builtin && this.parsed?.provider === provider) source = this.parsed.items;
+      const usePartial = page.partial && !builtin && !oldData?.contentList?.length &&
+        (page.partial.follow || !source?.length || this.parsed?.legacy || this.parsed?.fallback);
+      if (usePartial) {
+        source = page.partial.items;
+        provider = page.partial.provider || provider;
+      }
       let paragraphs = (oldData?.hierarchicalData?.find((p) => p.pageIndex === page.index)?.paragraphs || []).map((p) => ({ ...p, pageIndex: page.index }));
       const { figures, tables } = this.translationScope;
       let items = [];
       if (source?.length) items = DeepRead.ParallelVisual.pageItems(source,page.index);
-      else if (!paragraphs.length && !page.partial) items = DeepRead.TextLayerParser.buildContentList(
+      else if (!paragraphs.length && !usePartial) items = DeepRead.TextLayerParser.buildContentList(
         [{ pageIndex: page.index, viewBox: page.view, chars: page.chars }], {includePublicationNotes:true});
       if (!oldData?.contentList?.length && (usePartial ? page.partial.fallback : this.parsed?.fallback))
         items = DeepRead.TextLayerParser.restoreCachedParagraphs(items, page);
@@ -934,7 +1025,9 @@
         }
       }
       const styles = DeepRead.PaperStyles;
-      const documentItems = oldData?.contentList?.length ? oldData.contentList : this.parsed?.items?.length ? this.parsed.items : items;
+      const documentItems = oldData?.contentList?.length ? oldData.contentList
+        : usePartial && page.partial.document?.length ? page.partial.document
+        : !builtin && this.parsed?.items?.length ? this.parsed.items : items;
       const structure = styles.documentStructure(documentItems);
       const cover = documentItems.some(it=>it.page_idx===0 && it.text_level===1) ? documentItems : styles.cover(s);
       items = PLAN.restoreRunningTitle(page,items,cover);
@@ -942,7 +1035,7 @@
         item.image_caption?.some(text=>/^Fig(?:ure)?\.?\s+\d+/iu.test(text)));
       const saved = page.saved?.translations ?? page.saved;
       page.units = PLAN.plan({ paragraphs, items, nativeParser:nativeParser || !!printed, chars: page.chars, view: page.view, language: page.language, rasterLabels:page.rasterLabels, figureLabels:figures, clippedLabels:page.clippedLabels, panelColors:page.panelColors, saved,
-        reuse: !page.saved?.generation && (!oldData?.language || oldData.language === page.language), continuationFor: (p) => s.continuationFor(p) });
+        reuse: !page.saved?.generation && !page.saved?.resetAt && (!oldData?.language || oldData.language === page.language), continuationFor: (p) => s.continuationFor(p) });
       const count = page.units.filter(u=>u.layoutPart!=="runningTitle").length;
       const bibliography = (structure?.referenceBoxes.get(page.index) || [])
         .map(bbox => PLAN.fromPermille(bbox, page.view)).filter(Boolean);
@@ -983,6 +1076,8 @@
           PLAN.hydrate(page.units, saved);
         }
       }
+      page.adopted = PLAN.adopt(page.units, this.paper?.library, {
+        index: page.index, resetAt: page.saved?.resetAt, entries: Array.isArray(saved) ? saved : [] });
       if (page.styleProfile) {
         const userUnit = Math.hypot(page.transform[0],page.transform[1]);
         styles.classify(page.units,page.styleProfile,structure,page.view,userUnit);
@@ -1072,7 +1167,9 @@
       page.busy = true;
       try {
         const saved = await DeepRead.Store.mergeComparisonTranslations(this.session.key, page.fingerprint,
-          slotFor(page.index,page.language,this.cacheSuffix), PLAN.records([updated]), page.saved, {review:true});
+          slotFor(page.index,page.language,this.cacheSuffix),
+          // Taking back a correction must also win over the corrected copy on other devices.
+          PLAN.records([updated]).map(row => undo && !row.manual ? {...row,undone:true} : row), page.saved, {review:true});
         if (!saved) throw new Error(tr("这段译文已在另一窗口更新，请重新打开校译。", "This passage was updated in another reader. Reopen translation review."));
         Object.assign(unit,updated);
         page.saved = saved;
@@ -1293,6 +1390,8 @@
           slotFor(index, referencePage.language, this.cacheSuffix)
         )
       ]);
+      if (!partials && this.paper?.layouts?.length) partials = await this.partialLayouts(referencePage);
+      if (partials) await this.reuseLayouts([{ index, chars: data?.chars || [], view: geometry.view, saved }], partials);
       const partial = partials?.get(index) || null;
       const hasParsed = !!(partial?.items?.length ||
         this.parsed?.items?.some((it) => it.page_idx === index) ||
@@ -1308,6 +1407,7 @@
         partial
       };
       this.prepareUnits(neighbour);
+      await this.keepAdopted(neighbour);
       return neighbour.units?.length ? neighbour : null;
     }
 
@@ -1561,9 +1661,11 @@
           adapter.pdfDocument.getPage(nextIndex + 1),
           adapter.pdfDocument.getPageData({ pageIndex: nextIndex }),
           DeepRead.Store.comparisonData(this.session.key, current.fingerprint, slotFor(nextIndex, current.language, this.cacheSuffix)),
-          this.needsDocumentParse() || this.parsed?.legacy || this.parsed?.fallback ? this.partialLayouts(current) : null
+          this.needsDocumentParse() || this.parsed?.legacy || this.parsed?.fallback || this.paper?.layouts?.length
+            ? this.partialLayouts(current) : null
         ]);
         if (signal.aborted || !this.root) return;
+        if (partials) await this.reuseLayouts([{ index: nextIndex, chars: data.chars || [], view: geometry.view, saved }], partials);
         const nextPage = {
           index: nextIndex,
           language: current.language,
@@ -1583,6 +1685,7 @@
           nextPage.partial = partials.get(nextIndex);
         }
         this.prepareUnits(nextPage);
+        await this.keepAdopted(nextPage);
         if (!nextPage.units.some((u) => !u.translation)) return;
         const limit = Math.max(1, Math.min(4, Math.floor(DeepRead.prefs.llmConfig().concurrency)));
         const request = translationTransport(limit, signal);
@@ -1800,9 +1903,10 @@
       this.prefetchJob = null;
       try {
         const cfg = DeepRead.prefs.parserConfig();
+        const partials = await this.collectLayouts(current, selected, { redo: restart });
+        if (signal.aborted) return false;
         if (cfg.provider === "paddleocr" && this.needsDocumentParse() && !cfg.paddleToken) {
-          const existing = await this.partialLayouts(current);
-          if (selected.some(i => !existing.has(i))) throw new Error(tr("请填写 PaddleOCR 的 AI Studio Token", "Enter the PaddleOCR AI Studio token"));
+          if (selected.some(i => !partials.has(i))) throw new Error(tr("请填写 PaddleOCR 的 AI Studio Token", "Enter the PaddleOCR AI Studio token"));
         }
         if (restart) {
           this._stitchLocks?.clear();
@@ -1819,10 +1923,9 @@
           }
         }
         if (signal.aborted) return false;
-        let partials;
         const missingDocument = this.needsDocumentParse() || this.parsed?.legacy;
         if (missingDocument && !DeepRead.LLM.isConfigured()) throw new Error(DeepRead.t("error.noLLM"));
-        if (missingDocument || this.parsed?.fallback) partials = await this.partialLayouts(current);
+        if (restart && selected.includes(current.index)) current.partial = partials?.get(current.index);
         if (missingDocument && (restricted || partials.size)) {
           const parse = () => DeepRead.RangeParser.fill(this, current, selected, partials, signal);
           if (!restart && selected.includes(current.index) && !partials.has(current.index))
@@ -1834,8 +1937,9 @@
             this.prepareUnits(current);
             this.paint();
           }
-          if (!restricted) {
-            const provider = DeepRead.RangeParser.layoutKey();
+          const provider = DeepRead.RangeParser.layoutKey();
+          // Pages taken over from another parser stay separate: each parser's boxes are read differently.
+          if (!restricted && selected.every((i) => (partials.get(i).provider || provider) === provider)) {
             const items = selected.flatMap((i) => partials.get(i).items);
             const fallback = selected.some((i) => partials.get(i).fallback);
             this.parsed = { provider, items, fallback, fingerprint: current.fingerprint };
@@ -1882,7 +1986,8 @@
                 let page = current;
                 if (reset) {
                   const cleared = await DeepRead.Store.restartComparisonTranslations(
-                    this.session.key, current.fingerprint, current.language, [index], suffix, doBackup, { clearTerms: false }
+                    this.session.key, current.fingerprint, current.language, [index], suffix, doBackup,
+                    { clearTerms: false, layout: DeepRead.RangeParser.layoutKey() }
                   );
                   if (cleared.backedUp?.length) backedUp.set(index, cleared.generation);
                   if (signal.aborted || this.book !== token) return;
@@ -1933,6 +2038,7 @@
                   };
                   if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
                   this.prepareUnits(page);
+                  await this.keepAdopted(page);
                 }
                 await this.translateUnits(page, signal, pageConcurrency, glossary, selection, request, partials);
                 if (signal.aborted) return;
@@ -2001,6 +2107,7 @@
           const message = this.status.textContent;
           const tone = this.status.dataset.tone || "";
           this.book = null;
+          if (restart) this.paper = null; // Layouts and translations were just redone.
           this.hideProgress();
           this.bookButton.textContent = tr("翻译全文", "Translate all pages");
           this.updateStatus();
@@ -2393,7 +2500,10 @@
       if (this.pageJob) this.showProgress(translated, total, tr("处", "units"));
       const position = tr(`第 ${page.index + 1} / ${this.count} 页`, `Page ${page.index + 1} / ${this.count}`);
       const parser = DeepRead.prefs.parserConfig();
-      const label = parser.provider === "paddleocr" ? parser.paddleModel : parser.provider;
+      const used = page.partial?.provider;
+      const label = used && used !== DeepRead.RangeParser.layoutKey()
+        ? tr(`沿用本文已有版面（${decodeURIComponent(used.replace(/^paddleocr:/u, ""))}）`, `Using this paper's saved layout (${decodeURIComponent(used.replace(/^paddleocr:/u, ""))})`)
+        : parser.provider === "paddleocr" ? parser.paddleModel : parser.provider;
       this.setStatus(
         position + " · " + label + " · " + (parse ? tr("待解析", "Awaiting parsing")
           : total ? tr(`已译 ${translated}/${total} 处`, `${translated}/${total} translated`)
@@ -2559,6 +2669,7 @@
             };
           }
         }
+        await this.loadPaper(fingerprint, language);
         const cfg = DeepRead.prefs.parserConfig();
         const refPage = { index: 0, language, fingerprint, view: [0, 0, 612, 792], chars: [], saved: null, partial: null };
         const [g0, d0] = await Promise.all([
@@ -2568,9 +2679,9 @@
         refPage.view = g0.view;
         refPage.chars = d0.chars || [];
         const allIndices = Array.from({ length: count }, (_, i) => i);
+        const partials = await this.collectLayouts(refPage, allIndices, { redo: restart });
         if (cfg.provider === "paddleocr" && this.needsDocumentParse() && !cfg.paddleToken) {
-          const existing = await this.partialLayouts(refPage);
-          if (allIndices.some((i) => !existing.has(i))) {
+          if (allIndices.some((i) => !partials.has(i))) {
             throw Object.assign(new Error(tr("请填写 PaddleOCR 的 AI Studio Token", "Enter the PaddleOCR AI Studio token")), { noRetry: true });
           }
         }
@@ -2580,20 +2691,20 @@
           this.termCache = null;
         }
         if (signal.aborted) return { status: "aborted", visited: 0, total: count, failedPages: [], skipped: false };
-        let partials = null;
         const missingDocument = this.needsDocumentParse() || this.parsed?.legacy;
-        if (missingDocument || this.parsed?.fallback) partials = await this.partialLayouts(refPage);
         if (missingDocument && partials?.size) {
           onStatus?.(tr("正在解析文档结构…", "Parsing document layout…"));
           await DeepRead.RangeParser.fill(this, refPage, allIndices, partials, signal);
           if (signal.aborted) return { status: "aborted", visited: 0, total: count, failedPages: [], skipped: false };
-          const items = allIndices.flatMap((i) => partials.get(i)?.items || []);
-          const fallback = allIndices.some((i) => partials.get(i)?.fallback);
-          this.parsed = { provider: DeepRead.RangeParser.layoutKey(), items, fallback, fingerprint };
-          await DeepRead.Store.saveComparisonData(
-            this.session.key, fingerprint, `parse:${DeepRead.RangeParser.layoutKey()}`, { version: 3, items, fallback }
-          );
-          if (!fallback) await DeepRead.Store.deleteRangeParses(this.session.key, fingerprint, DeepRead.RangeParser.layoutKey());
+          if (allIndices.every((i) => (partials.get(i)?.provider || provider) === provider)) {
+            const items = allIndices.flatMap((i) => partials.get(i)?.items || []);
+            const fallback = allIndices.some((i) => partials.get(i)?.fallback);
+            this.parsed = { provider, items, fallback, fingerprint };
+            await DeepRead.Store.saveComparisonData(
+              this.session.key, fingerprint, `parse:${provider}`, { version: 3, items, fallback }
+            );
+            if (!fallback) await DeepRead.Store.deleteRangeParses(this.session.key, fingerprint, provider);
+          }
         } else if (missingDocument) {
           onStatus?.(tr("正在解析文档结构…", "Parsing document layout…"));
           await this.parseDocument(refPage, signal);
@@ -2622,7 +2733,8 @@
                 let saved;
                 if (restart && attempt === 1) {
                   const reset = await DeepRead.Store.restartComparisonTranslations(
-                    this.session.key, fingerprint, language, [index], suffix, doBackup, { clearTerms: false }
+                    this.session.key, fingerprint, language, [index], suffix, doBackup,
+                    { clearTerms: false, layout: DeepRead.RangeParser.layoutKey() }
                   );
                   if (reset.backedUp?.length) backedUp.set(index, reset.generation);
                   saved = reset;
@@ -2647,6 +2759,7 @@
                 };
                 if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
                 this.prepareUnits(page);
+                await this.keepAdopted(page);
                 if (!page.units.length) {
                   originals++;
                 } else if (!restart && !page.units.some((u) => !u.translation)) {
@@ -2705,6 +2818,7 @@
         this._onStage = prevOnStage;
         if (!hadLiveUI) this.status = prevStatus;
         if (this.book === controller) this.book = null;
+        if (restart) this.paper = null;
       }
     }
 

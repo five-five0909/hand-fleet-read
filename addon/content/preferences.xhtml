@@ -276,38 +276,75 @@
 			</html:details>
 		</groupbox>
 
-		<!-- WebDAV cross-device cache sync -->
+		<!-- Manual sync of the paper cache: object storage or WebDAV -->
 		<groupbox aria-labelledby="deepread-sync-title">
-			<label><html:h2 id="deepread-sync-title">WebDAV 跨设备同步</html:h2></label>
-			<html:div class="deepread-pref-hint">把翻译与 OCR 解析缓存按论文分片同步到 WebDAV 的独立目录（/hand-fleet-read/），绝不同步运行中的 SQLite 文件，也不污染 Zotero 附件列表。同一页两台设备冲突时优先保留人工校译，否则保留较新版本。</html:div>
+			<label><html:h2 id="deepread-sync-title" data-l10n-id="deepread-sync-title"/></label>
+			<html:div class="deepread-pref-hint" data-l10n-id="deepread-sync-hint"/>
 			<hbox align="center" class="deepread-pref-row">
-				<label control="deepread-sync-mode" value="同步源："/>
-				<menulist id="deepread-sync-mode" preference="extensions.zotero.deepread.sync.webdav.mode">
+				<label control="deepread-sync-provider" data-l10n-id="deepread-sync-provider-label" class="deepread-pref-label"/>
+				<menulist id="deepread-sync-provider" preference="extensions.zotero.deepread.sync.provider">
 					<menupopup>
-						<menuitem label="复用 Zotero WebDAV 设置（推荐）" value="zotero"/>
-						<menuitem label="使用自定义 WebDAV 地址" value="custom"/>
+						<menuitem data-l10n-id="deepread-sync-provider-oss" value="oss"/>
+						<menuitem data-l10n-id="deepread-sync-provider-webdav" value="webdav"/>
 					</menupopup>
 				</menulist>
 			</hbox>
-			<html:div id="deepread-sync-detected" class="deepread-pref-hint"/>
-			<html:div id="deepread-sync-override" class="deepread-sync-fields">
+			<html:div id="deepread-sync-oss" class="deepread-sync-fields">
 				<hbox align="center" class="deepread-pref-row">
-					<label control="deepread-sync-url" value="WebDAV 地址：" class="deepread-pref-label"/>
-					<html:input id="deepread-sync-url" type="url" flex="1" preference="extensions.zotero.deepread.sync.webdav.url" placeholder="https://dav.jianguoyun.com/dav/zotero"/>
+					<label control="deepread-sync-oss-kind" data-l10n-id="deepread-sync-oss-kind-label" class="deepread-pref-label"/>
+					<menulist id="deepread-sync-oss-kind" preference="extensions.zotero.deepread.sync.oss.kind">
+						<menupopup>
+							<menuitem data-l10n-id="deepread-sync-oss-kind-aliyun" value="aliyun"/>
+							<menuitem data-l10n-id="deepread-sync-oss-kind-s3" value="s3"/>
+						</menupopup>
+					</menulist>
 				</hbox>
 				<hbox align="center" class="deepread-pref-row">
-					<label control="deepread-sync-username" value="用户名：" class="deepread-pref-label"/>
-					<html:input id="deepread-sync-username" type="text" flex="1" preference="extensions.zotero.deepread.sync.webdav.username"/>
+					<label control="deepread-sync-oss-bucket" data-l10n-id="deepread-sync-oss-bucket-label" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-oss-bucket" type="text" flex="1" preference="extensions.zotero.deepread.sync.oss.bucket"/>
 				</hbox>
 				<hbox align="center" class="deepread-pref-row">
-					<label control="deepread-sync-password" value="密码 / 应用密码：" class="deepread-pref-label"/>
-					<html:input id="deepread-sync-password" type="password" flex="1" preference="extensions.zotero.deepread.sync.webdav.password" placeholder="复用 Zotero 钥匙串失败时填写"/>
+					<label control="deepread-sync-oss-region" data-l10n-id="deepread-sync-oss-region-label" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-oss-region" type="text" flex="1" preference="extensions.zotero.deepread.sync.oss.region" placeholder="cn-hangzhou"/>
 				</hbox>
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-oss-endpoint" data-l10n-id="deepread-sync-oss-endpoint-label" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-oss-endpoint" type="text" flex="1" preference="extensions.zotero.deepread.sync.oss.endpoint" placeholder="https://"/>
+				</hbox>
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-oss-id" data-l10n-id="deepread-sync-oss-id-label" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-oss-id" type="text" flex="1" preference="extensions.zotero.deepread.sync.oss.accessKeyId"/>
+				</hbox>
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-oss-secret" data-l10n-id="deepread-sync-oss-secret-label" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-oss-secret" type="password" flex="1" preference="extensions.zotero.deepread.sync.oss.accessKeySecret"/>
+				</hbox>
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-oss-prefix" data-l10n-id="deepread-sync-oss-prefix-label" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-oss-prefix" type="text" flex="1" preference="extensions.zotero.deepread.sync.oss.prefix" placeholder="hand-fleet-read"/>
+				</hbox>
+				<html:div id="deepread-sync-oss-hint" class="deepread-pref-hint"/>
+			</html:div>
+			<html:div id="deepread-sync-webdav" class="deepread-sync-fields" hidden="hidden">
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-webdav-url" data-l10n-id="deepread-sync-webdav-url-label" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-webdav-url" type="url" flex="1" preference="extensions.zotero.deepread.sync.webdav.url" placeholder="https://dav.jianguoyun.com/dav"/>
+				</hbox>
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-webdav-username" data-l10n-id="deepread-sync-webdav-username-label" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-webdav-username" type="text" flex="1" preference="extensions.zotero.deepread.sync.webdav.username"/>
+				</hbox>
+				<hbox align="center" class="deepread-pref-row">
+					<label control="deepread-sync-webdav-password" data-l10n-id="deepread-sync-webdav-password-label" class="deepread-pref-label"/>
+					<html:input id="deepread-sync-webdav-password" type="password" flex="1" preference="extensions.zotero.deepread.sync.webdav.password"/>
+				</hbox>
+				<html:div class="deepread-pref-hint" data-l10n-id="deepread-sync-webdav-hint"/>
 			</html:div>
 			<html:div class="deepread-pref-row deepread-pref-buttons deepread-cache-actions">
-				<button id="deepread-sync-test" label="测试连接"/>
-				<button id="deepread-sync-preview" label="预览差异"/>
-				<button id="deepread-sync-now" label="立即同步"/>
+				<button id="deepread-sync-test" data-l10n-id="deepread-sync-test"/>
+				<button id="deepread-sync-preview" data-l10n-id="deepread-sync-preview"/>
+				<button id="deepread-sync-now" data-l10n-id="deepread-sync-now"/>
+				<button id="deepread-sync-stop" data-l10n-id="deepread-sync-stop" hidden="true"/>
 				<html:span id="deepread-sync-status" class="deepread-pref-hint" role="status"/>
 			</html:div>
 			<html:div id="deepread-sync-log" class="deepread-health-panel" hidden="hidden"/>

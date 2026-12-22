@@ -288,8 +288,10 @@ E2E.run = async function () {
           finished.generation === partial.generation && finished.translations.some(row => row.text === "本轮续译正文。") &&
           parsed.length === 2 && !(await record(1)) && JSON.stringify(await record(2)) === JSON.stringify(otherPage));
       const restored = await D.Store.restoreComparisonBackup(s.key, fp, "page:0:zh");
+      // A restored passage gets a new time, so that a sync does not prefer the abandoned run.
+      const undated = rows => JSON.stringify(rows.map(row => ({ ...row, at: undefined })));
       check("restoring preserves old translations and invalidates late replies",
-        JSON.stringify(restored.translations) === JSON.stringify(cached.translations ?? cached) &&
+        undated(restored.translations) === undated(cached.translations ?? cached) &&
         !(await D.Store.mergeComparisonTranslations(s.key, fp, "page:0:zh", finished.translations, finished)) &&
         !(await D.Store.comparisonData(s.key, fp, "backup:page:0:zh")));
       const isolated = ":profile:test";
@@ -304,7 +306,7 @@ E2E.run = async function () {
       const failed = await c.translateBook([0], {restart:true});
       const afterFailure = await record(0);
       check("empty retranslation restores the previous page automatically", !failed &&
-        JSON.stringify(afterFailure.translations) === JSON.stringify(restored.translations) &&
+        undated(afterFailure.translations) === undated(restored.translations) &&
         !(await D.Store.hasComparisonBackup(s.key, fp, "page:0:zh")));
     } finally {
       D.LLM.complete = intercepted;

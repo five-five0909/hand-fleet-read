@@ -97,6 +97,7 @@ assert.equal(output[0].continuation.translation, "一份跨页的连贯译文。
 let requests = 0;
 D.LLM = { isConfigured: () => true, complete: async () => { requests++; } };
 D.Store = { getPaper: async () => ({ hierarchical_data: compact }), hasComparisonData: async () => true };
+D.util = { ...D.util, pdfReady: async () => {} };
 const reader = { _internalReader: { _primaryView: {} } };
 const reopened = new D.Session(reader);
 Object.defineProperty(reopened, "key", { value: "legacy" });

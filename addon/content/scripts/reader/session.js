@@ -218,6 +218,7 @@
       const view = internal?._primaryView;
       if (!view) throw new Error("no primary view");
       await view.initializedPromise;
+      await DeepRead.util.pdfReady(view, { stopped: () => this.destroyed });
       this.view = view;
 
       const stored = await DeepRead.Store.getPaper(this.key);

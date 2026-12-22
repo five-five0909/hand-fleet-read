@@ -3,6 +3,14 @@
 
 var chromeHandle;
 
+function registerManifestFile(uri) {
+  const jar = uri instanceof Components.interfaces.nsIJARURI;
+  const { file } = (jar ? uri.JARFile : uri).QueryInterface(Components.interfaces.nsIFileURL);
+  const location = jar ? file : file.parent;
+  Components.manager.addBootstrappedManifestLocation(location);
+  return { destruct: () => Components.manager.removeBootstrappedManifestLocation(location) };
+}
+
 function install() {}
 
 async function startup({ id, version, rootURI }) {
@@ -11,10 +19,16 @@ async function startup({ id, version, rootURI }) {
   const aomStartup = Components.classes["@mozilla.org/addons/addon-manager-startup;1"]
     .getService(Components.interfaces.amIAddonManagerStartup);
   const manifestURI = Services.io.newURI(rootURI + "manifest.json");
-  chromeHandle = aomStartup.registerChrome(manifestURI, [
-    // contentaccessible: the reader/PDF documents (resource://) load our KaTeX stylesheet and fonts.
-    ["content", "deepread", rootURI + "content/", "contentaccessible=yes"],
-  ]);
+  try {
+    chromeHandle = aomStartup.registerChrome(manifestURI, [
+      // contentaccessible: the reader/PDF documents (resource://) load our KaTeX stylesheet and fonts.
+      ["content", "deepread", rootURI + "content/", "contentaccessible=yes"],
+    ]);
+  }
+  catch (e) {
+    // Zotero 7 (Firefox 115) rejects that flag here but still reads it from chrome.manifest.
+    chromeHandle = registerManifestFile(manifestURI);
+  }
 
   // Privileged globals the bootstrap sandbox does not expose by default.
   const globalNames = [

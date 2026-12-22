@@ -65,7 +65,7 @@
       const link = element(doc, "link");
       link.rel = "stylesheet";
       link.href = DeepRead.util.styleURL(url);
-      link.onload = resolve;
+      link.onload = () => DeepRead.util.embedFonts(doc, link).then(resolve, reject);
       link.onerror = () => reject(new Error("Could not load " + url));
       doc.head.append(link);
     });

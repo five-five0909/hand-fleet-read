@@ -8,19 +8,13 @@
   async function load(key, fingerprint, provider) {
     if (!fingerprint) return new Map();
     const start = prefix(provider);
-    const share = DeepRead.prefs?.get?.("cache.shareByFingerprint") !== false;
+    // Only this file's own pages. Layouts of other copies are checked page by page in DeepRead.Papers.
     const primary = DeepRead.Store._primaryFingerprint?.(fingerprint) || "";
-    const fpClause = primary ? "(fingerprint=? OR fingerprint=? OR fingerprint LIKE ?)" : "fingerprint=?";
-    const fpParams = primary ? [fingerprint, primary, primary + "/%"] : [fingerprint];
-    const rows = share
-      ? await DeepRead.Store.db.queryAsync(
-          `SELECT attachment_key, slot, payload FROM comparison_cache WHERE ${fpClause} AND slot LIKE ? ORDER BY CASE WHEN attachment_key=? THEN 0 ELSE 1 END, CASE WHEN fingerprint=? THEN 0 ELSE 1 END, updated_at DESC`,
-          [...fpParams, start + "%", key, fingerprint]
-        )
-      : await DeepRead.Store.db.queryAsync(
-          `SELECT attachment_key, slot, payload FROM comparison_cache WHERE attachment_key=? AND ${fpClause} AND slot LIKE ? ORDER BY CASE WHEN fingerprint=? THEN 0 ELSE 1 END, updated_at DESC`,
-          [key, ...fpParams, start + "%", fingerprint]
-        );
+    const rows = await DeepRead.Store.db.queryAsync(
+      `SELECT slot, payload FROM comparison_cache WHERE ((attachment_key=? AND (fingerprint=? OR fingerprint LIKE ?)) OR (fingerprint=? AND ?)) AND slot LIKE ? ORDER BY CASE WHEN attachment_key=? THEN 0 ELSE 1 END, CASE WHEN fingerprint=? THEN 0 ELSE 1 END, updated_at DESC`,
+      [key, fingerprint, (primary || fingerprint) + "/%", fingerprint,
+        DeepRead.prefs?.get?.("cache.shareByFingerprint") !== false ? 1 : 0, start + "%", key, fingerprint]
+    );
     const pages = new Map();
     for (const row of rows || []) {
       if (!row.slot.startsWith(start)) continue;

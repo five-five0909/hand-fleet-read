@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "hand-fleet-read",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "在 Zotero 原生阅读器里对照原文与译文，按页或全文翻译，导出译文或双语 PDF。",
   "author": "five-five0909",
   "icons": {
@@ -12,7 +12,7 @@
     "zotero": {
       "id": "deepread@lsy-aia.github.io",
       "strict_min_version": "7.0",
-      "strict_max_version": "10.*",
+      "strict_max_version": "11.*",
       "update_url": "https://raw.githubusercontent.com/five-five0909/hand-fleet-read/main/update.json"
     }
   },

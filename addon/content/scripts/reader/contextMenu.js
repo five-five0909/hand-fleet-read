@@ -55,6 +55,21 @@
     }
   }
 
+  async function syncSelected(attachments, win) {
+    const show = (text, tone) => DeepRead.Toast?.show?.(win?.document, text, tone);
+    if (!DeepRead.Sync.configured()) {
+      show(tr("请先在「设置 → hand-fleet-read → 缓存同步」里填写 OSS 或 WebDAV。", "Set up OSS or WebDAV first: Settings → hand-fleet-read → Cache sync."), "error");
+      return;
+    }
+    show(tr(`正在同步 ${attachments.length} 篇的译文缓存…`, `Syncing the cache of ${attachments.length} PDF(s)…`), "info");
+    try {
+      const result = await DeepRead.Sync.syncItems(attachments);
+      show(DeepRead.Sync.describe(result) + (result.failures[0] ? ` · ${result.failures[0].error}` : ""), result.failures.length ? "error" : "info");
+    } catch (error) {
+      show(tr("同步失败：", "Sync failed: ") + String(error?.message || error), "error");
+    }
+  }
+
   function createXulEl(doc, tag, attrs = {}) {
     const node = doc.createElementNS(XUL_NS, tag);
     for (const [k, v] of Object.entries(attrs)) {
@@ -88,13 +103,14 @@
       const sep = createXulEl(doc, "menuseparator", { id: "dr-ctx-sep" });
       const expItem = createXulEl(doc, "menuitem", { id: "dr-ctx-export", label: tr("导出双语 PDF 到附件", "Attach bilingual PDF") });
       const batchItem = createXulEl(doc, "menuitem", { id: "dr-ctx-batch", label: tr("批量翻译所选文献…", "Batch translate selected…") });
+      const syncItem = createXulEl(doc, "menuitem", { id: "dr-ctx-sync", label: tr("同步译文缓存（云端）", "Sync translation cache (cloud)") });
       const noPdfItem = createXulEl(doc, "menuitem", {
         id: "dr-ctx-nopdf",
         disabled: true,
         hidden: true,
         label: tr("所选条目没有 PDF 附件（仅支持 PDF，不支持 EPUB）", "No PDF attachment (PDF only, EPUB is not supported)")
       });
-      const actionItems = [openItem, trItem, reItem, sep, expItem, batchItem];
+      const actionItems = [openItem, trItem, reItem, sep, expItem, batchItem, syncItem];
 
       openItem.addEventListener("command", async () => {
         const atts = await DeepRead.BatchQueue.resolveAttachments(selectedItems(win));
@@ -120,7 +136,12 @@
         });
       });
 
-      popup.append(openItem, trItem, reItem, sep, expItem, batchItem, noPdfItem);
+      syncItem.addEventListener("command", async () => {
+        const atts = await DeepRead.BatchQueue.resolveAttachments(selectedItems(win));
+        if (atts.length) await syncSelected(atts, win);
+      });
+
+      popup.append(openItem, trItem, reItem, sep, expItem, batchItem, syncItem, noPdfItem);
       menu.append(popup);
       itemMenu.append(menu);
 
@@ -134,6 +155,7 @@
         // Set immediate default visibility before async cache lookup.
         const multi = items.length >= 2;
         noPdfItem.hidden = true;
+        syncItem.hidden = false;
         openItem.hidden = trItem.hidden = reItem.hidden = sep.hidden = expItem.hidden = multi;
         batchItem.hidden = !multi;
         const atts = await DeepRead.BatchQueue.resolveAttachments(items);

@@ -46,6 +46,25 @@ E2E.run = async function () {
     doc.querySelector(".dr-parallel-button").click();
     await waitFor(()=>session.comparison?.page?.units,12000,"open comparison before upgrading");
   }
+  // Translations made by the old version must still be there, passage by passage.
+  let before = null;
+  if (OLD.ParallelPage?.records && OLD.BatchQueue) {
+    OLD.prefs.set("parser.provider", "builtin");
+    OLD.LLM.isConfigured = () => true;
+    OLD.LLM.complete = async (args) => {
+      const text = args.messages[0].content, at = text.indexOf("["), list = at >= 0 ? JSON.parse(text.slice(at)) : [];
+      if (!list[0]?.id) return { content: JSON.stringify({ terms: [] }) };
+      return { content: JSON.stringify({ translations: list.map((u) => ({ id: u.id, translation: "旧版译文，" + "逐句对应原文的内容，".repeat(Math.ceil(u.source_text.split(/\s+/u).length / 10)) + (u.source_text.match(/⟦D+\d+⟧|\d+(?:\.\d+)?/gu) || []).join(" ") })) }) };
+    };
+    const session = OLD.Session.forReader(reader);
+    await session.init();
+    if (!session.comparison?.root) doc.querySelector(".dr-parallel-button").click();
+    await waitFor(() => session.comparison?.page?.units?.length, 12000, "comparison in the old version");
+    await session.comparison.translatePage();
+    before = session.comparison.page.units.map((u) => u.translation);
+    session.comparison.close();
+    if (!before.some(Boolean)) throw new Error("The old version translated nothing");
+  }
   const errors = [];
   const listener = { observe: (m) => { if (/deepread/i.test(String(m.message || m))) errors.push(String(m.message || m).slice(0, 300)); } };
   Services.console.registerListener(listener);
@@ -73,6 +92,11 @@ E2E.run = async function () {
     const view=await waitFor(()=>session.comparison?.native?.ready && session.comparison?.page?.units && session.comparison.native,12000,"native comparison after upgrading");
     if (view.left.pdfViewer.container.clientWidth<1 || view.right.pdfViewer.container.clientWidth<1)
       throw Error("An upgraded PDF pane collapsed");
+    if (before) {
+      const now = session.comparison.page.units.map((u) => u.translation);
+      step("translations of the old version are kept", { before: before.length, kept: now.filter(Boolean).length });
+      if (JSON.stringify(now) !== JSON.stringify(before)) throw new Error("Translations were lost by the upgrade");
+    }
     if(session.comparison.count>1){
       view.left.pdfViewer.currentPageNumber=2;
       await waitFor(()=>view.right.pdfViewer.currentPageNumber===2 && session.comparison.pageIndex===1,10000,"native page jump after upgrade");

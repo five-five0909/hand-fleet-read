@@ -1314,7 +1314,7 @@
         meta.className = "deepread-paper-meta";
         var title = document.createElementNS(HTML_NS, "div");
         title.className = "deepread-paper-title";
-        title.textContent = p.title + (p.deleted ? tr("（原条目已删）", " (deleted)") : "");
+        title.textContent = p.title + (p.deleted ? tr("（原条目已删）", " (deleted)") : p.cloud ? tr("（云端取回）", " (from the cloud)") : "");
         var sub = document.createElementNS(HTML_NS, "div");
         sub.className = "deepread-paper-sub";
         sub.textContent = tr(
@@ -1386,48 +1386,39 @@
     }, { once: true });
   }
 
-  function wireWebDAVSync() {
-    var modeEl = $("deepread-sync-mode");
-    var urlEl = $("deepread-sync-url");
-    var userEl = $("deepread-sync-username");
-    var passEl = $("deepread-sync-password");
-    var detectedEl = $("deepread-sync-detected");
-    var statusEl = $("deepread-sync-status");
-    var logEl = $("deepread-sync-log");
-    var testBtn = $("deepread-sync-test");
-    var previewBtn = $("deepread-sync-preview");
-    var syncBtn = $("deepread-sync-now");
+  function wireCloudSync() {
+    var testBtn = $("deepread-sync-test"), previewBtn = $("deepread-sync-preview"), syncBtn = $("deepread-sync-now"), stopBtn = $("deepread-sync-stop");
+    var statusEl = $("deepread-sync-status"), logEl = $("deepread-sync-log");
+    var providerEl = $("deepread-sync-provider"), kindEl = $("deepread-sync-oss-kind");
     if (!testBtn || !syncBtn) return;
-    var bindPrefInput = function (el, key) {
+    var api = Zotero.DeepRead, tr = api.bilingual, controller = null;
+    [["oss-bucket", "oss.bucket"], ["oss-region", "oss.region"], ["oss-endpoint", "oss.endpoint"], ["oss-id", "oss.accessKeyId"], ["oss-secret", "oss.accessKeySecret"],
+      ["oss-prefix", "oss.prefix"], ["webdav-url", "webdav.url"], ["webdav-username", "webdav.username"], ["webdav-password", "webdav.password"]].forEach(function (pair) {
+      var el = $("deepread-sync-" + pair[0]);
       if (!el) return;
-      el.value = String(Zotero.Prefs.get("deepread." + key) || "");
+      el.value = String(Zotero.Prefs.get("deepread.sync." + pair[1]) || "");
       el.addEventListener("input", function () {
-        Zotero.Prefs.set("deepread." + key, el.value.trim());
+        Zotero.Prefs.set("deepread.sync." + pair[1], el.value.trim());
+        showState();
       });
-    };
-    bindPrefInput(urlEl, "sync.webdav.url");
-    bindPrefInput(userEl, "sync.webdav.username");
-    bindPrefInput(passEl, "sync.webdav.password");
-    var tr = Zotero.DeepRead.bilingual;
-    var syncMod = function () { return Zotero.DeepRead && Zotero.DeepRead.Sync; };
-    function refreshDetected() {
-      var mod = syncMod();
-      if (!mod || !detectedEl) return;
-      var z = mod.zoteroWebDAVInfo();
+    });
+    function showState() {
+      var config = api.CloudStorage.resolveConfig(), problem = api.CloudStorage.missing(config);
+      $("deepread-sync-oss").hidden = config.provider !== "oss";
+      $("deepread-sync-webdav").hidden = config.provider !== "webdav";
+      $("deepread-sync-oss-hint").textContent = config.kind === "s3"
+        ? tr("访问域名填服务商给的 S3 地址，如 https://<账号>.r2.cloudflarestorage.com；腾讯云 COS 填带 Bucket 的完整域名。地域不确定时留空。",
+          "Enter the S3 endpoint of your provider. Tencent COS needs the full host name including the bucket. Leave the region empty if unsure.")
+        : tr("访问域名一般留空。2025-03-20 之后开通的阿里云账号，中国内地 Bucket 必须绑定自定义域名并填在这里（直接绑定 Bucket，不要套 CDN 缓存）。建议新建只能访问这个 Bucket 的 RAM 子账号，不要用主账号密钥。",
+          "Usually leave the endpoint empty. Alibaba Cloud accounts opened after 2025-03-20 must bind a custom domain to a mainland bucket and enter it here (no CDN cache in front). Use a RAM user limited to this bucket.");
+      [testBtn, previewBtn, syncBtn].forEach(function (b) { b.disabled = !!problem || !!controller; });
+      stopBtn.hidden = !controller;
+      if (controller) return;
       var last = String(Zotero.Prefs.get("deepread.sync.lastAt") || "");
-      var base = z.enabled
-        ? tr(
-            "已检测到 Zotero WebDAV：" + z.url + (z.hasPassword ? "（已读取钥匙串密码）" : "（未读到钥匙串密码，请在下方填写密码）"),
-            "Detected Zotero WebDAV: " + z.url + (z.hasPassword ? " (password loaded)" : " (enter password below)")
-          )
-        : tr("未检测到启用的 Zotero WebDAV，请先在 Zotero 同步设置启用或选择自定义地址。", "Zotero WebDAV not detected. Enable it in Zotero Sync settings or choose Custom.");
-      detectedEl.textContent = last ? base + tr(" · 上次同步：" + last.replace("T", " ").slice(0, 19), " · Last sync: " + last.slice(0, 19)) : base;
+      var when = last ? new Date(last).toLocaleString() : "";
+      statusEl.textContent = problem || (when ? tr("上次全部同步：" + when, "Last full sync: " + when) : "");
     }
-    function setBusy(busy) {
-      [testBtn, previewBtn, syncBtn].forEach(function (b) { if (b) b.disabled = !!busy; });
-    }
-    function appendLog(line, status) {
-      if (!logEl) return;
+    function log(line, status) {
       logEl.hidden = false;
       var row = document.createElementNS(HTML_NS, "div");
       row.className = "deepread-health-row";
@@ -1435,78 +1426,66 @@
       var icon = document.createElementNS(HTML_NS, "span");
       icon.className = "deepread-health-icon";
       icon.textContent = status === "ok" ? "✓" : status === "error" ? "×" : "•";
-      var txt = document.createElementNS(HTML_NS, "span");
-      txt.textContent = line;
-      row.append(icon, txt);
+      var text = document.createElementNS(HTML_NS, "span");
+      text.textContent = line;
+      row.append(icon, text);
       logEl.append(row);
+      logEl.scrollTop = logEl.scrollHeight;
     }
-    async function runSyncAction(fn) {
-      setBusy(true);
-      if (logEl) { logEl.textContent = ""; logEl.hidden = false; }
-      try {
-        await fn();
-      } catch (e) {
-        var msg = String((e && e.message) || e);
-        if (statusEl) statusEl.textContent = msg;
-        appendLog(msg, "error");
-      } finally {
-        setBusy(false);
-        refreshDetected();
+    async function act(task) {
+      if (controller) return;
+      controller = new AbortController();
+      logEl.textContent = "";
+      showState();
+      var message = "";
+      try { message = await task(controller.signal); }
+      catch (e) {
+        message = e && e.name === "AbortError" ? tr("已停止，已同步的部分有效。", "Stopped. What was synced so far is kept.") : String((e && e.message) || e);
+        log(message, "error");
       }
+      controller = null;
+      showState();
+      statusEl.textContent = message;
     }
-    if (modeEl) modeEl.addEventListener("command", refreshDetected);
+    var stage = function (ev) {
+      if (ev.total) statusEl.textContent = (ev.done || 0) + "/" + ev.total;
+      log(ev.text, ev.tone);
+    };
     testBtn.addEventListener("command", function () {
-      runSyncAction(async function () {
-        var mod = syncMod();
-        var cfg = mod.resolveConfig();
-        if (!cfg.url) {
-          throw new Error(tr("尚未检测到 WebDAV 地址。请先在 Zotero 同步设置中启用 WebDAV，或在下方填写自定义 WebDAV 地址。", "No WebDAV URL configured. Enable WebDAV in Zotero Sync settings or enter a custom URL below."));
-        }
-        if (cfg.missingPassword) {
-          throw new Error(tr("已检测到 Zotero WebDAV 地址，但未能从系统钥匙串自动读取密码，请在下方补充 WebDAV 密码。", "Detected Zotero WebDAV URL, but could not read password from keychain. Please enter it below."));
-        }
-        if (statusEl) statusEl.textContent = tr("正在测试 WebDAV 连接…", "Testing WebDAV…");
-        var res = await mod.createWebDAVTransport(cfg).test();
-        if (statusEl) statusEl.textContent = tr("连接成功！", "Connected!");
-        appendLog(tr("WebDAV 可读写：" + res.rootURL, "WebDAV ready: " + res.rootURL), "ok");
+      act(async function (signal) {
+        statusEl.textContent = tr("正在测试…", "Testing…");
+        var res = await api.CloudStorage.open().test(signal);
+        log(tr("写入、读取、删除都正常：", "Write, read and delete work: ") + res.root, "ok");
+        return tr("连接成功，可以同步。", "Connected. Ready to sync.");
       });
     });
-    if (previewBtn) previewBtn.addEventListener("command", function () {
-      runSyncAction(async function () {
-        var res = await syncMod().syncNow({
-          dryRun: true,
-          onStage: function (ev) {
-            appendLog("[" + ev.step + "/8] " + ev.label + (ev.detail ? "：" + ev.detail : ""), "info");
-          }
+    previewBtn.addEventListener("command", function () {
+      act(async function (signal) {
+        var res = await api.Sync.run({ dryRun: true, onStage: stage, signal: signal });
+        res.papers.slice(0, 30).forEach(function (p) {
+          log((p.push && p.pull ? tr("合并", "Merge") : p.pull ? tr("下载", "Download") : tr("上传", "Upload")) + " · " + p.title);
         });
-        if (statusEl) statusEl.textContent = tr(
-          "待上传 " + res.toUpload + " · 待下载 " + res.toDownload + " · 待合并 " + res.toMerge,
-          "Up " + res.toUpload + " · Down " + res.toDownload + " · Merge " + res.toMerge
-        );
+        if (res.papers.length > 30) log(tr("……还有 " + (res.papers.length - 30) + " 篇", "… and " + (res.papers.length - 30) + " more"));
+        return tr("待下载 " + res.toDownload + " 篇 · 待上传 " + res.toUpload + " 篇 · 待合并 " + res.toMerge + " 篇 · 云端共 " + res.cloud + " 篇（尚未改动任何内容）",
+          "Download " + res.toDownload + " · upload " + res.toUpload + " · merge " + res.toMerge + " · " + res.cloud + " in the cloud (nothing changed yet)");
       });
     });
     syncBtn.addEventListener("command", function () {
-      runSyncAction(async function () {
-        var res = await syncMod().syncNow({
-          dryRun: false,
-          onStage: function (ev) {
-            appendLog("[" + ev.step + "/8] " + ev.label + (ev.detail ? "：" + ev.detail : ""), "info");
-          }
-        });
-        if (res.failed > 0) {
-          res.failures.slice(0, 6).forEach(function (f) {
-            appendLog(f.file + ": " + f.error, "error");
-          });
-        } else {
-          appendLog(tr("全部同步成功（耗时 " + (res.elapsedMs / 1000).toFixed(1) + "s）", "All synced (" + (res.elapsedMs / 1000).toFixed(1) + "s)"), "ok");
-        }
-        if (statusEl) statusEl.textContent = tr(
-          "上传 " + res.uploaded + " · 下载 " + res.downloaded + " · 合并 " + res.merged + " · 保留校译 " + res.conflictsKeptManual + " · 失败 " + res.failed,
-          "Up " + res.uploaded + " · Down " + res.downloaded + " · Merged " + res.merged + " · Kept manual " + res.conflictsKeptManual + " · Failed " + res.failed
-        );
+      act(async function (signal) {
+        var res = await api.Sync.run({ onStage: stage, signal: signal });
+        var text = api.Sync.describe(res);
+        log(text, res.failures.length ? "error" : "ok");
+        return text;
       });
     });
-    refreshDetected();
+    stopBtn.addEventListener("command", function () { if (controller) controller.abort(); });
+    [providerEl, kindEl].forEach(function (el) {
+      if (!el) return;
+      // The bound preference is written after this event.
+      ["command", "change"].forEach(function (type) { el.addEventListener(type, function () { setTimeout(showState, 0); }); });
+    });
+    window.addEventListener("unload", function () { if (controller) controller.abort(); }, { once: true });
+    showState();
   }
 
   function init() {
@@ -1569,7 +1548,7 @@
     wireTest("deepread-pref-parser-test", "deepread-pref-parser-status", function () {
       return Zotero.DeepRead && Zotero.DeepRead.Parser;
     });
-    wireWebDAVSync();
+    wireCloudSync();
   }
 
   // Zotero loads this script before inserting the pane fragment, then dispatches a

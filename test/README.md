@@ -39,6 +39,14 @@ E2E_SKIP_SERVICES=1 E2E_PDF="$PWD/test/fixtures/reading/parallel.pdf" scripts/e2
 E2E_SKIP_SERVICES=1 E2E_PDF="$PWD/test/fixtures/reading/parallel.pdf" scripts/e2e.sh test/e2e/pageSelection.js
 ```
 
+The paper cache and the cloud sync are checked with a second copy of the fixture and two local servers:
+
+```bash
+node test/make-pdf-copy.mjs test/fixtures/reading/parallel.pdf /tmp/copy.pdf
+node test/fake-oss.mjs --port 18771 & node test/fake-webdav.mjs --port 18770 &
+E2E_SKIP_SERVICES=1 E2E_PDF="$PWD/test/fixtures/reading/parallel.pdf" DEEPREAD_E2E_PDF2=/tmp/copy.pdf scripts/e2e.sh test/e2e/paperCache.js
+```
+
 Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/nativeComparison.js` to exercise both native PDF scroll containers, zoomed math, MathML, incremental full-paper translation and existing split restoration. The test generates its own 13-page paper.
 
 For the packaged offline OCR worker, run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/rasterLabels.js`. The test draws a small raster chart, checks real OCR and the legend cache, compares its data pixels and reads the translated labels back from the exported PDF.

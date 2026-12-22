@@ -14,6 +14,8 @@
     "l10n.js",
     "ui.js",
     "services/store.js",
+    "services/paperCache.js",
+    "services/cloudStorage.js",
     "services/sync.js",
     "services/llm.js",
     "services/typography.js",

@@ -7,7 +7,7 @@
     "zotero": {
       "id": "deepread-e2e@lsy-aia.github.io",
       "strict_min_version": "7.0",
-      "strict_max_version": "10.9.9",
+      "strict_max_version": "11.*",
       "update_url": "https://127.0.0.1/deepread-e2e/update.json"
     }
   }

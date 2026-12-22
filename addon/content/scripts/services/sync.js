@@ -1,560 +1,404 @@
 /*
- * Sharded incremental cross-device cache sync over WebDAV (reuses Zotero's own
- * WebDAV configuration by default, with optional custom override credentials).
+ * Manual sync of the paper cache with the user's own object storage or WebDAV
+ * folder (services/cloudStorage.js). Nothing runs by itself.
  *
- * Layout under <baseURL>/hand-fleet-read/:
- *   manifest.json                    — compact index of papers & glossary timestamp
- *   glossary.json                    — merged personal glossary
- *   papers/<primaryFP>/<slot>.json   — individual page / parse / terms / figure shard
+ * hand-fleet-read/v2/
+ *   index.json             which papers are there, by PDF ID / DOI / arXiv ID / title
+ *   papers/<id>.json.gz    everything saved for one paper (layouts, translations, terms)
+ *   glossary.json          the personal glossary
  *
- * Never syncs the live deepread.sqlite file and never modifies Zotero attachments.
- * Transport abstraction (test/ensureDir/getText/putText/delete) is ready for
- * future S3 / OSS / R2 adapters.
+ * One file per paper keeps the number of requests low: object storage bills them and
+ * several WebDAV services limit them. A file is always read, merged passage by passage
+ * and only then written back.
  *
  * License: AGPL-3.0-or-later
  */
-/* global DeepRead, Zotero, Services, fetch, TextEncoder, TextDecoder, CompressionStream, DecompressionStream */
+/* global DeepRead, Zotero, crypto, TextEncoder, TextDecoder */
 
 (function () {
   const tr = (zh, en) => DeepRead.bilingual(zh, en);
-  const REMOTE_SUBDIR = "hand-fleet-read";
-  const MANIFEST_VERSION = 1;
+  const FORMAT = 2;
+  const SLOTS = /^(?:page:|parse:|range-parse:|terms:|figure-labels:)/u;
 
-  function trimSlash(url) {
-    return String(url || "").trim().replace(/\/+$/, "");
+  const aborted = () => Object.assign(new Error("Aborted"), { name: "AbortError" });
+  const check = (signal) => { if (signal?.aborted) throw aborted(); };
+
+  // ---- Files ---------------------------------------------------------------
+  // CompressionStream is not available in the add-on's own scope; borrow it from a window.
+  function streams() {
+    if (typeof CompressionStream !== "undefined") return { CompressionStream, DecompressionStream, Blob, Response };
+    return Zotero.getMainWindow?.() || Zotero.getMainWindows?.()[0] || {};
   }
-
-  function encodeSlot(slot) {
-    return encodeURIComponent(String(slot || "")).replace(/%/g, "_");
+  async function through(bytes, win, Stream) {
+    const stream = new win.Blob([bytes]).stream().pipeThrough(new Stream("gzip"));
+    return new Uint8Array(await new win.Response(stream).arrayBuffer());
   }
-
-  function decodeSlot(fileName) {
-    const base = String(fileName || "").replace(/\.json(?:\.gz)?$/i, "");
-    return decodeURIComponent(base.replace(/_/g, "%"));
+  async function pack(value) {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    const win = streams();
+    return win.CompressionStream ? through(bytes, win, win.CompressionStream) : bytes;
   }
-
-  function safeFP(fp) {
-    return String(fp || "").replace(/[^A-Za-z0-9._-]/g, "_");
-  }
-
-  function primaryFP(fp) {
-    if (!fp) return "";
-    return DeepRead.Store?._primaryFingerprint?.(fp) || String(fp).split("/")[0] || String(fp);
-  }
-
-  function base64Encode(str) {
-    const bytes = new TextEncoder().encode(str);
-    let bin = "";
-    for (const b of bytes) bin += String.fromCharCode(b);
-    return btoa(bin);
-  }
-
-  function zoteroWebDAVInfo() {
+  async function unpack(bytes, path) {
     try {
-      const protocol = String(Zotero?.Prefs?.get?.("sync.storage.protocol") || "");
-      const url = trimSlash(Zotero?.Prefs?.get?.("sync.storage.url") || "");
-      const username = String(Zotero?.Prefs?.get?.("sync.storage.username") || "").trim();
-      let password = "";
-      if (url && username && typeof Services !== "undefined" && Services.logins) {
-        try {
-          const parsed = new URL(url);
-          const origin = parsed.origin;
-          const candidates = [
-            ...(Services.logins.findLogins(origin, null, "Zotero WebDAV") || []),
-            ...(Services.logins.findLogins(origin, null, "") || []),
-          ];
-          const match = candidates.find((l) => l.username === username) || candidates[0];
-          if (match) password = String(match.password || "");
-        } catch {}
-      }
-      return {
-        enabled: protocol === "webdav" && !!url,
-        protocol,
-        url,
-        username,
-        password,
-        hasPassword: !!password,
-      };
+      const win = streams();
+      const plain = bytes[0] === 0x1f && bytes[1] === 0x8b ? await through(bytes, win, win.DecompressionStream) : bytes;
+      return JSON.parse(new TextDecoder().decode(plain));
     } catch {
-      return { enabled: false, protocol: "", url: "", username: "", password: "", hasPassword: false };
+      throw Object.assign(new Error(tr(`云端文件已损坏，已跳过、未改动：${path}`, `Damaged file in the cloud, left untouched: ${path}`)), { damaged: true });
     }
   }
+  async function revision(value) {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value))));
+    return Array.from(digest.slice(0, 12), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
 
-  function resolveConfig(override = null) {
-    if (override) {
+  // ---- One paper as a document ----------------------------------------------
+  const byName = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const isPage = (slot) => slot.startsWith("page:");
+
+  /** Merges one slot: { at, data }. Pages merge by passage, everything else keeps the newer. */
+  function mergeSlot(slot, a, b) {
+    if (isPage(slot)) {
+      // `generation` only guards readers open on one device.
+      const strip = (side) => (side && !Array.isArray(side.data) ? { ...side.data, generation: undefined } : side?.data ?? null);
+      const merged = DeepRead.Store.mergePagePayloads(strip(a), strip(b), (a?.at || 0) / 1000, (b?.at || 0) / 1000);
+      const { value } = merged;
+      const rows = DeepRead.Papers.rowsOf(value).slice().sort((x, y) => byName(x.identity, y.identity));
       return {
-        source: "override",
-        url: trimSlash(override.url),
-        username: String(override.username || "").trim(),
-        password: String(override.password || ""),
+        slot: { at: Math.max(0, value.resetAt || 0, ...rows.map((row) => row.at || 0)), data: Array.isArray(value) ? rows : { ...value, translations: rows } },
+        kept: merged.conflictsKeptManual
       };
     }
-    const mode = String(DeepRead.prefs?.get?.("sync.webdav.mode") || "zotero");
-    const customUrl = trimSlash(DeepRead.prefs?.get?.("sync.webdav.url") || "");
-    const customUser = String(DeepRead.prefs?.get?.("sync.webdav.username") || "").trim();
-    const customPass = String(DeepRead.prefs?.get?.("sync.webdav.password") || "");
-    const zInfo = zoteroWebDAVInfo();
-    if (mode === "custom" || (!zInfo.enabled && customUrl)) {
-      return {
-        source: "custom",
-        url: customUrl,
-        username: customUser,
-        password: customPass,
-        zoteroDetected: zInfo.enabled,
-      };
-    }
-    return {
-      source: "zotero",
-      url: zInfo.url,
-      username: customUser || zInfo.username,
-      password: customPass || zInfo.password,
-      zoteroDetected: zInfo.enabled,
-      missingPassword: zInfo.enabled && !customPass && !zInfo.password,
-    };
+    if (!a || !b) return { slot: a || b, kept: 0 };
+    if (a.at !== b.at) return { slot: a.at > b.at ? a : b, kept: 0 };
+    return { slot: JSON.stringify(a.data) >= JSON.stringify(b.data) ? a : b, kept: 0 };
   }
 
-  function createWebDAVTransport(config, { fetchFn = null, rootDir = REMOTE_SUBDIR } = {}) {
-    const base = trimSlash(config.url);
-    if (!base) throw new Error(tr("未配置 WebDAV 地址。", "WebDAV URL is not configured."));
-    const rootURL = `${base}/${rootDir}`;
-    const doFetch = fetchFn || fetch;
-    const headers = (extra = {}) => {
-      const h = { ...extra };
-      if (config.username || config.password) {
-        h.Authorization = "Basic " + base64Encode(`${config.username || ""}:${config.password || ""}`);
+  const emptyDocument = () => ({ format: "hand-fleet-read-paper", version: FORMAT, title: "", aliases: [], copies: {} });
+
+  function mergeDocuments(a, b) {
+    const out = emptyDocument();
+    let kept = 0;
+    out.title = b.title || a.title;
+    out.aliases = [...new Set([...a.aliases, ...b.aliases])].sort(byName);
+    for (const primary of [...new Set([...Object.keys(a.copies), ...Object.keys(b.copies)])].sort(byName)) {
+      const left = a.copies[primary], right = b.copies[primary], slots = {};
+      for (const slot of [...new Set([...Object.keys(left?.slots || {}), ...Object.keys(right?.slots || {})])].sort(byName)) {
+        const merged = mergeSlot(slot, left?.slots[slot], right?.slots[slot]);
+        slots[slot] = merged.slot;
+        kept += merged.kept;
       }
-      return h;
-    };
-    const joinURL = (relPath) => {
-      const clean = String(relPath || "").replace(/^\/+/, "");
-      return clean ? `${rootURL}/${clean}` : rootURL;
-    };
-
-    const transport = {
-      rootURL,
-      async ensureDir(relPath = "", signal) {
-        const parts = String(relPath || "").split("/").filter(Boolean);
-        let cur = rootURL;
-        const targets = [cur];
-        for (const p of parts) {
-          cur += "/" + p;
-          targets.push(cur);
-        }
-        for (const target of targets) {
-          const res = await doFetch(target, { method: "MKCOL", headers: headers(), signal });
-          // 201 Created, 301/405 Already Exists, 200 OK
-          if (![200, 201, 204, 301, 405].includes(res.status)) {
-            if (res.status === 401 || res.status === 403) {
-              throw new Error(tr(`WebDAV 鉴权失败（HTTP ${res.status}），请检查账号和密码。`, `WebDAV auth failed (HTTP ${res.status}).`));
-            }
-            if (res.status === 409) {
-              throw new Error(tr(`WebDAV 父目录不存在（HTTP 409）：${target}`, `WebDAV parent folder missing (HTTP 409): ${target}`));
-            }
-            throw new Error(tr(`WebDAV 创建目录失败（HTTP ${res.status}）：${target}`, `WebDAV MKCOL failed (HTTP ${res.status}): ${target}`));
-          }
-        }
-      },
-      async getText(relPath, signal) {
-        const res = await doFetch(joinURL(relPath), { method: "GET", headers: headers(), signal });
-        if (res.status === 404) return null;
-        if (!res.ok) {
-          if (res.status === 401 || res.status === 403) {
-            throw new Error(tr(`WebDAV 鉴权失败（HTTP ${res.status}）。`, `WebDAV auth failed (HTTP ${res.status}).`));
-          }
-          throw new Error(tr(`WebDAV 读取失败（HTTP ${res.status}）：${relPath}`, `WebDAV GET failed (HTTP ${res.status}): ${relPath}`));
-        }
-        return res.text();
-      },
-      async putText(relPath, text, { contentType = "application/json; charset=utf-8", signal } = {}) {
-        const dir = relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "";
-        let res = await doFetch(joinURL(relPath), {
-          method: "PUT",
-          headers: headers({ "Content-Type": contentType }),
-          body: text,
-          signal,
-        });
-        if (res.status === 409 || res.status === 404) {
-          await transport.ensureDir(dir, signal);
-          res = await doFetch(joinURL(relPath), {
-            method: "PUT",
-            headers: headers({ "Content-Type": contentType }),
-            body: text,
-            signal,
-          });
-        }
-        if (!res.ok) {
-          if (res.status === 401 || res.status === 403) {
-            throw new Error(tr(`WebDAV 写入鉴权失败（HTTP ${res.status}）。`, `WebDAV PUT auth failed (HTTP ${res.status}).`));
-          }
-          throw new Error(tr(`WebDAV 上传失败（HTTP ${res.status}）：${relPath}`, `WebDAV PUT failed (HTTP ${res.status}): ${relPath}`));
-        }
-      },
-      async delete(relPath, signal) {
-        const res = await doFetch(joinURL(relPath), { method: "DELETE", headers: headers(), signal });
-        if (res.status === 404) return;
-        if (!res.ok) throw new Error(tr(`WebDAV 删除失败（HTTP ${res.status}）：${relPath}`, `WebDAV DELETE failed (HTTP ${res.status}): ${relPath}`));
-      },
-      async test(signal) {
-        const res = await doFetch(base + "/", {
-          method: "PROPFIND",
-          headers: headers({ Depth: "0" }),
-          signal,
-        });
-        if (res.status === 401 || res.status === 403) {
-          throw new Error(tr(`WebDAV 鉴权失败（HTTP ${res.status}），请检查账号或应用密码。`, `WebDAV auth failed (HTTP ${res.status}).`));
-        }
-        if (![200, 204, 207, 405].includes(res.status)) {
-          throw new Error(tr(`WebDAV 连接异常（HTTP ${res.status}）。`, `WebDAV connection error (HTTP ${res.status}).`));
-        }
-        await transport.ensureDir("", signal);
-        return { ok: true, rootURL };
-      },
-    };
-    return transport;
+      out.copies[primary] = { fingerprint: right?.fingerprint || left.fingerprint, slots };
+    }
+    return { document: out, kept };
   }
 
-  function mergeGlossaryLists(localList, remoteList) {
-    const merged = [];
-    const seen = new Set();
-    let added = 0;
-    const localKeys = new Set();
-    const remoteKeys = new Set();
-    for (const e of Array.isArray(remoteList) ? remoteList : []) {
-      if (!e?.source || !e?.target) continue;
-      remoteKeys.add(`${e.language || ""}\n${String(e.source).toLowerCase()}`);
-    }
-    for (const e of Array.isArray(localList) ? localList : []) {
-      if (!e?.source || !e?.target) continue;
-      const k = `${e.language || ""}\n${String(e.source).toLowerCase()}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      localKeys.add(k);
-      merged.push(e);
-    }
-    for (const e of Array.isArray(remoteList) ? remoteList : []) {
-      if (!e?.source || !e?.target) continue;
-      const k = `${e.language || ""}\n${String(e.source).toLowerCase()}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      merged.push(e);
-      if (!localKeys.has(k)) added++;
-    }
-    const remoteMissing = [...localKeys].some((k) => !remoteKeys.has(k));
-    return { list: merged, added, changed: remoteMissing };
+  async function rowsOf(id) {
+    const { Papers, Store } = DeepRead;
+    const copies = await Papers.copiesOf(id);
+    if (!copies.length) return [];
+    const { clause, params } = Papers.whereCopies(copies);
+    return (await Store.db.queryAsync(
+      `SELECT attachment_key, slot, fingerprint, payload, updated_at FROM comparison_cache WHERE ${clause}`, params) || [])
+      .map((row) => ({ key: String(row.attachment_key), slot: String(row.slot), fingerprint: String(row.fingerprint), payload: row.payload, at: Number(row.updated_at) * 1000 || 0 }))
+      .filter((row) => SLOTS.test(row.slot));
   }
 
-  function isSyncableSlot(slot) {
-    const s = String(slot || "");
-    if (!s || s.startsWith("backup:") || s.startsWith("mineru-download:") || s.startsWith("export:")) return false;
-    return s.startsWith("page:") || s.startsWith("parse:") || s.startsWith("terms:") || s.startsWith("figure-labels:");
+  /** Cheap test whether a paper changed here since the last sync. */
+  async function stampOf(id) {
+    const { Papers, Store } = DeepRead;
+    const copies = await Papers.copiesOf(id);
+    if (!copies.length) return "";
+    const { clause, params } = Papers.whereCopies(copies);
+    const rows = await Store.db.queryAsync(
+      `SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), 0) AS latest, COALESCE(SUM(LENGTH(payload)), 0) AS size FROM comparison_cache WHERE ${clause} AND slot NOT LIKE ? AND slot NOT LIKE ? AND slot NOT LIKE ?`,
+      [...params, "backup:%", "export:%", "mineru-download:%"]);
+    const row = rows?.[0];
+    return Number(row?.n) ? [row.n, row.latest, row.size, (await Papers.aliasesOf(id)).length].join(":") : "";
   }
 
-  async function readLocalShards(store) {
-    const rows = (await store.db.queryAsync(
-      "SELECT attachment_key, slot, fingerprint, payload, updated_at FROM comparison_cache ORDER BY updated_at DESC"
-    )) || [];
-    const map = new Map();
-    for (const r of rows) {
-      if (!isSyncableSlot(r.slot)) continue;
-      const fp = primaryFP(r.fingerprint);
-      if (!fp) continue;
-      const key = `${fp}\0${r.slot}`;
-      const existing = map.get(key);
-      const ts = Number(r.updated_at) || 0;
-      if (existing && existing.updated_at >= ts) continue;
-      map.set(key, {
-        attachment_key: r.attachment_key,
-        slot: r.slot,
-        fingerprint: r.fingerprint,
-        primaryFP: fp,
-        payload: r.payload,
-        updated_at: ts,
-        size: String(r.payload || "").length,
-      });
-    }
-    return map;
-  }
-
-  function buildManifest(localShards, existingRemote = null, glossaryUpdatedAt = 0, excludeFiles = null) {
-    const papers = {};
-    for (const shard of localShards.values()) {
-      const fp = shard.primaryFP;
-      const file = `papers/${safeFP(fp)}/${encodeSlot(shard.slot)}.json`;
-      if (excludeFiles?.has(file)) continue;
-      if (!papers[fp]) papers[fp] = { shards: {} };
-      papers[fp].shards[shard.slot] = {
-        file,
-        updated_at: shard.updated_at,
-        size: shard.size,
-      };
-    }
-    // Preserve remote entries we didn't overwrite or remove.
-    if (existingRemote?.papers) {
-      for (const [fp, info] of Object.entries(existingRemote.papers)) {
-        if (!papers[fp]) papers[fp] = { shards: {} };
-        for (const [slot, meta] of Object.entries(info?.shards || {})) {
-          const cur = papers[fp].shards[slot];
-          if (!cur || (Number(meta?.updated_at) || 0) > (Number(cur.updated_at) || 0)) {
-            papers[fp].shards[slot] = meta;
-          }
-        }
+  async function localDocument(id) {
+    const { Papers, Store } = DeepRead;
+    let document = emptyDocument();
+    document.title = (await Papers.info(id)).title;
+    document.aliases = await Papers.aliasesOf(id);
+    const rows = await rowsOf(id);
+    const full = new Set(rows.filter((row) => row.slot.startsWith("parse:")).map((row) => Papers.primaryOf(row.fingerprint) + "\0" + row.slot.slice(6)));
+    for (const row of rows) {
+      const primary = Papers.primaryOf(row.fingerprint);
+      let data = Store._parseJSON(row.payload, row.slot);
+      if (data === null) continue;
+      if (/^(?:range-)?parse:/u.test(row.slot)) {
+        // The text-layer stand-in can be rebuilt anywhere; a download handle is private to one device.
+        if (data.fallback) continue;
+        const range = /^range-parse:(.+):\d+$/u.exec(row.slot);
+        if (range && full.has(primary + "\0" + range[1])) continue;
+        if (!Array.isArray(data)) data = { ...data, downloadJob: undefined };
       }
+      const copy = document.copies[primary] ??= { fingerprint: row.fingerprint, slots: {} };
+      if (row.fingerprint < copy.fingerprint) copy.fingerprint = row.fingerprint;
+      copy.slots[row.slot] = mergeSlot(row.slot, copy.slots[row.slot], { at: row.at, data }).slot;
     }
-    return {
-      version: MANIFEST_VERSION,
-      updatedAt: Math.floor(Date.now() / 1000),
-      glossaryUpdatedAt: Math.max(glossaryUpdatedAt, Number(existingRemote?.glossaryUpdatedAt) || 0),
-      papers,
-    };
+    // The same path as a merge, so equal content always gets equal bytes.
+    return JSON.parse(JSON.stringify(mergeDocuments(emptyDocument(), document).document));
   }
 
-  function planDiff(localShards, remoteManifest) {
-    const toUpload = [];
-    const toDownload = [];
-    const toMerge = [];
-    const remoteShards = new Map();
-    for (const [fp, info] of Object.entries(remoteManifest?.papers || {})) {
-      for (const [slot, meta] of Object.entries(info?.shards || {})) {
-        if (!isSyncableSlot(slot)) continue;
-        remoteShards.set(`${fp}\0${slot}`, { primaryFP: fp, slot, meta });
-      }
+  function readDocument(value, path) {
+    if (value?.format !== "hand-fleet-read-paper" || !value.copies || typeof value.copies !== "object")
+      throw Object.assign(new Error(tr(`无法识别的云端文件，已跳过、未改动：${path}`, `Unknown file in the cloud, left untouched: ${path}`)), { damaged: true });
+    if (value.version > FORMAT)
+      throw Object.assign(new Error(tr("云端缓存来自更新版本的插件，请先升级本机插件。", "The cloud cache was written by a newer version. Update the plugin first.")), { damaged: true });
+    const document = emptyDocument();
+    document.title = String(value.title || "");
+    document.aliases = (Array.isArray(value.aliases) ? value.aliases : []).filter((alias) => typeof alias === "string");
+    for (const [primary, copy] of Object.entries(value.copies)) {
+      if (primary.length < 8 || DeepRead.Papers.primaryOf(String(copy?.fingerprint || "")) !== primary) continue;
+      const slots = {};
+      for (const [slot, saved] of Object.entries(copy.slots || {}))
+        if (SLOTS.test(slot) && saved?.data && typeof saved.data === "object") slots[slot] = { at: Number(saved.at) || 0, data: saved.data };
+      document.copies[primary] = { fingerprint: String(copy.fingerprint), slots };
     }
-    for (const [key, local] of localShards.entries()) {
-      const remote = remoteShards.get(key);
-      if (!remote) {
-        toUpload.push({ key, local, file: `papers/${safeFP(local.primaryFP)}/${encodeSlot(local.slot)}.json` });
-      } else if (local.updated_at > (Number(remote.meta?.updated_at) || 0)) {
-        toMerge.push({ key, local, remote, preferred: "local" });
-      } else if ((Number(remote.meta?.updated_at) || 0) > local.updated_at) {
-        toMerge.push({ key, local, remote, preferred: "remote" });
-      }
-    }
-    for (const [key, remote] of remoteShards.entries()) {
-      if (!localShards.has(key)) {
-        toDownload.push({ key, remote });
-      }
-    }
-    return { toUpload, toDownload, toMerge };
+    return document;
   }
 
-  function syncAbortCheck(signal) {
-    if (signal?.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
-  }
-
-  async function syncNow({ direction = "both", dryRun = false, transport = null, onStage = null, signal = null, config = null } = {}) {
-    const startedAt = Date.now();
-    const store = DeepRead.Store;
-    if (!store?.db) throw new Error(tr("本地数据库尚未初始化。", "Local database is not ready."));
-    const emit = (step, label, detail = "", extra = {}) => {
-      onStage?.({ step, label, detail, elapsedMs: Date.now() - startedAt, ...extra });
-    };
-    const cfg = config || resolveConfig();
-    if (!transport) {
-      if (!cfg.url) throw new Error(tr("尚未检测到 WebDAV 地址。请先在 Zotero 同步设置中启用 WebDAV，或在下方填写自定义 WebDAV 地址。", "No WebDAV URL configured. Enable WebDAV in Zotero Sync settings or enter a custom URL below."));
-      if (cfg.missingPassword) throw new Error(tr("已检测到 Zotero WebDAV 地址，但未能从系统钥匙串自动读取密码，请在下方补充 WebDAV 密码。", "Detected Zotero WebDAV URL, but could not read password from keychain. Please enter it below."));
-      transport = createWebDAVTransport(cfg);
-    }
-
-    syncAbortCheck(signal);
-    emit(1, tr("连接 WebDAV 并准备目录", "Connecting to WebDAV"), transport.rootURL || cfg.url);
-    await transport.ensureDir("", signal);
-
-    syncAbortCheck(signal);
-    emit(2, tr("读取远端清单与本地缓存索引", "Reading remote manifest & local index"));
-    const remoteRaw = await transport.getText("manifest.json", signal);
-    let remoteManifest = { version: MANIFEST_VERSION, updatedAt: 0, glossaryUpdatedAt: 0, papers: {} };
-    if (remoteRaw) {
-      try {
-        const parsed = JSON.parse(remoteRaw);
-        if (parsed && typeof parsed === "object" && parsed.papers) remoteManifest = parsed;
-      } catch {}
-    }
-    const localShards = await readLocalShards(store);
-    const diff = planDiff(localShards, remoteManifest);
-    const summary = {
-      dryRun,
-      toUpload: diff.toUpload.length,
-      toDownload: diff.toDownload.length,
-      toMerge: diff.toMerge.length,
-      uploaded: 0,
-      downloaded: 0,
-      merged: 0,
-      conflictsKeptManual: 0,
-      glossaryAdded: 0,
-      failed: 0,
-      failures: [],
-      elapsedMs: 0,
-    };
-
-    emit(
-      3,
-      tr("差异分析完成", "Diff calculated"),
-      tr(
-        `本地待上传 ${diff.toUpload.length} 片 · 远端待下载 ${diff.toDownload.length} 片 · 冲突合并 ${diff.toMerge.length} 片`,
-        `Upload ${diff.toUpload.length} · Download ${diff.toDownload.length} · Merge ${diff.toMerge.length}`
-      ),
-      { diff: { toUpload: diff.toUpload.length, toDownload: diff.toDownload.length, toMerge: diff.toMerge.length } }
-    );
-    if (dryRun) {
-      summary.elapsedMs = Date.now() - startedAt;
-      return summary;
-    }
-
-    // Step 4: Upload new local shards
-    const failedFiles = new Set();
-    if (direction === "both" || direction === "push") {
-      for (let i = 0; i < diff.toUpload.length; i++) {
-        syncAbortCheck(signal);
-        const item = diff.toUpload[i];
-        emit(4, tr(`上传分片 ${i + 1}/${diff.toUpload.length}`, `Uploading ${i + 1}/${diff.toUpload.length}`), item.local.slot);
-        try {
-          await transport.putText(item.file, JSON.stringify({
-            attachment_key: item.local.attachment_key,
-            slot: item.local.slot,
-            fingerprint: item.local.fingerprint,
-            updated_at: item.local.updated_at,
-            payload: item.local.payload,
-          }), { signal });
-          summary.uploaded++;
-        } catch (e) {
-          if (e?.name === "AbortError" || signal?.aborted) throw e;
-          failedFiles.add(item.file);
-          summary.failed++;
-          summary.failures.push({ file: item.file, error: String(e?.message || e) });
-        }
-      }
-    }
-
-    // Step 5: Download new remote shards
-    if (direction === "both" || direction === "pull") {
-      for (let i = 0; i < diff.toDownload.length; i++) {
-        syncAbortCheck(signal);
-        const item = diff.toDownload[i];
-        const file = item.remote.meta?.file || `papers/${safeFP(item.remote.primaryFP)}/${encodeSlot(item.remote.slot)}.json`;
-        emit(5, tr(`下载分片 ${i + 1}/${diff.toDownload.length}`, `Downloading ${i + 1}/${diff.toDownload.length}`), item.remote.slot);
-        try {
-          const text = await transport.getText(file, signal);
-          if (!text) continue;
-          const shard = JSON.parse(text);
-          if (!shard || typeof shard.slot !== "string" || typeof shard.payload !== "string") continue;
-          if (store._parseJSON(shard.payload, "sync:" + shard.slot) === null) continue;
-          await store.db.queryAsync(
+  /** Writes what is new into the local cache, re-reading each row so that work in progress is never lost. */
+  async function apply(id, merged, local) {
+    const { Papers, Store } = DeepRead;
+    let pages = 0;
+    await Store.db.executeTransaction(async () => {
+      for (const [primary, copy] of Object.entries(merged.copies)) for (const [slot, saved] of Object.entries(copy.slots)) {
+        const before = local.copies[primary]?.slots[slot];
+        if (before && JSON.stringify(before) === JSON.stringify(saved)) continue;
+        const { clause, params } = Papers.whereCopies([primary]);
+        const rows = await Store.db.queryAsync(
+          `SELECT attachment_key, payload, updated_at FROM comparison_cache WHERE ${clause} AND slot=?`, [...params, slot]) || [];
+        if (isPage(slot)) pages++;
+        const seconds = Math.floor(saved.at / 1000) || Math.floor(Date.now() / 1000);
+        if (!rows.length) {
+          await Store.db.queryAsync(
             "INSERT OR REPLACE INTO comparison_cache (attachment_key, slot, fingerprint, payload, updated_at) VALUES (?, ?, ?, ?, ?)",
-            [shard.attachment_key || shard.fingerprint, shard.slot, shard.fingerprint, shard.payload, Number(shard.updated_at) || Math.floor(Date.now() / 1000)]
-          );
-          summary.downloaded++;
-        } catch (e) {
-          if (e?.name === "AbortError" || signal?.aborted) throw e;
-          summary.failed++;
-          summary.failures.push({ file, error: String(e?.message || e) });
+            [Papers.cloudKey(id), slot, copy.fingerprint, JSON.stringify(saved.data), seconds]);
+          continue;
         }
-      }
-    }
-
-    // Step 6: Smart segment-level conflict merge
-    for (let i = 0; i < diff.toMerge.length; i++) {
-      syncAbortCheck(signal);
-      const item = diff.toMerge[i];
-      const file = item.remote.meta?.file || `papers/${safeFP(item.local.primaryFP)}/${encodeSlot(item.local.slot)}.json`;
-      emit(6, tr(`智能合并 ${i + 1}/${diff.toMerge.length}`, `Merging ${i + 1}/${diff.toMerge.length}`), item.local.slot);
-      try {
-        const remoteText = await transport.getText(file, signal);
-        const remoteShard = remoteText ? JSON.parse(remoteText) : null;
-        if (!remoteShard) continue;
-        let finalPayload = item.local.payload;
-        let finalUpdatedAt = Math.max(item.local.updated_at, Number(remoteShard.updated_at) || 0);
-        let pushBack = item.local.updated_at > (Number(remoteShard.updated_at) || 0);
-        let pullIn = false;
-        if (item.local.slot.startsWith("page:")) {
-          const lData = store._parseJSON(item.local.payload, "sync-local:" + item.local.slot);
-          const rData = store._parseJSON(remoteShard.payload, "sync-remote:" + item.local.slot);
-          const merged = store.mergePagePayloads(lData, rData, item.local.updated_at, Number(remoteShard.updated_at) || 0);
-          summary.conflictsKeptManual += merged.conflictsKeptManual;
-          finalPayload = JSON.stringify(merged.value);
-          if (merged.changed) pullIn = true;
-          if (merged.conflictsKeptManual > 0 || finalPayload !== remoteShard.payload) pushBack = true;
-        } else if ((Number(remoteShard.updated_at) || 0) > item.local.updated_at) {
-          finalPayload = remoteShard.payload;
-          pullIn = true;
-          pushBack = false;
-        }
-        if (pullIn && (direction === "both" || direction === "pull")) {
-          await store.db.queryAsync(
+        for (const row of rows) {
+          const current = Number(row.updated_at) || 0;
+          const data = isPage(slot)
+            ? Store.mergePagePayloads(Store._parseJSON(row.payload, slot), saved.data, current, seconds).value
+            : current * 1000 > saved.at ? null : saved.data;
+          if (data) await Store.db.queryAsync(
             "UPDATE comparison_cache SET payload=?, updated_at=? WHERE attachment_key=? AND slot=?",
-            [finalPayload, finalUpdatedAt, item.local.attachment_key, item.local.slot]
-          );
-          item.local.payload = finalPayload;
-          item.local.updated_at = finalUpdatedAt;
+            [JSON.stringify(data), Math.max(current, seconds), String(row.attachment_key), slot]);
         }
-        if (pushBack && (direction === "both" || direction === "push")) {
-          await transport.putText(file, JSON.stringify({
-            attachment_key: item.local.attachment_key,
-            slot: item.local.slot,
-            fingerprint: item.local.fingerprint,
-            updated_at: finalUpdatedAt,
-            payload: finalPayload,
-          }), { signal });
-        }
-        summary.merged++;
-      } catch (e) {
-        if (e?.name === "AbortError" || signal?.aborted) throw e;
-        failedFiles.add(file);
-        summary.failed++;
-        summary.failures.push({ file, error: String(e?.message || e) });
       }
-    }
+    });
+    return pages;
+  }
 
-    // Step 7: Sync glossary
-    syncAbortCheck(signal);
-    emit(7, tr("同步个人术语表", "Syncing glossary"));
-    let glossaryUpdatedAt = Number(remoteManifest?.glossaryUpdatedAt) || 0;
+  // ---- Index ---------------------------------------------------------------
+  async function readIndex(transport, signal) {
+    const file = await transport.get("index.json", signal);
+    if (!file) return { papers: {}, etag: "", missing: true };
+    let value = null;
+    // The index only lists what is there, so a damaged one is rebuilt from the papers.
+    try { value = JSON.parse(new TextDecoder().decode(file.bytes)); } catch {}
+    if (value?.version > FORMAT) throw new Error(tr("云端缓存来自更新版本的插件，请先升级本机插件。", "The cloud cache was written by a newer version. Update the plugin first."));
+    const papers = {};
+    for (const [id, entry] of Object.entries(value?.papers || {}))
+      if (/^[0-9a-f]{24}$/u.test(id) && Array.isArray(entry?.aliases) && typeof entry.rev === "string") papers[id] = entry;
+    return { papers, etag: file.etag };
+  }
+  async function writeIndex(transport, updates, removed, signal) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const index = await readIndex(transport, signal);
+      const papers = { ...index.papers, ...updates };
+      for (const id of removed) delete papers[id];
+      const bytes = new TextEncoder().encode(JSON.stringify({ format: "hand-fleet-read-index", version: FORMAT, papers }));
+      if (await transport.put("index.json", bytes, { etag: index.etag, signal })) return;
+    }
+    throw new Error(tr("另一台设备正在同步，请稍后再试。", "Another device is syncing. Try again shortly."));
+  }
+
+  const paperPath = (id) => `papers/${id}.json.gz`;
+
+  /** What a sync would do. `only`: local paper ids, for syncing selected papers. */
+  async function plan(index, only = null) {
+    const { Papers, Store } = DeepRead;
+    const rows = await Store.db.queryAsync("SELECT paper_id, title FROM paper_info");
+    const jobs = [], claimed = new Set();
+    for (const row of rows || []) {
+      const id = String(row.paper_id);
+      if (only && !only.has(id)) continue;
+      const aliases = await Papers.aliasesOf(id);
+      const remote = Object.keys(index.papers).filter((key) => !claimed.has(key) && (key === id || Papers.samePaper(aliases, index.papers[key].aliases))).sort();
+      remote.forEach((key) => claimed.add(key));
+      const stamp = await stampOf(id);
+      const { state } = await Papers.info(id);
+      if (!stamp && !remote.length) continue;
+      const pull = remote.length > 1 || (remote.length === 1 && (index.papers[remote[0]].rev !== state.rev || remote[0] !== id || !stamp));
+      const push = !!stamp && (!remote.length || state.stamp !== stamp);
+      jobs.push({ id, title: String(row.title || "") || index.papers[remote[0]]?.title || aliases[0], remote, pull, push });
+    }
+    if (!only) for (const [key, entry] of Object.entries(index.papers))
+      if (!claimed.has(key)) jobs.push({ id: "", title: entry.title || entry.aliases[0], remote: [key], pull: true, push: false });
+    return jobs;
+  }
+
+  async function syncPaper(transport, index, job, signal) {
+    const { Papers } = DeepRead;
+    let { id } = job;
+    const target = job.remote.includes(id) ? id : job.remote[0];
+    if (target && target !== id) {
+      const entry = index.papers[target];
+      const aliases = id ? await Papers.aliasesOf(id) : entry.aliases;
+      if (!aliases.length) throw new Error(tr("云端记录缺少论文标识。", "The cloud entry has no paper identity."));
+      id = await Papers.link(aliases, { title: id ? "" : entry.title, preferred: target });
+    }
+    for (let attempt = 0; attempt < 4; attempt++) {
+      check(signal);
+      const local = await localDocument(id);
+      let merged = local, kept = 0, etag = "", remoteText = "";
+      // Look even when the index has no entry: another device's index update may have been lost.
+      for (const key of job.remote.length ? job.remote : [id]) {
+        const file = await transport.get(paperPath(key), signal);
+        if (!file) continue;
+        const document = readDocument(await unpack(file.bytes, paperPath(key)), paperPath(key));
+        if (key === id) { etag = file.etag; remoteText = JSON.stringify(document); }
+        const result = mergeDocuments(merged, document);
+        merged = JSON.parse(JSON.stringify(result.document));
+        kept += result.kept;
+      }
+      const text = JSON.stringify(merged);
+      const upload = text !== remoteText;
+      if (upload && !(await transport.put(paperPath(id), await pack(merged), { etag, signal }))) continue; // changed meanwhile: read again
+      let pages = 0;
+      if (text !== JSON.stringify(local)) {
+        await Papers.link(merged.aliases, { title: (await Papers.info(id)).title || merged.title, preferred: id });
+        pages = await apply(id, merged, local);
+      }
+      const rev = await revision(merged);
+      await Papers.setState(id, { rev, stamp: await stampOf(id) });
+      const slots = Object.values(merged.copies).flatMap((copy) => Object.keys(copy.slots));
+      return {
+        id, pages, kept, uploaded: upload, downloaded: text !== JSON.stringify(local), replaced: job.remote.filter((key) => key !== id),
+        entry: { rev, title: merged.title, aliases: merged.aliases, pages: new Set(slots.filter(isPage)).size, updatedAt: new Date().toISOString() }
+      };
+    }
+    throw new Error(tr("另一台设备正在同步这篇论文，请稍后再试。", "Another device is syncing this paper. Try again shortly."));
+  }
+
+  async function syncGlossary(transport, signal) {
+    const list = (value) => (Array.isArray(value) ? value.filter((entry) => entry?.source && entry?.target) : []);
+    const key = (entry) => `${entry.language || ""}\n${String(entry.source).toLowerCase()}`;
+    const local = list(DeepRead.prefs.json("translation.glossary", []));
+    const file = await transport.get("glossary.json", signal);
+    const remote = file ? list(await unpack(file.bytes, "glossary.json")) : [];
+    const here = new Set(local.map(key)), there = new Set(remote.map(key));
+    const added = remote.filter((entry) => !here.has(key(entry)));
+    const merged = [...local, ...added];
+    if (added.length) DeepRead.prefs.set("translation.glossary", JSON.stringify(merged));
+    if (local.some((entry) => !there.has(key(entry))))
+      await transport.put("glossary.json", new TextEncoder().encode(JSON.stringify(merged)), { etag: file?.etag, signal });
+    return added.length;
+  }
+
+  // ---- Commands ------------------------------------------------------------
+  let running = null;
+
+  /**
+   * dryRun: only report. papers: local paper ids to limit the run to.
+   * onStage({ text, done, total, tone })
+   */
+  async function run({ dryRun = false, papers = null, transport = null, onStage = () => {}, signal } = {}) {
+    if (running) throw new Error(tr("已有一次同步正在进行。", "A sync is already running."));
+    if (!DeepRead.Store.db) throw new Error(tr("本地数据库尚未就绪。", "The local database is not ready."));
+    const token = running = {};
     try {
-      const localGlossary = DeepRead.prefs?.json?.("translation.glossary", []) || [];
-      const remoteGlossaryRaw = await transport.getText("glossary.json", signal);
-      const remoteGlossary = remoteGlossaryRaw ? JSON.parse(remoteGlossaryRaw) : [];
-      const merged = mergeGlossaryLists(localGlossary, Array.isArray(remoteGlossary) ? remoteGlossary : []);
-      if (merged.added > 0 && (direction === "both" || direction === "pull")) {
-        DeepRead.prefs?.set?.("translation.glossary", JSON.stringify(merged.list));
-        summary.glossaryAdded = merged.added;
+      transport ||= DeepRead.CloudStorage.open(undefined, { version: FORMAT });
+      onStage({ text: tr("正在连接并读取云端目录…", "Connecting and reading the cloud index…") });
+      const index = await readIndex(transport, signal);
+      if (!papers) await DeepRead.Papers.identifyAll();
+      const jobs = await plan(index, papers && new Set(papers));
+      const work = jobs.filter((job) => job.pull || job.push);
+      const summary = {
+        cloud: Object.keys(index.papers).length, total: work.length, unchanged: jobs.length - work.length,
+        toDownload: work.filter((job) => job.pull && !job.push).length,
+        toUpload: work.filter((job) => job.push && !job.pull).length,
+        toMerge: work.filter((job) => job.push && job.pull).length,
+        papers: work.map(({ title, pull, push }) => ({ title, pull, push })),
+        downloaded: 0, uploaded: 0, pages: 0, kept: 0, glossary: 0, failures: []
+      };
+      if (dryRun) return summary;
+      if (index.missing) await transport.prepare(signal);
+      let updates = {}, removed = [];
+      const saveIndex = async () => {
+        if (!Object.keys(updates).length) return;
+        await writeIndex(transport, updates, removed.filter((id) => !updates[id]), signal);
+        const old = removed;
+        updates = {}; removed = [];
+        for (const id of old) await transport.remove(paperPath(id), signal).catch(() => {});
+      };
+      let changed = false;
+      try {
+        for (const [i, job] of work.entries()) {
+          check(signal);
+          onStage({ done: i, total: work.length, text: `${i + 1}/${work.length} ` + (job.push && job.pull ? tr("合并", "Merging") : job.pull ? tr("下载", "Downloading") : tr("上传", "Uploading")) + ` · ${job.title}` });
+          try {
+            const result = await syncPaper(transport, index, job, signal);
+            updates[result.id] = result.entry;
+            removed.push(...result.replaced);
+            if (result.uploaded) summary.uploaded++;
+            if (result.downloaded) { summary.downloaded++; changed = true; }
+            summary.pages += result.pages;
+            summary.kept += result.kept;
+          } catch (error) {
+            if (signal?.aborted || error?.name === "AbortError") throw aborted();
+            // Wrong credentials, no space or no connection will not get better with the next paper.
+            if (error?.fatal) throw error;
+            summary.failures.push({ title: job.title, error: String(error?.message || error) });
+            onStage({ tone: "error", text: `${job.title}: ${error?.message || error}` });
+          }
+          if (Object.keys(updates).length >= 10) await saveIndex();
+        }
+        await saveIndex();
+        onStage({ done: work.length, total: work.length, text: tr("同步术语表…", "Syncing the glossary…") });
+        summary.glossary = await syncGlossary(transport, signal);
+      } finally {
+        // Open readers reload with what has arrived, also after a stop.
+        if (changed) DeepRead.prefs.set("cache.revision", String(Date.now()));
       }
-      if ((merged.changed || !remoteGlossaryRaw) && merged.list.length > 0 && (direction === "both" || direction === "push")) {
-        await transport.putText("glossary.json", JSON.stringify(merged.list), { signal });
-        glossaryUpdatedAt = Math.floor(Date.now() / 1000);
-      }
-    } catch (e) {
-      if (e?.name === "AbortError" || signal?.aborted) throw e;
-      summary.failed++;
-      summary.failures.push({ file: "glossary.json", error: String(e?.message || e) });
+      if (!papers) DeepRead.prefs.set("sync.lastAt", new Date().toISOString());
+      return summary;
+    } finally {
+      if (running === token) running = null;
     }
+  }
 
-    // Step 8: Write updated manifest
-    if (direction === "both" || direction === "push") {
-      syncAbortCheck(signal);
-      emit(8, tr("更新远端同步清单", "Updating remote manifest"));
-      const refreshedShards = await readLocalShards(store);
-      const nextManifest = buildManifest(refreshedShards, remoteManifest, glossaryUpdatedAt, failedFiles);
-      await transport.putText("manifest.json", JSON.stringify(nextManifest), { signal });
-    }
+  function describe(summary) {
+    if (!summary.total && !summary.glossary) return tr("已是最新，没有需要同步的内容。", "Already up to date.");
+    return tr(
+      `下载 ${summary.downloaded} 篇（${summary.pages} 页译文） · 上传 ${summary.uploaded} 篇` + (summary.kept ? ` · 保留人工校译 ${summary.kept} 处` : "") +
+        (summary.glossary ? ` · 术语 +${summary.glossary}` : "") + (summary.failures.length ? ` · 失败 ${summary.failures.length} 篇` : ""),
+      `Downloaded ${summary.downloaded} (${summary.pages} pages) · uploaded ${summary.uploaded}` + (summary.kept ? ` · kept ${summary.kept} reviewed` : "") +
+        (summary.glossary ? ` · glossary +${summary.glossary}` : "") + (summary.failures.length ? ` · ${summary.failures.length} failed` : ""));
+  }
 
-    if (summary.downloaded > 0 || summary.merged > 0 || summary.glossaryAdded > 0) {
-      DeepRead.prefs?.set?.("cache.revision", String(Date.now()));
+  /** Right-click: sync only these PDFs. Works before a PDF was ever opened if its item has a DOI, arXiv ID or title. */
+  async function syncItems(attachments, options = {}) {
+    const { Papers, Store } = DeepRead, ids = new Set();
+    for (const attachment of attachments) {
+      const parent = attachment.parentItemID ? await Zotero.Items.getAsync(attachment.parentItemID) : null;
+      const fingerprint = String(await Store.db.valueQueryAsync(
+        "SELECT fingerprint FROM comparison_cache WHERE attachment_key=? AND fingerprint<>'' ORDER BY updated_at DESC LIMIT 1", [DeepRead.util.attachmentKey(attachment)]) || "");
+      const { aliases, title } = Papers.aliasesFor({ fingerprint, item: parent });
+      if (aliases.length) ids.add(await Papers.link(aliases, { title }));
     }
-    DeepRead.prefs?.set?.("sync.lastAt", new Date().toISOString());
-    summary.elapsedMs = Date.now() - startedAt;
-    emit(8, tr("同步完成", "Sync complete"), tr(
-      `上传 ${summary.uploaded} · 下载 ${summary.downloaded} · 合并 ${summary.merged} · 保留校译 ${summary.conflictsKeptManual} · 失败 ${summary.failed}`,
-      `Up ${summary.uploaded} · Down ${summary.downloaded} · Merged ${summary.merged} · Kept manual ${summary.conflictsKeptManual} · Failed ${summary.failed}`
-    ));
-    return summary;
+    if (!ids.size) throw new Error(tr("这些 PDF 没有题名、DOI 或已有缓存，无法和云端对应。请先打开一次，或用设置页的「全部同步」。", "These PDFs have no title, DOI or cache to match with the cloud. Open them once, or sync everything from the settings."));
+    return run({ ...options, papers: [...ids] });
   }
 
   DeepRead.Sync = {
-    REMOTE_SUBDIR,
-    zoteroWebDAVInfo,
-    resolveConfig,
-    createWebDAVTransport,
-    mergeGlossaryLists,
-    planDiff,
-    syncNow,
+    run, syncItems, describe, pack, unpack, mergeDocuments,
+    configured: () => !DeepRead.CloudStorage.missing(DeepRead.CloudStorage.resolveConfig()),
+    get running() { return !!running; }
   };
 })();

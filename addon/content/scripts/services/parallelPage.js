@@ -1716,6 +1716,78 @@
       }
     }
   }
+  // Same words, apart from line-end hyphens, spacing and ligatures.
+  const tight = (text) => String(text || "").normalize("NFKC")
+    .replace(/(?<=\p{L})[-‐\u00ad]\s*(?=\p{Ll})/gu, "").replace(/\s+/gu, "");
+  const TOKEN = /⟦D+\d+⟧/gu;
+  const looseKey = (model, tokens) => JSON.stringify([
+    tight(String(model || "").replace(TOKEN, "⟦#⟧")), tokens.map(([kind, source]) => [kind, tight(source)])]);
+
+  /** Index of a paper's saved translations, for adopt(). entries: DeepRead.Papers.translations() */
+  function library(entries) {
+    const exact = new Map(), core = new Map(), loose = new Map();
+    const add = (map, key, item) => { if (!map.has(key)) map.set(key, []); map.get(key).push(item); };
+    for (const item of entries || []) {
+      const { entry } = item;
+      // A stitched sentence also carries words of its neighbour. It only fits the same two frames.
+      if (entry.bridge || entry.retainedOriginal || entry.codeVerbatim || !entry.text.trim()) continue;
+      let parts;
+      try { parts = JSON.parse(entry.contract); } catch { continue; }
+      if (!Array.isArray(parts) || !Array.isArray(parts[1])) continue;
+      add(exact, entry.contract, item);
+      add(core, JSON.stringify([parts[0], parts[1]]), item);
+      add(loose, looseKey(parts[0], parts[1]), { ...item, model: parts[0] });
+    }
+    return { exact, core, loose, size: exact.size };
+  }
+
+  /**
+   * Fill passages that have no translation on this page from the rest of the paper:
+   * another PDF copy, another page numbering, another parser. The words, protected
+   * expressions and required context must be the same; the position need not be.
+   */
+  function adopt(units, saved, { index, resetAt = 0, entries = [] } = {}) {
+    const adopted = [];
+    if (!saved?.size) return adopted;
+    const undone = new Set(entries.filter((row) => row.undone).map((row) => row.identity));
+    const pick = (list, unit) => {
+      const usable = (list || []).filter((item) => item.at >= resetAt);
+      if (usable.length < 2) return usable[0];
+      const best = usable.reduce((a, b) => DeepRead.Papers.prefer({ ...a.entry, at: a.at, item: a }, { ...b.entry, at: b.at, item: b }).item);
+      if (best.entry.manual || unit.source.length >= 24 || new Set(usable.map((item) => item.entry.text)).size === 1) return best;
+      // A short label can mean different things on different pages.
+      const here = usable.filter((item) => item.page === index);
+      return here.length && new Set(here.map((item) => item.entry.text)).size === 1 ? here[0] : undefined;
+    };
+    for (const u of units) {
+      if (u.manual || u.bridge || u.verbatim || u.codeVerbatim || u.retainedOriginal) continue;
+      const tokens = (u.tokens || []).map((t) => [t.kind, t.source, t.display]);
+      const free = !u.context?.length && !u.hint;
+      let item = pick(saved.exact.get(contract(u)), u);
+      if (!item && free) item = pick(saved.core.get(JSON.stringify([u.modelText, tokens])), u);
+      let text = item?.entry.text;
+      if (!item && free) {
+        item = pick(saved.loose.get(looseKey(u.modelText, tokens)), u);
+        text = item?.entry.text;
+        const before = item?.model.match(TOKEN) || [], now = (u.modelText || "").match(TOKEN) || [];
+        if (item && (before.length !== now.length || new Set(before).size !== before.length)) continue;
+        if (before.length) {
+          const ids = new Map(before.map((id, i) => [id, now[i]]));
+          text = text.replace(TOKEN, (id) => ids.get(id) || id);
+        }
+      }
+      if (!item) continue;
+      const { entry } = item;
+      if (u.translation && !(entry.manual && text !== u.translation && !undone.has(identity(u)))) continue;
+      if (entry.manual ? !DeepRead.ParallelInline.valid(u, text) : translationIssue(u, text)) continue;
+      u.translation = text;
+      if (entry.replaces) u.termBase = entry.replaces;
+      if (entry.manual) { u.manual = true; u.revisions = entry.revisions || []; }
+      adopted.push({ unit: u, at: item.at });
+    }
+    return adopted;
+  }
+
   function records(units) {
     return units.filter((u) => u.translation).map((u) => ({ identity: identity(u), contract: contract(u), text: u.translation,
       ...(u.termBase ? {replaces:u.termBase} : {}),
@@ -2309,5 +2381,5 @@
     stitch: stitchSeam
   };
   DeepRead.ParallelBridge = ParallelBridge;
-  DeepRead.ParallelPage = { fromPermille, restoreRunningTitle, plan, hydrate, records, translate, translationIssue, interruptedContext, setContext, bridge: ParallelBridge, isCodeExcerpt, codeDensity, stripCodeTokens, extractCommentFromLine };
+  DeepRead.ParallelPage = { fromPermille, restoreRunningTitle, plan, hydrate, library, adopt, records, translate, translationIssue, interruptedContext, setContext, bridge: ParallelBridge, isCodeExcerpt, codeDensity, stripCodeTokens, extractCommentFromLine };
 })();

@@ -25,6 +25,42 @@ DeepRead.util = {
     return href + "?v=" + encodeURIComponent(DeepRead.version);
   },
 
+  /**
+   * Zotero 7 (Firefox 115) refuses to download add-on fonts into the reader's documents.
+   * Register them from the packaged bytes there, and swap the stylesheet for one without @font-face.
+   */
+  async embedFonts(doc, link) {
+    if (parseInt(Services.appinfo.platformVersion, 10) >= 128 || !link.isConnected) return;
+    const win = doc.defaultView, base = link.href, faces = [];
+    if (!win) return;
+    const css = (await (await fetch(base)).text()).replace(/@font-face\s*\{([^}]*)\}/gu, (rule, body) => {
+      const value = (name) => new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;]+)`, "u").exec(body)?.[1].trim();
+      const source = /url\(["']?([^"')]+\.woff2)["']?\)/u.exec(body)?.[1];
+      if (!source) return rule;
+      const options = { weight: value("font-weight") || "normal", style: value("font-style") || "normal" };
+      if (value("unicode-range")) options.unicodeRange = value("unicode-range");
+      faces.push({ url: new URL(source, base).href, family: value("font-family").replace(/^["']|["']$/gu, ""), options });
+      return "";
+    });
+    const inline = doc.createElementNS("http://www.w3.org/1999/xhtml", "style");
+    inline.textContent = css;
+    if (link.id) {
+      inline.id = link.id + "-embedded";
+      doc.getElementById(inline.id)?.remove();
+    }
+    link.after(inline);
+    link.disabled = true;
+    link.embedded = inline;
+    this._fontBytes ??= new Map();
+    const page = win.wrappedJSObject || win, inPage = (value) => Components.utils.cloneInto(value, win);
+    await Promise.all(faces.map(async ({ url, family, options }) => {
+      try {
+        if (!this._fontBytes.has(url)) this._fontBytes.set(url, fetch(url).then((response) => response.arrayBuffer()));
+        page.document.fonts.add(new page.FontFace(family, inPage(await this._fontBytes.get(url)), inPage(options)));
+      } catch (error) { DeepRead.log("packaged font unavailable", url, String(error)); }
+    }));
+  },
+
   injectStylesheet(doc, href, id) {
     if (!doc) return;
     const url=this.styleURL(href);
@@ -37,8 +73,19 @@ DeepRead.util = {
     link.id = id;
     link.rel = "stylesheet";
     link.href = url;
+    if (href.includes("/katex")) link.addEventListener("load", () => this.embedFonts(doc, link).catch((error) => DeepRead.log("math fonts", String(error))), { once: true });
     (doc.head || doc.documentElement).appendChild(link);
     return link;
+  },
+
+  /** Zotero 7 reports a reader view as initialized before PDF.js has opened the file. */
+  async pdfReady(view, { stopped = () => false, timeout = 60000 } = {}) {
+    const app = () => (view._iframeWindow?.wrappedJSObject || view._iframeWindow)?.PDFViewerApplication;
+    for (const start = Date.now(); !app()?.pdfDocument || !app().pdfViewer?.pagesCount;) {
+      if (stopped()) return;
+      if (Date.now() - start > timeout) throw new Error(DeepRead.bilingual("PDF 尚未就绪。", "The PDF did not become ready."));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
   },
 
   readyStylesheet(doc,href,id) {
