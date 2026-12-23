@@ -107,6 +107,8 @@
       if (this.paper?.key === key) return this.paper.promise;
       const load = async () => {
         const id = fingerprint ? await DeepRead.Papers.identify(this.session, fingerprint) : "";
+        // Not awaited: the page shows at once and reloads if the cloud has something newer.
+        void DeepRead.AutoSync?.opened(id);
         const provider = DeepRead.RangeParser.layoutKey();
         const [entries, layouts] = fingerprint ? await Promise.all([
           DeepRead.Papers.translations(id, fingerprint, language, this.cacheSuffix || ""),
@@ -585,6 +587,7 @@
 
     close(navigate = true, restore = true) {
       if (!this.root) return;
+      DeepRead.AutoSync?.closed(this.page?.fingerprint);
       this.setAuto(false);
       clearTimeout(this._prefSyncTimer);
       this._prefSyncTimer = 0;
@@ -2655,6 +2658,8 @@
       const failures = [];
       let stoppedBy = null;
       try {
+        // Another computer may have translated this paper already.
+        if (DeepRead.AutoSync?.enabled()) await DeepRead.AutoSync.opened(await DeepRead.Papers.identify(this.session, fingerprint));
         // Load any existing document parse cache for the active provider.
         if (provider !== "builtin" && !this.legacyData?.contentList && !this.parsed) {
           const storedParse = await DeepRead.Store.comparisonData(this.session.key, fingerprint, `parse:${provider}`);

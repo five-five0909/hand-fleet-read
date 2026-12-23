@@ -338,6 +338,7 @@ DeepRead.Store = {
       "INSERT OR REPLACE INTO comparison_cache (attachment_key, fingerprint, slot, payload, updated_at) VALUES (?, ?, ?, ?, strftime('%s', 'now'))",
       [key, fingerprint, slot, JSON.stringify(data)]
     );
+    DeepRead.AutoSync?.changed(fingerprint, slot);
   },
 
   async deleteRangeParses(key, fingerprint, provider) {

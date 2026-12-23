@@ -34,6 +34,7 @@ pref("extensions.zotero.deepread.cache.backupOnRetranslate", true);
 pref("extensions.zotero.deepread.cache.shareByFingerprint", true);
 pref("extensions.zotero.deepread.cache.revision", "");
 pref("extensions.zotero.deepread.sync.provider", "oss");
+pref("extensions.zotero.deepread.sync.mode", "auto");
 pref("extensions.zotero.deepread.sync.oss.kind", "aliyun");
 pref("extensions.zotero.deepread.sync.oss.bucket", "");
 pref("extensions.zotero.deepread.sync.oss.region", "");

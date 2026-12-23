@@ -17,6 +17,7 @@
     "services/paperCache.js",
     "services/cloudStorage.js",
     "services/sync.js",
+    "services/autoSync.js",
     "services/llm.js",
     "services/typography.js",
     "services/translationPrompts.js",
@@ -85,6 +86,7 @@
     for (const win of Zotero.getMainWindows()) {
       DeepRead.onMainWindowLoad(win);
     }
+    DeepRead.AutoSync.start();
   };
 
   DeepRead.onMainWindowLoad = function (win) {
@@ -109,6 +111,7 @@
       win.document.querySelector('link[href="deepread.ftl"]')?.remove();
     }
     windows.clear();
+    await DeepRead.AutoSync?.stop();
     await DeepRead.Store.close();
   };
 }).call(this);

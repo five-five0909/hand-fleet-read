@@ -9,6 +9,7 @@ E2E.run = async function () {
   await until(() => Zotero.DeepRead?.prefPaneID, "startup");
   const D = Zotero.DeepRead, win = Zotero.getMainWindow(), pref = (key, value) => Zotero.Prefs.set("deepread." + key, value);
   const calls = { model: 0, parser: 0 };
+  const ossPort = E2E.env("DEEPREAD_E2E_OSS_PORT") || 18771, davPort = E2E.env("DEEPREAD_E2E_DAV_PORT") || 18770; // for parallel runs
   let device = "A";
 
   // A stand-in for the model and for PaddleOCR: like the real one it reports boxes and text per page.
@@ -60,8 +61,10 @@ E2E.run = async function () {
 
   try {
     pref("parser.provider", "paddleocr"); pref("parser.paddleToken", "test"); pref("sync.lastAt", "");
+    check("automatic is the default, and off until an account is entered", Zotero.Prefs.get("deepread.sync.mode") === "auto" && !D.AutoSync.enabled());
+    pref("sync.mode", "manual"); // the first part syncs by hand
     check("OSS is the default place to sync with", D.CloudStorage.resolveConfig().provider === "oss" && D.CloudStorage.resolveConfig().kind === "aliyun");
-    for (const [key, value] of Object.entries({ bucket: "papers", region: "oss-cn-hangzhou", endpoint: "http://127.0.0.1:18771", accessKeyId: "LTAItest", accessKeySecret: "s3cr3t/Key+1" })) pref("sync.oss." + key, value);
+    for (const [key, value] of Object.entries({ bucket: "papers", region: "oss-cn-hangzhou", endpoint: "http://127.0.0.1:" + ossPort, accessKeyId: "LTAItest", accessKeySecret: "s3cr3t/Key+1" })) pref("sync.oss." + key, value);
     await D.CloudStorage.open().test();
     check("the OSS connection test writes, reads and deletes", true);
 
@@ -123,7 +126,7 @@ E2E.run = async function () {
     await again.close();
 
     // The same through WebDAV.
-    for (const [key, value] of Object.entries({ url: "http://127.0.0.1:18770/dav", username: "reader", password: "应用密码-123" })) pref("sync.webdav." + key, value);
+    for (const [key, value] of Object.entries({ url: "http://127.0.0.1:" + davPort + "/dav", username: "reader", password: "应用密码-123" })) pref("sync.webdav." + key, value);
     pref("sync.provider", "webdav");
     await D.CloudStorage.open().test();
     const dav = await D.Sync.run({});
@@ -132,8 +135,36 @@ E2E.run = async function () {
     const back = await D.Sync.syncItems([copy]);
     check("WebDAV: one selected paper is fetched by its DOI", back.downloaded === 1 && (await count("WHERE slot LIKE 'x'".replace("LIKE 'x'", ">= 'page:'"))) > 0, back);
 
-    // Settings pane.
+    // Automatic sync, with short pauses. Until here everything was manual.
     pref("sync.provider", "oss");
+    check("manual keeps automatic sync off", !D.AutoSync.enabled());
+    await D.Sync.run({});
+    Object.assign(D.AutoSync.TIMES, { quiet: 400, close: 50, recheck: 0 });
+    const pages = () => count("WHERE slot >= 'page:' AND slot < 'page;'");
+    await wipe();
+    pref("sync.mode", "auto");
+    await until(async () => (await pages()) > 0 && !D.Sync.running, "automatic download");
+    check("switching to automatic fetches everything", /自动|automatically/.test(D.AutoSync.status()), D.AutoSync.status());
+    device = "B"; calls.model = calls.parser = 0;
+    const e = await open(copy, 1);
+    await until(() => e.view.page.units.some((unit) => unit.translation) && !D.Sync.running, "translated page");
+    const indexText = async () => new TextDecoder().decode((await D.CloudStorage.open(undefined, { version: 2 }).get("index.json")).bytes);
+    const indexBefore = await indexText();
+    await e.view.reviseTranslation(e.view.page, e.view.page.units.find((unit) => unit.translation), "自动同步过来的人工校译");
+    await until(async () => (await indexText()) !== indexBefore && !D.Sync.running, "automatic upload");
+    check("a correction is uploaded by itself", true);
+    await e.close();
+    await until(() => !D.Sync.running, "idle");
+    await wipe();
+    const f = await open(copy);
+    await turn(f.view, 1);
+    await until(() => texts(f.view.page).includes("自动同步过来的人工校译"), "automatic refresh");
+    check("opening the comparison fetches the correction and shows it", f.view.pageIndex === 1 && !calls.model && !calls.parser, { page: f.view.pageIndex, ...calls });
+    await f.close();
+    pref("sync.mode", "manual");
+    await until(() => !D.Sync.running, "idle");
+
+    // Settings pane.
     const prefs = Zotero.Utilities.Internal.openPreferences(D.prefPaneID);
     await until(() => prefs.document.getElementById("deepread-sync-now")?.label && prefs.document.getElementById("deepread-pref-root")?.dataset.deepreadInit, "settings");
     const $ = (id) => prefs.document.getElementById(id);
@@ -153,7 +184,15 @@ E2E.run = async function () {
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
       await IOUtils.write(E2E.env("DEEPREAD_E2E_SHOTS") + "/" + name, new Uint8Array(await blob.arrayBuffer()));
     };
+    const hint = $("deepread-sync-mode-hint").textContent, modes = $("deepread-sync-mode");
+    check("settings: says when it syncs", modes.value === "manual" && /全部同步|Sync all/.test(hint), hint);
     await shot("sync-oss.png");
+    modes.value = "auto"; modes.dispatchEvent(new prefs.Event("command", { bubbles: true }));
+    await until(() => Zotero.Prefs.get("deepread.sync.mode") === "auto" && $("deepread-sync-mode-hint").textContent !== hint, "automatic in the settings");
+    await until(() => D.AutoSync.status() && !D.Sync.running, "automatic run");
+    check("settings: switching to automatic works", !/失败|failed/.test(D.AutoSync.status()), D.AutoSync.status());
+    await shot("sync-auto.png");
+    pref("sync.mode", "manual");
     const menu = $("deepread-sync-provider");
     menu.value = "webdav"; menu.dispatchEvent(new prefs.Event("command", { bubbles: true }));
     await until(() => !$("deepread-sync-webdav").hidden && $("deepread-sync-oss").hidden, "switch to WebDAV");

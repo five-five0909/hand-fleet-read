@@ -1,4 +1,4 @@
-/* Manual sync between devices through object storage and through WebDAV, over real HTTP
+/* Sync between devices, by hand and automatic, through object storage and through WebDAV, over real HTTP
  * and with a real SQLite database per device. Both must behave the same. */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -24,23 +24,25 @@ const places = {
 async function device(place, settings = {}) {
   const db = DBConnection();
   const prefs = new Map(Object.entries({ "translation.glossary": "[]", ...place, ...settings }));
-  const items = new Map();
+  const items = new Map(), observers = [], toasts = [];
+  const setPref = (key, value) => { prefs.set(key, value); for (const [name, fn] of observers) if (name === "deepread." + key) fn(); };
   const scope = vm.createContext({
     DeepRead: {
-      log() {}, bilingual: (zh) => zh, util: { attachmentKey: (item) => `${item.libraryID}_${item.key}` },
-      prefs: { get: (key) => prefs.get(key), set: (key, value) => prefs.set(key, value), json: (key, fallback) => { try { return JSON.parse(prefs.get(key)) || fallback; } catch { return fallback; } } }
+      log() {}, bilingual: (zh) => zh, Toast: { show: (_doc, text) => toasts.push(text) }, util: { attachmentKey: (item) => `${item.libraryID}_${item.key}` },
+      prefs: { get: (key) => prefs.get(key), set: setPref, json: (key, fallback) => { try { return JSON.parse(prefs.get(key)) || fallback; } catch { return fallback; } } }
     },
     Zotero: { DBConnection: function () { return db; }, addShutdownListener() {},
+      Prefs: { registerObserver: (name, fn) => observers.push([name, fn]), unregisterObserver: (id) => { observers[id - 1] = ["", null]; } },
       Items: { getByLibraryAndKeyAsync: async (library, key) => items.get(`${library}_${key}`) || null, getAsync: async (id) => items.get(id) } },
     console, crypto: globalThis.crypto, fetch, btoa, atob, TextEncoder, TextDecoder, AbortController, setTimeout, clearTimeout,
     CompressionStream, DecompressionStream, Blob, Response, Uint8Array
   });
-  for (const file of ["store", "paperCache", "retry", "parallelInline", "cloudStorage", "sync"])
+  for (const file of ["store", "paperCache", "retry", "parallelInline", "cloudStorage", "sync", "autoSync"])
     vm.runInContext(fs.readFileSync(`addon/content/scripts/services/${file}.js`, "utf8"), scope, { filename: file });
   const D = scope.DeepRead;
   D.Retry.DELAYS.fill(1);
   await D.Store.init();
-  return { db, prefs, items, D, sync: (options) => D.Sync.run(options),
+  return { db, prefs, setPref, toasts, items, D, sync: (options) => D.Sync.run(options),
     page: async (key, fingerprint, slot = "page:0:zh") => (await D.Store.comparisonData(key, fingerprint, slot)) };
 }
 const texts = (payload) => Object.fromEntries((payload?.translations ?? payload ?? []).map((row) => [row.identity, row.text]));
@@ -212,5 +214,114 @@ for (const [name, openPlace] of Object.entries(places)) {
   assert.deepEqual(texts(await Y.page("1_Y", FP)), { x: "x", y: "y" });
   assert.equal((await X.sync()).total + (await Y.sync()).total, 0);
   plain.server.close();
+}
+// 14. Automatic sync: nothing in manual mode, then on start, on opening, after a change and on closing.
+{
+  const { server: cloud, settings } = await places.oss();
+  const until = async (fn, what) => { for (let i = 0; i < 400; i++) { if (await fn()) return; await new Promise((resolve) => setTimeout(resolve, 5)); } assert.fail("timed out: " + what); };
+  const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const fast = async (more = {}) => {
+    const dev = await device(settings, more);
+    Object.assign(dev.D.AutoSync.TIMES, { start: 5, quiet: 60, close: 5, retry: [150, 150, 150] });
+    return dev;
+  };
+  const save = (dev, key, text, at = 0) => dev.D.Store.saveComparisonData(key, FP, "page:0:zh", [{ identity: "s1", contract: "[]", text, at: at || Date.now() }]);
+  const idle = (dev) => until(() => !dev.D.Sync.running, "idle");
+
+  const X = await fast({ "sync.mode": "manual" });
+  X.D.AutoSync.start();
+  await save(X, "1_X", "甲");
+  await X.D.AutoSync.opened(await X.D.Papers.link(["pdf:aaaaaaaa11112222"]));
+  X.D.AutoSync.closed(FP);
+  await later(150);
+  assert.equal(cloud.requests.length, 0, "manual: nothing is sent by itself");
+
+  X.setPref("sync.mode", "auto");
+  await until(() => cloud.files.size >= 2, "switching it on syncs what is there");
+  await idle(X);
+  assert.match(X.D.AutoSync.status(), /已自动同步/);
+
+  // Automatic is the default, but without an account of the user's own nothing happens.
+  const N = await device({}, { "sync.mode": "auto" });
+  N.D.AutoSync.start(); await save(N, "1_N", "甲");
+  assert.equal(N.D.AutoSync.enabled(), false);
+  assert.match(fs.readFileSync("addon/prefs.js", "utf8"), /sync\.mode", "auto"/);
+
+  // Start: another computer has everything without a click.
+  const Y = await fast({ "sync.mode": "auto" });
+  Y.D.AutoSync.start();
+  await until(async () => texts(await Y.page("5_Y", FP)).s1 === "甲", "start fetches");
+  await idle(Y);
+
+  // Several changes in a row are one upload, after a pause; closing does not wait for the pause.
+  X.D.AutoSync.TIMES.quiet = 100;
+  const puts = () => cloud.requests.filter((line) => line.startsWith("PUT") && line.includes("papers/")).length;
+  const before = puts();
+  for (const text of ["乙", "丙", "丁"]) { await save(X, "1_X", text); await later(20); }
+  assert.equal(puts(), before, "not while changes keep coming");
+  await until(() => puts() > before, "upload after a pause");
+  await idle(X); await later(150);
+  assert.equal(puts(), before + 1);
+  X.D.AutoSync.TIMES.quiet = 60e3;
+  await save(X, "1_X", "戊戊");
+  X.D.AutoSync.closed(FP);
+  await until(() => puts() === before + 2, "upload on closing");
+  await idle(X);
+
+  // Opening: what the other computer did is there when the promise resolves; the next look comes later.
+  const id = await Y.D.Papers.link(["pdf:aaaaaaaa11112222"]);
+  await Y.D.AutoSync.opened(id);
+  assert.equal(texts(await Y.page("5_Y", FP)).s1, "戊戊");
+  cloud.requests.length = 0;
+  await Y.D.AutoSync.opened(id);
+  assert.equal(cloud.requests.length, 0);
+  // A download alone does not count as a change to upload.
+  await later(150);
+  assert.equal(cloud.requests.length, 0, "no echo");
+
+  // Failure: told once, nothing lost, tried again by itself.
+  cloud.fail = () => 403;
+  Y.D.AutoSync.TIMES.quiet = 5;
+  await save(Y, "5_Y", "己己己");
+  await until(() => /失败/.test(Y.D.AutoSync.status()), "failure is shown");
+  await later(400);
+  assert.equal(Y.toasts.length, 1, "one notice, not one per attempt");
+  cloud.fail = null;
+  await until(() => /已自动同步/.test(Y.D.AutoSync.status()), "recovers by itself");
+  await X.sync();
+  assert.equal(texts(await X.page("1_X", FP)).s1, "己己己");
+
+  // A click during an automatic run is served, not refused; the automatic part is not forgotten.
+  let hold; const held = new Promise((resolve) => { hold = resolve; });
+  X.D.AutoSync.TIMES.quiet = 5;
+  const open = X.D.CloudStorage.open;
+  X.D.CloudStorage.open = (...args) => { const t = open(...args); X.D.CloudStorage.open = open;
+    return { ...t, get: (path, signal) => new Promise((resolve, reject) => { hold(); signal.addEventListener("abort", () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }))); }) }; };
+  await save(X, "1_X", "庚庚");
+  await held;
+  assert.equal((await X.sync()).uploaded, 1);
+  assert.equal(X.toasts.length, 0);
+
+  // A translation saved while its paper is being uploaded goes up with the next sync.
+  X.D.AutoSync.TIMES.quiet = 60e3;
+  await save(X, "1_X", "先写的一段");
+  X.D.CloudStorage.open = (...args) => { const t = open(...args); X.D.CloudStorage.open = open;
+    return { ...t, put: async (path, ...rest) => { const ok = await t.put(path, ...rest); if (path.startsWith("papers/")) await save(X, "1_X", "上传途中写的一段"); return ok; } }; };
+  await X.sync();
+  assert.equal((await X.sync()).uploaded, 1);
+  await Y.sync();
+  assert.equal(texts(await Y.page("5_Y", FP)).s1, "上传途中写的一段");
+
+  // Switching it off and closing the plugin end it.
+  X.setPref("sync.mode", "manual");
+  await later(30); cloud.requests.length = 0;
+  await save(X, "1_X", "辛"); await later(60);
+  assert.equal(cloud.requests.length, 0);
+  Y.D.AutoSync.TIMES.quiet = 20;
+  await save(Y, "5_Y", "壬");
+  await Y.D.AutoSync.stop(); await later(60);
+  assert.equal(cloud.requests.length, 0);
+  cloud.server.close();
+  console.log("  automatic ok");
 }
 console.log("PASS cacheSync (OSS and WebDAV): upload, other device, other PDF, merge, review, retranslation, races, damage, retry, joining papers");

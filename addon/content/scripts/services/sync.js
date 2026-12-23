@@ -1,6 +1,6 @@
 /*
- * Manual sync of the paper cache with the user's own object storage or WebDAV
- * folder (services/cloudStorage.js). Nothing runs by itself.
+ * Sync of the paper cache with the user's own object storage or WebDAV folder
+ * (services/cloudStorage.js). When it runs by itself is decided in autoSync.js.
  *
  * hand-fleet-read/v2/
  *   index.json             which papers are there, by PDF ID / DOI / arXiv ID / title
@@ -161,11 +161,17 @@
     return document;
   }
 
-  /** Writes what is new into the local cache, re-reading each row so that work in progress is never lost. */
-  async function apply(id, merged, local) {
+  /**
+   * Writes what is new into the local cache, re-reading each row so that work in progress is never lost.
+   * `seen`: the stamp `local` was read at. If a translation was saved since, the new stamp is empty,
+   * so that the next sync uploads it.
+   */
+  async function apply(id, merged, local, seen) {
     const { Papers, Store } = DeepRead;
-    let pages = 0;
+    const content = (stamp) => stamp.split(":").slice(0, 3).join(":"); // without the number of names
+    let pages = 0, stamp = "";
     await Store.db.executeTransaction(async () => {
+      const untouched = content(await stampOf(id)) === content(seen);
       for (const [primary, copy] of Object.entries(merged.copies)) for (const [slot, saved] of Object.entries(copy.slots)) {
         const before = local.copies[primary]?.slots[slot];
         if (before && JSON.stringify(before) === JSON.stringify(saved)) continue;
@@ -190,8 +196,9 @@
             [JSON.stringify(data), Math.max(current, seconds), String(row.attachment_key), slot]);
         }
       }
+      if (untouched) stamp = await stampOf(id);
     });
-    return pages;
+    return { pages, stamp };
   }
 
   // ---- Index ---------------------------------------------------------------
@@ -255,6 +262,7 @@
     }
     for (let attempt = 0; attempt < 4; attempt++) {
       check(signal);
+      let stamp = await stampOf(id);
       const local = await localDocument(id);
       let merged = local, kept = 0, etag = "", remoteText = "";
       // Look even when the index has no entry: another device's index update may have been lost.
@@ -273,10 +281,10 @@
       let pages = 0;
       if (text !== JSON.stringify(local)) {
         await Papers.link(merged.aliases, { title: (await Papers.info(id)).title || merged.title, preferred: id });
-        pages = await apply(id, merged, local);
+        ({ pages, stamp } = await apply(id, merged, local, stamp));
       }
       const rev = await revision(merged);
-      await Papers.setState(id, { rev, stamp: await stampOf(id) });
+      await Papers.setState(id, { rev, stamp });
       const slots = Object.values(merged.copies).flatMap((copy) => Object.keys(copy.slots));
       return {
         id, pages, kept, uploaded: upload, downloaded: text !== JSON.stringify(local), replaced: job.remote.filter((key) => key !== id),
@@ -305,13 +313,14 @@
   let running = null;
 
   /**
-   * dryRun: only report. papers: local paper ids to limit the run to.
+   * dryRun: only report. papers: local paper ids to limit the run to. auto: gives way to a run started by hand.
    * onStage({ text, done, total, tone })
    */
-  async function run({ dryRun = false, papers = null, transport = null, onStage = () => {}, signal } = {}) {
+  async function run({ dryRun = false, papers = null, auto = false, transport = null, onStage = () => {}, signal } = {}) {
+    if (running?.auto && !auto) await DeepRead.AutoSync.yieldRun();
     if (running) throw new Error(tr("已有一次同步正在进行。", "A sync is already running."));
     if (!DeepRead.Store.db) throw new Error(tr("本地数据库尚未就绪。", "The local database is not ready."));
-    const token = running = {};
+    const token = running = { auto };
     try {
       transport ||= DeepRead.CloudStorage.open(undefined, { version: FORMAT });
       onStage({ text: tr("正在连接并读取云端目录…", "Connecting and reading the cloud index…") });
@@ -367,6 +376,7 @@
         if (changed) DeepRead.prefs.set("cache.revision", String(Date.now()));
       }
       if (!papers) DeepRead.prefs.set("sync.lastAt", new Date().toISOString());
+      if (!auto) DeepRead.AutoSync?.recovered();
       return summary;
     } finally {
       if (running === token) running = null;

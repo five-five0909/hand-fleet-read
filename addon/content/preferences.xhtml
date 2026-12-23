@@ -276,7 +276,7 @@
 			</html:details>
 		</groupbox>
 
-		<!-- Manual sync of the paper cache: object storage or WebDAV -->
+		<!-- Sync of the paper cache: object storage or WebDAV -->
 		<groupbox aria-labelledby="deepread-sync-title">
 			<label><html:h2 id="deepread-sync-title" data-l10n-id="deepread-sync-title"/></label>
 			<html:div class="deepread-pref-hint" data-l10n-id="deepread-sync-hint"/>
@@ -340,6 +340,16 @@
 				</hbox>
 				<html:div class="deepread-pref-hint" data-l10n-id="deepread-sync-webdav-hint"/>
 			</html:div>
+			<hbox align="center" class="deepread-pref-row">
+				<label control="deepread-sync-mode" data-l10n-id="deepread-sync-mode-label" class="deepread-pref-label"/>
+				<menulist id="deepread-sync-mode" preference="extensions.zotero.deepread.sync.mode">
+					<menupopup>
+						<menuitem data-l10n-id="deepread-sync-mode-manual" value="manual"/>
+						<menuitem data-l10n-id="deepread-sync-mode-auto" value="auto"/>
+					</menupopup>
+				</menulist>
+			</hbox>
+			<html:div id="deepread-sync-mode-hint" class="deepread-pref-hint"/>
 			<html:div class="deepread-pref-row deepread-pref-buttons deepread-cache-actions">
 				<button id="deepread-sync-test" data-l10n-id="deepread-sync-test"/>
 				<button id="deepread-sync-preview" data-l10n-id="deepread-sync-preview"/>

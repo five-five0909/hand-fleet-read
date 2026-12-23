@@ -1389,7 +1389,7 @@
   function wireCloudSync() {
     var testBtn = $("deepread-sync-test"), previewBtn = $("deepread-sync-preview"), syncBtn = $("deepread-sync-now"), stopBtn = $("deepread-sync-stop");
     var statusEl = $("deepread-sync-status"), logEl = $("deepread-sync-log");
-    var providerEl = $("deepread-sync-provider"), kindEl = $("deepread-sync-oss-kind");
+    var providerEl = $("deepread-sync-provider"), kindEl = $("deepread-sync-oss-kind"), modeEl = $("deepread-sync-mode");
     if (!testBtn || !syncBtn) return;
     var api = Zotero.DeepRead, tr = api.bilingual, controller = null;
     [["oss-bucket", "oss.bucket"], ["oss-region", "oss.region"], ["oss-endpoint", "oss.endpoint"], ["oss-id", "oss.accessKeyId"], ["oss-secret", "oss.accessKeySecret"],
@@ -1411,12 +1411,17 @@
           "Enter the S3 endpoint of your provider. Tencent COS needs the full host name including the bucket. Leave the region empty if unsure.")
         : tr("访问域名一般留空。2025-03-20 之后开通的阿里云账号，中国内地 Bucket 必须绑定自定义域名并填在这里（直接绑定 Bucket，不要套 CDN 缓存）。建议新建只能访问这个 Bucket 的 RAM 子账号，不要用主账号密钥。",
           "Usually leave the endpoint empty. Alibaba Cloud accounts opened after 2025-03-20 must bind a custom domain to a mainland bucket and enter it here (no CDN cache in front). Use a RAM user limited to this bucket.");
+      $("deepread-sync-mode-hint").textContent = Zotero.Prefs.get("deepread.sync.mode") === "auto"
+        ? tr("自动同步的时机：① 启动 Zotero 后同步一次全部论文；② 打开对照时取回这篇的最新译文；③ 译完或校译后约半分钟、以及关闭对照时上传这篇。平时不定时轮询；断网或失败会稍后再试，没传完的下次启动补上。清空本机缓存后，下次同步会从云端取回。",
+          "Syncs by itself: 1) all papers once after Zotero starts; 2) this paper when you open the comparison; 3) this paper about half a minute after a translation or correction, and when you close the comparison. No periodic polling. Failures are retried later and the rest is sent after the next start. A cleared local cache comes back from the cloud with the next sync.")
+        : tr("只在你点「全部同步」，或在文献库右键「同步译文缓存（云端）」时同步，其他时候不联网。译完记得点一次，换电脑后先点一次再读。",
+          "Syncs only when you press “Sync all” or use “Sync translation cache (cloud)” in the library's context menu. Press it after translating, and once on the other computer before reading.");
       [testBtn, previewBtn, syncBtn].forEach(function (b) { b.disabled = !!problem || !!controller; });
       stopBtn.hidden = !controller;
       if (controller) return;
       var last = String(Zotero.Prefs.get("deepread.sync.lastAt") || "");
       var when = last ? new Date(last).toLocaleString() : "";
-      statusEl.textContent = problem || (when ? tr("上次全部同步：" + when, "Last full sync: " + when) : "");
+      statusEl.textContent = problem || api.AutoSync.status() || (when ? tr("上次全部同步：" + when, "Last full sync: " + when) : "");
     }
     function log(line, status) {
       logEl.hidden = false;
@@ -1456,6 +1461,7 @@
         statusEl.textContent = tr("正在测试…", "Testing…");
         var res = await api.CloudStorage.open().test(signal);
         log(tr("写入、读取、删除都正常：", "Write, read and delete work: ") + res.root, "ok");
+        api.AutoSync.now();
         return tr("连接成功，可以同步。", "Connected. Ready to sync.");
       });
     });
@@ -1479,7 +1485,7 @@
       });
     });
     stopBtn.addEventListener("command", function () { if (controller) controller.abort(); });
-    [providerEl, kindEl].forEach(function (el) {
+    [providerEl, kindEl, modeEl].forEach(function (el) {
       if (!el) return;
       // The bound preference is written after this event.
       ["command", "change"].forEach(function (type) { el.addEventListener(type, function () { setTimeout(showState, 0); }); });
