@@ -360,6 +360,24 @@
 			<html:div id="deepread-sync-log" class="deepread-health-panel" hidden="hidden"/>
 		</groupbox>
 
+		<!-- All options as one JSON file: kept locally, synced, exported and imported -->
+		<groupbox aria-labelledby="deepread-settings-title">
+			<label><html:h2 id="deepread-settings-title" data-l10n-id="deepread-settings-title"/></label>
+			<html:div class="deepread-pref-hint" data-l10n-id="deepread-settings-hint"/>
+			<html:div id="deepread-settings-file" class="deepread-cache-stats" role="status"/>
+			<checkbox id="deepread-settings-sync" preference="extensions.zotero.deepread.sync.settings" data-l10n-id="deepread-settings-sync"/>
+			<html:div class="deepread-pref-hint deepread-pref-indent" data-l10n-id="deepread-settings-sync-hint"/>
+			<checkbox id="deepread-settings-secrets" preference="extensions.zotero.deepread.sync.secrets" data-l10n-id="deepread-settings-secrets"/>
+			<html:div class="deepread-pref-hint deepread-pref-indent" data-l10n-id="deepread-settings-secrets-hint"/>
+			<checkbox id="deepread-settings-export-keys" data-l10n-id="deepread-settings-export-keys"/>
+			<html:div class="deepread-pref-row deepread-pref-buttons deepread-cache-actions">
+				<button id="deepread-settings-export" data-l10n-id="deepread-settings-export"/>
+				<button id="deepread-settings-import" data-l10n-id="deepread-settings-import"/>
+				<button id="deepread-settings-reveal" data-l10n-id="deepread-settings-reveal"/>
+				<html:span id="deepread-settings-status" class="deepread-pref-hint" role="status"/>
+			</html:div>
+		</groupbox>
+
 		<!-- Privacy -->
 		<groupbox aria-labelledby="deepread-pref-privacy-title">
 			<label><html:h2 id="deepread-pref-privacy-title" data-l10n-id="deepread-pref-privacy-title"/></label>

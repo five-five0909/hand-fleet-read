@@ -519,6 +519,7 @@
 
   var prefObservers = [];
   var syncTimer = 0;
+  var showPrompt = null, showSync = null; // redraw a section after settings arrived
 
   function syncFromExternalPrefs() {
     if (writingPrefs > 0) return;
@@ -1043,7 +1044,8 @@
       setPref("translation.prompt." + current, "");
       select(current);
     });
-    select(getPref("translation.promptPreset", "standard"));
+    showPrompt = function () { select(getPref("translation.promptPreset", "standard")); };
+    showPrompt();
     if (typeof Zotero !== "undefined" && Zotero.Prefs && typeof Zotero.Prefs.registerObserver === "function") {
       prefObservers.push(Zotero.Prefs.registerObserver("deepread.translation.promptPreset", function () {
         if (writingPrefs > 0) return;
@@ -1391,12 +1393,12 @@
     var statusEl = $("deepread-sync-status"), logEl = $("deepread-sync-log");
     var providerEl = $("deepread-sync-provider"), kindEl = $("deepread-sync-oss-kind"), modeEl = $("deepread-sync-mode");
     if (!testBtn || !syncBtn) return;
-    var api = Zotero.DeepRead, tr = api.bilingual, controller = null;
+    var api = Zotero.DeepRead, tr = api.bilingual, controller = null, fields = [];
     [["oss-bucket", "oss.bucket"], ["oss-region", "oss.region"], ["oss-endpoint", "oss.endpoint"], ["oss-id", "oss.accessKeyId"], ["oss-secret", "oss.accessKeySecret"],
       ["oss-prefix", "oss.prefix"], ["webdav-url", "webdav.url"], ["webdav-username", "webdav.username"], ["webdav-password", "webdav.password"]].forEach(function (pair) {
       var el = $("deepread-sync-" + pair[0]);
       if (!el) return;
-      el.value = String(Zotero.Prefs.get("deepread.sync." + pair[1]) || "");
+      fields.push(function () { el.value = String(Zotero.Prefs.get("deepread.sync." + pair[1]) || ""); });
       el.addEventListener("input", function () {
         Zotero.Prefs.set("deepread.sync." + pair[1], el.value.trim());
         showState();
@@ -1472,6 +1474,9 @@
           log((p.push && p.pull ? tr("合并", "Merge") : p.pull ? tr("下载", "Download") : tr("上传", "Upload")) + " · " + p.title);
         });
         if (res.papers.length > 30) log(tr("……还有 " + (res.papers.length - 30) + " 篇", "… and " + (res.papers.length - 30) + " more"));
+        res.failures.forEach(function (f) { log(f.title + ": " + f.error, "error"); });
+        if (res.settings.note) log(res.settings.note, "error");
+        if (res.settings.pulled || res.settings.pushed) log(tr("插件设置：取回 " + res.settings.pulled + " 项，上传 " + res.settings.pushed + " 项", "Settings: fetch " + res.settings.pulled + ", send " + res.settings.pushed));
         return tr("待下载 " + res.toDownload + " 篇 · 待上传 " + res.toUpload + " 篇 · 待合并 " + res.toMerge + " 篇 · 云端共 " + res.cloud + " 篇（尚未改动任何内容）",
           "Download " + res.toDownload + " · upload " + res.toUpload + " · merge " + res.toMerge + " · " + res.cloud + " in the cloud (nothing changed yet)");
       });
@@ -1480,6 +1485,7 @@
       act(async function (signal) {
         var res = await api.Sync.run({ onStage: stage, signal: signal });
         var text = api.Sync.describe(res);
+        if (res.settings.note) log(res.settings.note, "error");
         log(text, res.failures.length ? "error" : "ok");
         return text;
       });
@@ -1491,7 +1497,84 @@
       ["command", "change"].forEach(function (type) { el.addEventListener(type, function () { setTimeout(showState, 0); }); });
     });
     window.addEventListener("unload", function () { if (controller) controller.abort(); }, { once: true });
+    showSync = function () {
+      fields.forEach(function (fill) { fill(); });
+      [[providerEl, "provider"], [kindEl, "oss.kind"], [modeEl, "mode"]].forEach(function (pair) { if (pair[0]) pair[0].value = String(Zotero.Prefs.get("deepread.sync." + pair[1]) || ""); });
+      showState();
+    };
+    fields.forEach(function (fill) { fill(); });
     showState();
+  }
+
+  function wireSettingsFile() {
+    var api = Zotero.DeepRead, tr = api.bilingual, file = api.Settings;
+    var fileEl = $("deepread-settings-file"), statusEl = $("deepread-settings-status"), secretsEl = $("deepread-settings-secrets"), syncEl = $("deepread-settings-sync");
+    if (!fileEl || !file) return;
+    function show() {
+      var state = file.status();
+      fileEl.textContent = tr("本机备份：", "Local file: ") + file.path +
+        (state.savedAt ? tr("（" + state.savedAt.toLocaleTimeString() + " 已保存）", " (saved at " + state.savedAt.toLocaleTimeString() + ")") : "") +
+        (state.note ? "\n" + state.note : "");
+      secretsEl.disabled = Zotero.Prefs.get("deepread.sync.settings") === false;
+    }
+    function report(error) { statusEl.textContent = String((error && error.message) || error); }
+    function picker(title, mode) {
+      var { FilePicker } = ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
+      var fp = new FilePicker();
+      fp.init(window, title, fp[mode]);
+      fp.appendFilter("JSON", "*.json");
+      return fp;
+    }
+    $("deepread-settings-export").addEventListener("command", async function () {
+      try {
+        var keys = $("deepread-settings-export-keys").checked;
+        var fp = picker(tr("导出设置", "Export settings"), "modeSave");
+        fp.defaultString = "hand-fleet-read-settings-" + new Date().toISOString().slice(0, 10) + ".json";
+        fp.defaultExtension = "json";
+        var rv = await fp.show();
+        if (rv !== fp.returnOK && rv !== fp.returnReplace) return;
+        await IOUtils.writeUTF8(fp.file, file.exportText({ keys: keys }));
+        statusEl.textContent = keys
+          ? tr("已导出，文件里有明文密钥，请妥善保管。", "Exported. The file contains your keys in plain text; keep it safe.")
+          : tr("已导出，不含 API Key、Token 和同步账号。", "Exported without API keys, tokens and the sync account.");
+      } catch (e) { report(e); }
+    });
+    $("deepread-settings-import").addEventListener("command", async function () {
+      try {
+        var fp = picker(tr("导入设置", "Import settings"), "modeOpen");
+        if ((await fp.show()) !== fp.returnOK) return;
+        var plan = file.prepareImport(await IOUtils.readUTF8(fp.file));
+        if (!plan.count) {
+          statusEl.textContent = tr("文件里的设置和现在一样，没有改动。", "The file matches the current settings. Nothing changed.");
+          return;
+        }
+        if (!window.confirm(tr("将用文件覆盖 " + plan.count + " 项设置" + (plan.keys ? "（含密钥）" : "") + "，文件里没有的保持不变。导入前的设置会另存为 settings.previous.json。继续？",
+          "Replace " + plan.count + " settings" + (plan.keys ? " (including keys)" : "") + " with those in the file? Others stay as they are. The current settings are kept in settings.previous.json."))) return;
+        var count = await plan.apply();
+        statusEl.textContent = tr("已导入 " + count + " 项设置。", "Imported " + count + " settings.") + (file.status().note ? " " + file.status().note : "");
+      } catch (e) { report(e); }
+    });
+    $("deepread-settings-reveal").addEventListener("command", function () {
+      Promise.resolve(Zotero.File.reveal(file.path)).catch(report);
+    });
+    // Settings that arrived from a file or another computer.
+    var refresh = function () {
+      loadProfiles();
+      refreshControls();
+      renderProfiles();
+      renderModels();
+      var provider = $("deepread-pref-parser-provider");
+      if (provider) provider.value = getPref("parser.provider", "paddleocr");
+      updateProviderVisibility();
+      if (showPrompt) showPrompt();
+      if (showSync) showSync();
+      show();
+    };
+    file.listeners.add(refresh);
+    [syncEl, secretsEl].forEach(function (el) { el.addEventListener("command", function () { setTimeout(show, 0); }); });
+    var timer = setInterval(show, 2000);
+    window.addEventListener("unload", function () { clearInterval(timer); file.listeners.delete(refresh); }, { once: true });
+    show();
   }
 
   function init() {
@@ -1555,6 +1638,7 @@
       return Zotero.DeepRead && Zotero.DeepRead.Parser;
     });
     wireCloudSync();
+    wireSettingsFile();
   }
 
   // Zotero loads this script before inserting the pane fragment, then dispatches a

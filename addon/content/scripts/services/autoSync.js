@@ -6,6 +6,7 @@
  *   comparison opened    this paper, at most every ten minutes
  *   translations changed this paper, after half a minute without further changes
  *   comparison closed    this paper right away, if something is waiting
+ *   an option changed    the settings, after half a minute without further changes
  *
  * There is no periodic check. After a failure it waits longer each time, tells the user once
  * and keeps what is waiting. A sync started by hand always goes first.
@@ -17,9 +18,9 @@
 (function () {
   const tr = (zh, en) => DeepRead.bilingual(zh, en);
   const TIMES = { start: 15e3, quiet: 30e3, close: 2e3, recheck: 600e3, wait: 10e3, retry: [120e3, 600e3, 1800e3] };
-  const ALL = "*", PRIVATE = /^(?:backup|export|mineru-download):/u;
+  const ALL = "*", SETTINGS = "settings", PRIVATE = /^(?:backup|export|mineru-download):/u;
 
-  const waiting = new Map(); // ALL, "pdf:<primary ID>" or a local paper id -> when it is due
+  const waiting = new Map(); // ALL, SETTINGS, "pdf:<primary ID>" or a local paper id -> when it is due
   const checked = new Map(); // paper id -> last look at the cloud
   let timer = 0, observer = null, controller = null, current = null;
   let failures = 0, blockedUntil = 0, told = false, last = null;
@@ -64,9 +65,10 @@
     const mine = controller = new AbortController();
     current = (async () => {
       try {
-        const papers = keys.includes(ALL) ? null : await paperIds(keys);
-        if (papers && !papers.length) return;
-        const summary = await DeepRead.Sync.run({ papers, auto: true, signal: mine.signal });
+        const papers = keys.includes(ALL) ? null : await paperIds(keys.filter((key) => key !== SETTINGS));
+        const settings = !papers || keys.includes(SETTINGS);
+        if (!settings && !papers.length) return;
+        const summary = await DeepRead.Sync.run({ papers, settings, auto: true, signal: mine.signal });
         failures = blockedUntil = 0;
         last = { at: new Date(), error: summary.failures[0] ? `${summary.failures[0].title}: ${summary.failures[0].error}` : "" };
       } catch (error) {
@@ -80,7 +82,7 @@
       }
       if (last.error && !told) {
         told = true;
-        DeepRead.Toast?.show?.(Zotero.getMainWindow?.()?.document, tr("译文缓存自动同步失败，稍后会再试：", "Automatic cache sync failed, will try again: ") + last.error, "error");
+        DeepRead.Toast?.show?.(Zotero.getMainWindow?.()?.document, tr("自动同步失败，稍后会再试：", "Automatic sync failed, will try again: ") + last.error, "error");
       }
     })().finally(() => {
       current = controller = null;
@@ -141,6 +143,7 @@
       const primary = DeepRead.Papers.primaryOf(String(fingerprint || ""));
       if (primary.length >= 8 && !PRIVATE.test(slot)) schedule("pdf:" + primary, TIMES.quiet);
     },
+    settingsChanged() { schedule(SETTINGS, TIMES.quiet); },
     closed(fingerprint) {
       const key = "pdf:" + DeepRead.Papers.primaryOf(String(fingerprint || ""));
       if (waiting.has(key)) schedule(key, TIMES.close);

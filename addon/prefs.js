@@ -46,6 +46,8 @@ pref("extensions.zotero.deepread.sync.webdav.url", "");
 pref("extensions.zotero.deepread.sync.webdav.username", "");
 pref("extensions.zotero.deepread.sync.webdav.password", "");
 pref("extensions.zotero.deepread.sync.lastAt", "");
+pref("extensions.zotero.deepread.sync.settings", true);
+pref("extensions.zotero.deepread.sync.secrets", false);
 pref("extensions.zotero.deepread.reading.prefetchNext", false);
 pref("extensions.zotero.deepread.reading.defaultView", "parallel");
 pref("extensions.zotero.deepread.reading.googleTypography", false);

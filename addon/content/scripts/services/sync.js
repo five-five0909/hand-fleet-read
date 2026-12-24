@@ -6,6 +6,7 @@
  *   index.json             which papers are there, by PDF ID / DOI / arXiv ID / title
  *   papers/<id>.json.gz    everything saved for one paper (layouts, translations, terms)
  *   glossary.json          the personal glossary
+ *   settings.json          the options of the add-on (services/settings.js)
  *
  * One file per paper keeps the number of requests low: object storage bills them and
  * several WebDAV services limit them. A file is always read, merged passage by passage
@@ -313,10 +314,10 @@
   let running = null;
 
   /**
-   * dryRun: only report. papers: local paper ids to limit the run to. auto: gives way to a run started by hand.
+   * dryRun: only report. papers: local paper ids to limit the run to. settings: also the options. auto: gives way to a run started by hand.
    * onStage({ text, done, total, tone })
    */
-  async function run({ dryRun = false, papers = null, auto = false, transport = null, onStage = () => {}, signal } = {}) {
+  async function run({ dryRun = false, papers = null, settings = !papers, auto = false, transport = null, onStage = () => {}, signal } = {}) {
     if (running?.auto && !auto) await DeepRead.AutoSync.yieldRun();
     if (running) throw new Error(tr("已有一次同步正在进行。", "A sync is already running."));
     if (!DeepRead.Store.db) throw new Error(tr("本地数据库尚未就绪。", "The local database is not ready."));
@@ -334,9 +335,18 @@
         toUpload: work.filter((job) => job.push && !job.pull).length,
         toMerge: work.filter((job) => job.push && job.pull).length,
         papers: work.map(({ title, pull, push }) => ({ title, pull, push })),
-        downloaded: 0, uploaded: 0, pages: 0, kept: 0, glossary: 0, failures: []
+        downloaded: 0, uploaded: 0, pages: 0, kept: 0, glossary: 0, settings: { pulled: 0, pushed: 0, note: "" }, failures: []
       };
-      if (dryRun) return summary;
+      const syncSettings = async () => {
+        if (!settings || !DeepRead.Settings) return;
+        try { summary.settings = await DeepRead.Settings.sync(transport, { signal, dryRun }); }
+        catch (error) {
+          if (signal?.aborted || error?.name === "AbortError") throw aborted();
+          if (error?.fatal) throw error;
+          summary.failures.push({ title: tr("插件设置", "Settings"), error: String(error?.message || error) });
+        }
+      };
+      if (dryRun) { await syncSettings(); return summary; }
       if (index.missing) await transport.prepare(signal);
       let updates = {}, removed = [];
       const saveIndex = async () => {
@@ -371,6 +381,7 @@
         await saveIndex();
         onStage({ done: work.length, total: work.length, text: tr("同步术语表…", "Syncing the glossary…") });
         summary.glossary = await syncGlossary(transport, signal);
+        await syncSettings();
       } finally {
         // Open readers reload with what has arrived, also after a stop.
         if (changed) DeepRead.prefs.set("cache.revision", String(Date.now()));
@@ -384,12 +395,14 @@
   }
 
   function describe(summary) {
-    if (!summary.total && !summary.glossary) return tr("已是最新，没有需要同步的内容。", "Already up to date.");
+    const { pulled, pushed } = summary.settings;
+    const failed = summary.failures.length;
+    if (!summary.total && !summary.glossary && !pulled && !pushed && !failed) return tr("已是最新，没有需要同步的内容。", "Already up to date.");
     return tr(
       `下载 ${summary.downloaded} 篇（${summary.pages} 页译文） · 上传 ${summary.uploaded} 篇` + (summary.kept ? ` · 保留人工校译 ${summary.kept} 处` : "") +
-        (summary.glossary ? ` · 术语 +${summary.glossary}` : "") + (summary.failures.length ? ` · 失败 ${summary.failures.length} 篇` : ""),
+        (summary.glossary ? ` · 术语 +${summary.glossary}` : "") + (pulled ? ` · 设置取回 ${pulled} 项` : "") + (pushed ? ` · 设置上传 ${pushed} 项` : "") + (failed ? ` · 失败 ${failed} 项` : ""),
       `Downloaded ${summary.downloaded} (${summary.pages} pages) · uploaded ${summary.uploaded}` + (summary.kept ? ` · kept ${summary.kept} reviewed` : "") +
-        (summary.glossary ? ` · glossary +${summary.glossary}` : "") + (summary.failures.length ? ` · ${summary.failures.length} failed` : ""));
+        (summary.glossary ? ` · glossary +${summary.glossary}` : "") + (pulled ? ` · ${pulled} settings fetched` : "") + (pushed ? ` · ${pushed} settings sent` : "") + (failed ? ` · ${failed} failed` : ""));
   }
 
   /** Right-click: sync only these PDFs. Works before a PDF was ever opened if its item has a DOI, arXiv ID or title. */

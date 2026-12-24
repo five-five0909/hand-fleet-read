@@ -18,6 +18,7 @@
     "services/cloudStorage.js",
     "services/sync.js",
     "services/autoSync.js",
+    "services/settings.js",
     "services/llm.js",
     "services/typography.js",
     "services/translationPrompts.js",
@@ -70,6 +71,7 @@
   DeepRead.startup = async function () {
     DeepRead.log(`starting ${DeepRead.version}`);
     await DeepRead.Store.init();
+    await DeepRead.Settings.start().catch((e) => DeepRead.log("Settings file unavailable", String(e)));
 
     DeepRead.prefPaneID = await Zotero.PreferencePanes.register({
       pluginID: PLUGIN_ID,
@@ -112,6 +114,7 @@
     }
     windows.clear();
     await DeepRead.AutoSync?.stop();
+    await DeepRead.Settings?.stop();
     await DeepRead.Store.close();
   };
 }).call(this);
