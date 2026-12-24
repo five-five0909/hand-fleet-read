@@ -151,13 +151,31 @@
     setPref("llm.modelOptions", JSON.stringify(p.modelOptions));
   }
 
+  /** Keep a number saved by an older version or another computer selectable, in its place. */
+  function offerConcurrency(menu, value) {
+    var popup = menu.querySelector && menu.querySelector("menupopup");
+    if (!popup || !(Number(value) > 0)) return;
+    var items = Array.prototype.slice.call(popup.children);
+    items.forEach(function (item) { if (item.hasAttribute("data-extra")) item.remove(); });
+    items = Array.prototype.slice.call(popup.children);
+    if (items.some(function (item) { return item.getAttribute("value") === value; })) return;
+    var extra = document.createXULElement("menuitem");
+    extra.setAttribute("label", value);
+    extra.setAttribute("value", value);
+    extra.setAttribute("data-extra", "true");
+    popup.insertBefore(extra, items.find(function (item) { return Number(item.getAttribute("value")) > Number(value); }) || null);
+  }
+
   function refreshControls(skipFocused) {
     var p = activeProfile();
     if (!p) return;
     var active = skipFocused ? document.activeElement : null;
     PROFILE_FIELDS.forEach(function (f) {
       var el = $(f[2]);
-      if (el && el !== active) el.value = String(getPref(f[1], ""));
+      if (!el || el === active) return;
+      var value = String(getPref(f[1], ""));
+      if (f[0] === "concurrency") offerConcurrency(el, value);
+      el.value = value;
     });
     var preset = $("deepread-pref-llm-preset");
     if (preset && preset !== active) preset.value = p.preset || guessPreset();
@@ -842,7 +860,6 @@
           el.value = value;
         } else if (key === "concurrency") {
           value = Math.min(64, Math.max(1, Math.floor(Number(el.value) || 8)));
-          if (finalize) el.value = String(value);
         } else if (key === "temperature" && finalize) {
           var t = Number(String(value).trim());
           value = Number.isFinite(t) ? String(Math.min(2, Math.max(0, t))) : "0.6";
@@ -896,7 +913,7 @@
         if (key !== "extraHeaders") $("deepread-pref-llm-status").value = "";
         saveProfiles();
       }
-      el.addEventListener(key === "jsonMode" ? "command" : "input", function () { commit(false); });
+      el.addEventListener(key === "jsonMode" || key === "concurrency" ? "command" : "input", function () { commit(false); });
       el.addEventListener("change", function () { commit(true); });
     });
     wireModelList();

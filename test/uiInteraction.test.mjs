@@ -286,7 +286,7 @@ function buildPrefDOM(doc) {
     [HTML, "div", "deepread-pref-model-settings"],
     [XUL, "menulist", "deepread-pref-llm-jsonmode"],
     [HTML, "input", "deepread-pref-llm-temperature"],
-    [HTML, "input", "deepread-pref-llm-concurrency"],
+    [XUL, "menulist", "deepread-pref-llm-concurrency"],
     [HTML, "input", "deepread-pref-llm-extraheaders"],
     [XUL, "button", "deepread-pref-llm-test"],
     [XUL, "label", "deepread-pref-llm-status"],
@@ -596,11 +596,11 @@ async function runTests() {
   apiKeyToggle.dispatchEvent({ type: "command" });
   assert.equal(apiKeyInput.type, "password", "second toggle hides API key");
   assert.equal(apiKeyToggle.getAttribute("data-l10n-id"), "deepread-pref-show", "Fluent l10n id restores to show");
-  // Concurrency clamping & temperature validation echo back to input on change
-  const concInput = prefDoc.getElementById("deepread-pref-llm-concurrency");
-  concInput.value = "999";
-  concInput.dispatchEvent({ type: "change" });
-  assert.equal(concInput.value, "64", "concurrency clamps and echoes back to input");
+  // Concurrency is chosen from a menu; temperature validation echoes back to its input on change
+  const concMenu = prefDoc.getElementById("deepread-pref-llm-concurrency");
+  concMenu.value = "32";
+  concMenu.dispatchEvent({ type: "command" });
+  assert.equal(DeepRead.prefs.llmConfig().concurrency, 32, "a chosen concurrency applies at once");
   const tempInput = prefDoc.getElementById("deepread-pref-llm-temperature");
   tempInput.value = "not-a-number";
   tempInput.dispatchEvent({ type: "change" });

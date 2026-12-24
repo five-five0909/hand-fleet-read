@@ -73,6 +73,8 @@
       form.append("file", new Blob([bytes || await IOUtils.read(filePath)], { type: "application/pdf" }), "document.pdf");
       const { jobId } = await request("", form);
       if (!jobId) throw new Error("PaddleOCR: missing jobId");
+      // A single page is often ready within seconds: look early, then settle at 5 s.
+      const waits = [1500, 2000, 3000];
       for (;;) {
         const job = await request("/" + encodeURIComponent(jobId));
         if (job.state === "done") {
@@ -89,7 +91,7 @@
         const progress = job.extractProgress;
         status(job.state, job.state === "pending" ? tr("PaddleOCR 排队中…", "PaddleOCR queued…") :
           tr("PaddleOCR 识别中 ", "PaddleOCR processing ") + (progress?.totalPages ? `${progress.extractedPages || 0}/${progress.totalPages}` : "…"));
-        await parser._sleep(5000, deadline.signal);
+        await parser._sleep(waits.shift() || 5000, deadline.signal);
       }
     } catch (error) {
       if (signal?.aborted) throw parser._abortError();

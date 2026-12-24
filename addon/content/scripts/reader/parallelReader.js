@@ -1414,70 +1414,55 @@
       return neighbour.units?.length ? neighbour : null;
     }
 
-    async stitchPageSeams(page, signal, request, selection, partials) {
-      const BRIDGE = DeepRead.ParallelBridge;
-      if (!BRIDGE || !DeepRead.LLM.isConfigured() || page.bibliographyOnly || !page.units?.length) return;
+    /** Sentences of this page broken across a column or page, found locally: [{ seam, peerPage, own }]. */
+    async findPageSeams(page, signal, selection, partials) {
+      const BRIDGE = DeepRead.ParallelBridge, found = [];
+      if (!BRIDGE || !DeepRead.LLM.isConfigured() || page.bibliographyOnly || !page.units?.length) return found;
+      const height = (p) => p.height || p.view?.[3] || 0;
+      const open = (unit) => unit && !unit.translation && !unit.bridge?.kind;
+      // 1. Same-page cross-column broken sentences (e.g. foot of left column -> head of right column).
+      for (const seam of BRIDGE.findCrossColumnSeams(page.units, { pageIndex: page.index, pageHeight: height(page) }))
+        if (!seam.left.translation || !seam.right.translation) found.push({ seam, peerPage: null, own: [seam.left, seam.right] });
+      // 2. Current page tail -> next page head. 3. Previous page tail -> current page head
+      // (also heals a previous page translated on its own).
+      const lastBody = (units) => [...units].reverse().find(BRIDGE.isBody);
+      for (const step of [1, -1]) {
+        const index = page.index + step;
+        const own = step > 0 ? lastBody(page.units) : page.units.find(BRIDGE.isBody);
+        if (!open(own) || index < 0 || index >= this.count || (selection && !selection.has(index))) continue;
+        const peerPage = await this.loadNeighbourPage(index, page, partials).catch(() => null);
+        if (signal.aborted) return found;
+        const peer = peerPage && (step > 0 ? peerPage.units.find(BRIDGE.isBody) : lastBody(peerPage.units));
+        if (!peer || peer.manual || peer.bridge?.kind) continue;
+        const [left, right] = step > 0 ? [page, peerPage] : [peerPage, page];
+        const seam = BRIDGE.findCrossPageSeam(left.units, right.units, {
+          leftPageIndex: left.index, rightPageIndex: right.index, leftHeight: height(left), rightHeight: height(right)
+        });
+        if (seam) found.push({ seam, peerPage, own: [own] });
+      }
+      return found;
+    }
+
+    async stitchPageSeams(page, seams, signal, request) {
       this._stitchLocks ??= new Set();
-      const tryStitch = async (seam, peerPage) => {
+      for (const { seam, peerPage, own } of seams) {
+        if (signal.aborted) return;
+        // An earlier seam may have finished this passage already.
+        if (peerPage ? own[0].translation || own[0].bridge?.kind : seam.left.translation && seam.right.translation) continue;
         const lockKey = `${page.fingerprint}:${seam.leftPageIndex}:${seam.rightPageIndex}:${seam.kind}:${seam.left.source.slice(-24)}:${seam.right.source.slice(0, 24)}`;
-        if (this._stitchLocks.has(lockKey)) return;
+        if (this._stitchLocks.has(lockKey)) continue;
         this._stitchLocks.add(lockKey);
         try {
-          const result = await BRIDGE.stitch(seam, { language: page.language, request, signal });
-          if (signal.aborted || !result?.applied) return;
-          if (seam.kind === "column") {
-            await this.checkpoint(page, [seam.left, seam.right], signal);
-          } else if (peerPage) {
-            const ownUnit = peerPage.index > page.index ? seam.left : seam.right;
-            const peerUnit = peerPage.index > page.index ? seam.right : seam.left;
-            await this.checkpoint(page, [ownUnit], signal);
-            await this.checkpoint(peerPage, [peerUnit], signal);
-          }
+          const result = await DeepRead.ParallelBridge.stitch(seam, { language: page.language, request, signal });
+          if (signal.aborted) return;
+          if (!result?.applied) continue;
+          await this.checkpoint(page, own, signal);
+          if (peerPage) await this.checkpoint(peerPage, [peerPage.index > page.index ? seam.right : seam.left], signal);
         } catch (error) {
           if (error?.name === "AbortError" || signal.aborted) throw error;
           DeepRead.log("Cross-page bridge skipped; falling back to context", String(error));
         } finally {
           this._stitchLocks.delete(lockKey);
-        }
-      };
-      // 1. Same-page cross-column broken sentences (e.g. foot of left column -> head of right column).
-      for (const seam of BRIDGE.findCrossColumnSeams(page.units, { pageIndex: page.index, pageHeight: page.height || page.view?.[3] || 0 })) {
-        if (signal.aborted) return;
-        if (seam.left.translation && seam.right.translation) continue;
-        await tryStitch(seam, null);
-      }
-      if (this.count <= 1 || signal.aborted) return;
-      // 2. Cross-page seam: current page tail -> next page head.
-      const tail = [...page.units].reverse().find(BRIDGE.isBody);
-      if (tail && !tail.translation && !tail.bridge?.kind && page.index + 1 < this.count && (!selection || selection.has(page.index + 1))) {
-        const nextPage = await this.loadNeighbourPage(page.index + 1, page, partials).catch(() => null);
-        if (signal.aborted) return;
-        const head = nextPage?.units?.find(BRIDGE.isBody);
-        if (nextPage && head && !head.manual && !head.bridge?.kind) {
-          const seam = BRIDGE.findCrossPageSeam(page.units, nextPage.units, {
-            leftPageIndex: page.index,
-            rightPageIndex: nextPage.index,
-            leftHeight: page.height || page.view?.[3] || 0,
-            rightHeight: nextPage.height || nextPage.view?.[3] || 0
-          });
-          if (seam) await tryStitch(seam, nextPage);
-        }
-      }
-      if (signal.aborted) return;
-      // 3. Cross-page seam: previous page tail -> current page head (also heals previously isolated previous page).
-      const head = page.units.find(BRIDGE.isBody);
-      if (head && !head.translation && !head.bridge?.kind && page.index - 1 >= 0 && (!selection || selection.has(page.index - 1))) {
-        const prevPage = await this.loadNeighbourPage(page.index - 1, page, partials).catch(() => null);
-        if (signal.aborted) return;
-        const prevTail = prevPage ? [...prevPage.units].reverse().find(BRIDGE.isBody) : null;
-        if (prevPage && prevTail && !prevTail.manual && !prevTail.bridge?.kind) {
-          const seam = BRIDGE.findCrossPageSeam(prevPage.units, page.units, {
-            leftPageIndex: prevPage.index,
-            rightPageIndex: page.index,
-            leftHeight: prevPage.height || prevPage.view?.[3] || 0,
-            rightHeight: page.height || page.view?.[3] || 0
-          });
-          if (seam) await tryStitch(seam, prevPage);
         }
       }
     }
@@ -1529,13 +1514,6 @@
       }
       glossary ??= await this.paperTerms(page, signal, false, request);
       if (signal.aborted) return;
-      // Join and translate broken cross-page / cross-column sentences once,
-      // absorbing short stubs into the dominant page with a faint gray pointer.
-      if (page.units.some((u) => !u.translation)) {
-        this.emitStage(page, "bridge", tr("检查跨页/跨栏断句…", "Checking cross-page/column seams…"));
-        await this.stitchPageSeams(page, signal, request, selection, partials);
-        if (signal.aborted) return;
-      }
       let context = page.context;
       if (selection && !page.localItems?.length) {
         const source = this.legacyData?.contentList?.length
@@ -1548,9 +1526,38 @@
           );
         context = PLAN.interruptedContext(nearby, page.index);
       }
+      const totals = { translated: 0, kept: 0 };
+      // Join and translate broken cross-page / cross-column sentences once,
+      // absorbing short stubs into the dominant page with a faint gray pointer.
+      // Only the passages at a seam wait for that; the rest of the page starts right away.
+      let found = [];
+      if (page.units.some((u) => !u.translation)) {
+        this.emitStage(page, "bridge", tr("检查跨页/跨栏断句…", "Checking cross-page/column seams…"));
+        found = await this.findPageSeams(page, signal, selection, partials);
+        if (signal.aborted) return;
+      }
+      const held = new Set(found.flatMap((f) => f.own));
+      const pass = (units, quiet) => this.translatePassages(page, units, { signal, concurrency, glossary, selection, request, context, totals, quiet });
+      const body = page.units.filter((u) => !held.has(u));
+      const seams = async () => {
+        await this.stitchPageSeams(page, found, signal, request);
+        // Whatever could not be joined is translated on its own.
+        if (!signal.aborted) await pass([...held], body.some((u) => !u.translation));
+      };
+      const settled = await Promise.allSettled(held.size ? [seams(), pass(body)] : [pass(body)]);
+      const errors = settled.filter((r) => r.status === "rejected").map((r) => r.reason);
+      if (errors.length) throw errors.find((e) => !e?.incomplete) || errors[0];
+      if (signal.aborted || (!totals.translated && !totals.kept)) return;
+      const sec = ((Date.now() - pageStartedAt) / 1000).toFixed(1);
+      const parts = [tr(`新译 ${totals.translated}`, `new ${totals.translated}`), tr(`缓存 ${cachedUnits}`, `cached ${cachedUnits}`)];
+      if (totals.kept) parts.push(tr(`代码保留 ${totals.kept}`, `code kept ${totals.kept}`));
+      this.emitStage(page, "done", tr(`完成（${parts.join(" · ")} · ${sec}s）`, `Done (${parts.join(" · ")} · ${sec}s)`));
+    }
+
+    async translatePassages(page, units, { signal, concurrency, glossary, selection, request, context, totals, quiet }) {
       const originals = new Map(),
         local = [];
-      const work = page.units.map((unit) => {
+      const work = units.map((unit) => {
         const bound = DeepRead.ParallelTerms.constrain(unit, glossary);
         if (!bound && !selection) return unit;
         if (bound?.ready) {
@@ -1573,7 +1580,7 @@
       if (local.length) await this.checkpoint(page, local, signal);
       if (signal.aborted || !work.some((u) => !u.translation)) return;
       if (!DeepRead.LLM.isConfigured()) {
-        if (page.units.every((u) => u.translation)) {
+        if (units.every((u) => u.translation)) {
           this.termWarning = true;
           return;
         }
@@ -1588,7 +1595,12 @@
         concurrency,
         request,
         onStage: (ev) => {
-          if (ev.step === "code-skip") {
+          if (ev.step === "done") {
+            totals.translated += ev.translated;
+            totals.kept += ev.codeSkipped + ev.retained;
+          } else if (quiet) {
+            // The main pass already reports its batches.
+          } else if (ev.step === "code-skip") {
             this.emitStage(page, "code-skip", tr(`识别代码块 ${ev.count} 处，原样保留`, `Kept ${ev.count} code block(s) verbatim`));
           } else if (ev.step === "batch") {
             this.emitStage(page, "batch", tr(`批次 ${ev.index}/${ev.total}（${ev.units} 段 · ${modelName}）`, `Batch ${ev.index}/${ev.total} (${ev.units} units · ${modelName})`));
@@ -1596,11 +1608,6 @@
             this.emitStage(page, "repair", tr(`校验修复 ${ev.count} 段…`, `Repairing ${ev.count} unit(s)…`));
           } else if (ev.step === "retain") {
             this.emitStage(page, "retain", tr(`代码/注释 ${ev.count} 处静默保留原文`, `Retained ${ev.count} code/comment unit(s)`));
-          } else if (ev.step === "done") {
-            const sec = ((Date.now() - pageStartedAt) / 1000).toFixed(1);
-            const parts = [tr(`新译 ${ev.translated}`, `new ${ev.translated}`), tr(`缓存 ${cachedUnits}`, `cached ${cachedUnits}`)];
-            if (ev.codeSkipped || ev.retained) parts.push(tr(`代码保留 ${ev.codeSkipped + ev.retained}`, `code kept ${ev.codeSkipped + ev.retained}`));
-            this.emitStage(page, "done", tr(`完成（${parts.join(" · ")} · ${sec}s）`, `Done (${parts.join(" · ")} · ${sec}s)`));
           }
         },
         onProgress: (changed) => {

@@ -82,8 +82,19 @@
 			</hbox>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-concurrency" control="deepread-pref-llm-concurrency"/>
-				<html:input id="deepread-pref-llm-concurrency" type="number" min="1" max="64" step="1" size="6"/>
+				<menulist id="deepread-pref-llm-concurrency" native="true">
+					<menupopup>
+						<menuitem data-l10n-id="deepread-pref-llm-concurrency-1" value="1"/>
+						<menuitem label="2" value="2"/>
+						<menuitem label="4" value="4"/>
+						<menuitem data-l10n-id="deepread-pref-llm-concurrency-8" value="8"/>
+						<menuitem data-l10n-id="deepread-pref-llm-concurrency-16" value="16"/>
+						<menuitem data-l10n-id="deepread-pref-llm-concurrency-32" value="32"/>
+						<menuitem data-l10n-id="deepread-pref-llm-concurrency-64" value="64"/>
+					</menupopup>
+				</menulist>
 			</hbox>
+			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-llm-concurrency-hint"/>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-extraheaders" control="deepread-pref-llm-extraheaders"/>
 				<html:input id="deepread-pref-llm-extraheaders" type="text" class="deepread-pref-input" placeholder="{&quot;X-Title&quot;: &quot;hand-fleet-read&quot;}"/>

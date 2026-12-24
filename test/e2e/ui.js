@@ -54,6 +54,19 @@ E2E.run = async function () {
     baseURLPref: Zotero.Prefs.get("deepread.llm.baseURL"),
     providerVisible: [...root.querySelectorAll("[id*='mineru'], [id*='selfhost']")].filter((e) => !e.hidden).map((e) => e.id).slice(0, 8),
   });
+  const concurrency = doc.getElementById("deepread-pref-llm-concurrency");
+  const offered = () => [...concurrency.querySelectorAll("menuitem")].map((item) => item.getAttribute("value")).join();
+  if (concurrency.value !== "8" || offered() !== "1,2,4,8,16,32,64") throw Error("Wrong concurrency menu: " + concurrency.value + " of " + offered());
+  concurrency.value = "16";
+  concurrency.dispatchEvent(new win.Event("command", { bubbles: true }));
+  if (DR.prefs.llmConfig().concurrency !== 16) throw Error("Concurrency choice not applied");
+  // A number typed in an older version, or synced from another computer, stays selectable.
+  const profiles = JSON.parse(DR.prefs.get("llm.profiles"));
+  profiles.find((p) => p.id === DR.prefs.get("llm.activeProfile")).concurrency = 12;
+  DR.prefs.set("llm.concurrency", 12);
+  DR.prefs.set("llm.profiles", JSON.stringify(profiles));
+  await waitFor(() => concurrency.value === "12" && offered() === "1,2,4,8,12,16,32,64" && concurrency.label === "12", 5000, "saved concurrency in the menu");
+  step("concurrency", { label: concurrency.label });
   await shot(win, "prefs-top");
   const prompt = doc.getElementById("deepread-pref-prompt-text");
   root.querySelector('[data-value="academic"]').click();

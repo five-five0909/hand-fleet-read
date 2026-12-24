@@ -1903,10 +1903,15 @@
     const matches = new Map([...copies.values()].map(group => [group[0],group]));
     const batches = [];
     let batch = [], cost = 0;
-    for (const u of pending) {
-      const length = (u.modelText || u.styled || u.source).length +
-        (u.tokens || []).reduce((n, t) => n + t.source.length + t.display.length + 24, 0);
-      if (batch.length && (batch.length >= (limits?.units || 6) || cost + length > (limits?.chars || 3600))) {
+    const lengths = pending.map((u) => (u.modelText || u.styled || u.source).length +
+      (u.tokens || []).reduce((n, t) => n + t.source.length + t.display.length + 24, 0));
+    // The slowest request decides when the page is ready, so spread the text over the requests that
+    // may run together. Below 1200 characters the repeated instructions outweigh the gain.
+    const maxChars = Math.min(limits?.chars || 3600,
+      Math.max(1200, Math.ceil(lengths.reduce((n, length) => n + length, 0) / concurrency)));
+    for (const [i, u] of pending.entries()) {
+      const length = lengths[i];
+      if (batch.length && (batch.length >= (limits?.units || 6) || cost + length > maxChars)) {
         batches.push(batch);
         batch = [];
         cost = 0;
@@ -2305,6 +2310,7 @@
       messages: [{ role: "user", content: JSON.stringify({ left_source: rL.text, right_source: rR.text, combined_sentence: joinedAliased }) }],
       responseFormat: { type: "json_object" },
       temperature: 0.1,
+      reasoningEffort: "low",
       signal
     });
     if (signal?.aborted) { const e = new Error("Aborted"); e.name = "AbortError"; throw e; }

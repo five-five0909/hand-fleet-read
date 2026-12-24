@@ -2,7 +2,7 @@
 
 Zotero 7–11 的 PDF 双栏对照阅读插件。在原生阅读器中保留原文、页码、目录、缩放与标注，按需生成工整的译文并保存在本机，专注于安静、流畅、不被 AI 喧宾夺主的人工精读体验。
 
-> 当前版本 **1.0.4**。新配置默认使用 PaddleOCR-VL，需在 [百度飞桨 AI Studio（PaddleOCR）](https://aistudio.baidu.com/paddleocr/task) 注册并获取自己的 Token；翻译还需要单独配置兼容 OpenAI 接口的大模型。解析和翻译可能产生费用。
+> 当前版本 **1.0.5**。新配置默认使用 PaddleOCR-VL，需在 [百度飞桨 AI Studio（PaddleOCR）](https://aistudio.baidu.com/paddleocr/task) 注册并获取自己的 Token；翻译还需要单独配置兼容 OpenAI 接口的大模型。解析和翻译可能产生费用。
 
 ## 设计理念
 
@@ -37,12 +37,12 @@ AI 擅长把一篇三十页的论文压缩成三百字结论，但真正让理�
 
 ## 安装和升级
 
-1. 准备 **Zotero 7–11**，前往 [GitHub Releases](https://github.com/five-five0909/hand-fleet-read/releases/latest) 下载 `hand-fleet-read-1.0.4.xpi`。也可以在源码根目录运行 `npm install` 和 `npm run build`（需要 Node.js、npm 和系统 zip），生成 `build/hand-fleet-read-1.0.4.xpi`。
+1. 准备 **Zotero 7–11**，前往 [GitHub Releases](https://github.com/five-five0909/hand-fleet-read/releases/latest) 下载 `hand-fleet-read-1.0.5.xpi`。也可以在源码根目录运行 `npm install` 和 `npm run build`（需要 Node.js、npm 和系统 zip），生成 `build/hand-fleet-read-1.0.5.xpi`。
 2. 在 Zotero 中打开「工具 → 插件」，点击右上角齿轮「从文件安装附加组件」，选中 XPI。
 3. 打开「设置 → hand-fleet-read」完成解析器与翻译模型配置。已有安装保留既有插件 ID、偏好键和数据库名，覆盖安装后原有配置、术语表和译文缓存全部保留。
 
 > [!IMPORTANT]
-> 本次版本统一整合为 **`v1.0.0`**。如果你此前安装的是 `1.18.x`，由于 Zotero 插件管理器按版本号大小比对（`1.0.0 < 1.18.7`），检查更新不会自动提示降级，请**手动覆盖安装这一次 `hand-fleet-read-1.0.4.xpi`**；安装完成后，后续 `1.0.x` / `1.x.x` 新版即可直接在「工具 → 插件 → ⚙ → 检查更新」或自动更新中热升级（需可访问 `raw.githubusercontent.com` 与 `github.com`）。
+> 本次版本统一整合为 **`v1.0.0`**。如果你此前安装的是 `1.18.x`，由于 Zotero 插件管理器按版本号大小比对（`1.0.0 < 1.18.7`），检查更新不会自动提示降级，请**手动覆盖安装这一次 `hand-fleet-read-1.0.5.xpi`**；安装完成后，后续 `1.0.x` / `1.x.x` 新版即可直接在「工具 → 插件 → ⚙ → 检查更新」或自动更新中热升级（需可访问 `raw.githubusercontent.com` 与 `github.com`）。
 
 ## 首次配置
 
@@ -52,8 +52,10 @@ AI 擅长把一篇三十页的论文压缩成三百字结论，但真正让理�
 
 模型支持多选，点击任意已启用模型即可设为默认，点右侧 `×` 移除；阅读器工具栏实时同步并可随时切换模型与思考强度（翻译进行中不可切换）。每个模型可单独配置：
 
-- **上下文**：决定每次翻译请求带多少原文（8K 档减半，128K 及以上加大批次）。
-- **思考强度**：按 OpenAI 的 `reasoning_effort` 发送；接口拒绝所选级别时自动省略并在「测试连接」中提示。
+- **上下文**：决定每次翻译请求最多带多少原文（8K 档减半，128K 及以上放宽）。并发有余量时，会自动把一页拆成更小的请求同时翻译。
+- **思考强度**：按 OpenAI 的 `reasoning_effort` 发送；接口拒绝所选级别时自动省略并在「测试连接」中提示。选「自动」时，GPT-5/6、o 系列和 DeepSeek V4 及以后的模型按「低」翻译。
+
+**想翻得更快**：先把思考强度设为「关闭」或「低」（影响最大），再按服务商允许的上限，在「并发数」里选 16、32 或 64（默认 8；报 HTTP 429 就调小）；阅读时可开启「跟随翻译」和「静默预译下一页」，翻页时译文多半已经备好。
 
 「添加」创建空白配置；「复制」复制当前接口、模型、密钥和参数。切换预设且接口地址变化时需重新填写密钥和额外请求头。本地兼容接口可不填 Key；测试连接会发送一次小型请求。
 

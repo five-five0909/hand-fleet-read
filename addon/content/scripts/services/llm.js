@@ -10,6 +10,9 @@ DeepRead.LLM = (function () {
   const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
   // OpenAI reasoning families, with or without a gateway prefix such as "vendor/gpt-6-luna".
   const REASONING_MODEL = /(?:^|\/)(?:gpt-[56](?:[-.]|$)|o[134](?:[-.]|$))/i;
+  // DeepSeek V4 and later think at "high" unless told otherwise. The older deepseek-chat does not
+  // think, and naming a level would switch that on, so it is left out.
+  const THINKS_BY_DEFAULT = /(?:^|\/)deepseek-(?:flash|pro|v[4-9])(?:[-.:]|$)/i;
   const unsupportedSubmission = new Set();
 
   function cfgOf(config) {
@@ -252,7 +255,7 @@ DeepRead.LLM = (function () {
     }
     // A level chosen for this model wins; "auto" keeps each task's own default.
     if (EFFORTS.includes(config.reasoningEffort)) body.reasoning_effort = config.reasoningEffort;
-    else if (reasoningEffort && REASONING_MODEL.test(config.model)) body.reasoning_effort = reasoningEffort;
+    else if (reasoningEffort && (REASONING_MODEL.test(config.model) || THINKS_BY_DEFAULT.test(config.model))) body.reasoning_effort = reasoningEffort;
     return body;
   }
 
