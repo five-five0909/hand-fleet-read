@@ -429,7 +429,13 @@ prompts, dialogs). States and their exits are listed at the top of `batchQueue.j
   written after each page (`Store.markPages`). Comparing parsed blocks with saved passages on demand is as fast (500 papers
   in 0.27 s either way) but wrong: the built-in parser stores no layout, and blocks are not passages. Without the
   slot (older versions, other computers) a paper is "to verify"; running it once fills it in without model calls.
+- **The tab** a run reads from is pinned (`pin(reader)`): `Zotero_Tabs.unload` passes over it (Zotero keeps 3 or 5 PDF tabs
+  and unloads the rest on every tab change; `timeUnselected` cannot protect a tab, the selected one has none and upsets the
+  sort) and its docShell stays active (PDF.js draws one step per animation frame, which Gecko makes rarer and rarer in the
+  background: 46 pages of a 227 page book after 82 s and almost at a standstill, against 91 pages after 87 s). If the tab goes
+  anyway (`isGone`), pages already read are finished, then the paper is opened again. Promises from a closed PDF window
+  never settle; `Session._gone` rejects instead.
 - **Errors** are put into words only in `util.describeError` (`hold` = every paper would fail) and `util.errorDetail`
   (redacted original).
-- Tests: `test/taskQueue.test.mjs`; `test/e2e/taskQueue.js` with `node test/build-task-pdfs.mjs DIR` (`DEEPREAD_E2E_DIR`) and
+- Tests: `test/taskQueue.test.mjs`; `test/e2e/taskQueue.js` and `test/e2e/tabUnload.js` with `node test/build-task-pdfs.mjs DIR` (`DEEPREAD_E2E_DIR`) and
   `node test/fake-faults.mjs --port N` (`E2E_LLM_URL=http://127.0.0.1:N/v1`).

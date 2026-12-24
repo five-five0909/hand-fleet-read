@@ -65,7 +65,8 @@
       log.pages.push(page);
       if (!log.error || (log.error.incomplete && !error.incomplete)) log.error = error;
       if (error.incomplete) return;
-      const everywhere = error.settingsChanged || DeepRead.util.describeError(error).hold;
+      const cause = DeepRead.util.describeError(error);
+      const everywhere = error.settingsChanged || cause.hold || cause.kind === "closed";
       if (everywhere || ++inARow >= 3) log.stop ||= { page, error, everywhere };
     };
     return log;
@@ -1397,9 +1398,10 @@
           DeepRead.log("Figure text unavailable; retaining original artwork", String(error));
         }
       });
+      // Artwork is drawn in the PDF's own window and would be waited for forever once that is closed.
       const [text] = await Promise.allSettled([
         this.translatePageText(page, signal, concurrency, glossary, selection, request, partials),
-        artwork
+        artwork && Promise.race([artwork, this.session._gone])
       ]);
       if (signal.aborted) return;
       if (text.status === "rejected" && !text.reason?.incomplete) throw text.reason;
@@ -2679,8 +2681,9 @@
      * split-view UI or stealing tab focus. Reuses the exact same parser, term
      * extraction, cross-page bridge stitching, backup and SQLite cache pipeline.
      */
-    async runBackgroundBook({ restart = false, redone = new Set(), signal: externalSignal, gate = null, onProgress, onStatus, onPhase, onPage } = {}) {
+    async runBackgroundBook({ restart = false, redone = new Set(), since = 0, signal: externalSignal, gate = null, onProgress, onStatus, onPhase, onPage } = {}) {
       // `redone`: pages an interrupted retranslation has finished already. They are not paid for twice.
+      // `since`: when that retranslation was asked for. Backups made after it hold the text from before.
       const fresh = restart && !redone.size;
       if (this.book || this.exportJob) {
         throw Object.assign(new Error(tr("该文献正在翻译或导出中。", "This paper is already translating or exporting.")), { noRetry: true });
@@ -2831,7 +2834,7 @@
                   await DeepRead.Store.markPages(this.session.key, fingerprint, language, suffix, count, { [index]: false });
                   const reset = await DeepRead.Store.restartComparisonTranslations(
                     this.session.key, fingerprint, language, [index], suffix, doBackup,
-                    { clearTerms: false, layout: DeepRead.RangeParser.layoutKey() }
+                    { clearTerms: false, layout: DeepRead.RangeParser.layoutKey(), since }
                   );
                   if (reset.backedUp?.length) backedUp.set(index, reset.generation);
                   saved = reset;

@@ -144,6 +144,8 @@ DeepRead.util = {
       tr("请先在 Zotero 里双击打开它，确认已经下载，再重试。", "Open it in Zotero first so that it is downloaded, then retry."));
     if (error?.kind === "open") return make("open", tr("打开 PDF 超时。", "Opening the PDF timed out."),
       tr("文件可能很大或已损坏。请先手动打开确认能正常显示，再重试。", "The file may be very large or damaged. Check that it opens by itself, then retry."));
+    if (error?.kind === "closed" || /dead object/i.test(msg)) return make("closed", tr("翻译用的 PDF 标签页被关闭了。", "The PDF tab used for the translation was closed."),
+      tr("重试会接着翻，已译好的页不会重来。", "A retry continues; finished pages are kept."));
     if (error?.kind === "stalled") return make("stalled", tr("长时间没有任何进展，已自动结束这一篇。", "Nothing happened for a long time, so this paper was ended."),
       tr("已译好的页都保存了，重试会接着翻。", "Finished pages are saved; a retry continues from there."));
     if (error?.setup) return make("setup", msg, "", settings);
@@ -175,7 +177,8 @@ DeepRead.util = {
     if (/NetworkError|Failed to fetch/i.test(msg)) return make("network", tr("网络连接失败。", "Network error."), tr("请检查网络或代理。", "Check your network or proxy."));
     if (/password/i.test(error?.name || "") || /PasswordException/i.test(msg)) return make("password", tr("这个 PDF 有密码保护，无法翻译。", "This PDF is password protected."), tr("请先去掉密码再试。", "Remove the password first."));
     // Text in Chinese was written for the user; anything else stays readable but short.
-    return make("other", msg.replace(/\s+/g, " ").slice(0, 200) || tr("未知错误", "Unknown error"));
+    const text = msg.replace(/\s+/g, " ").trim().slice(0, 200) || tr("未知错误", "Unknown error");
+    return make("other", /[。.!！?？…]$/.test(text) ? text : text + tr("。", "."));
   },
 
   formatError(error) {

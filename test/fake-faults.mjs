@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Fake chat endpoint that fails on request and counts what reaches it.
-//   GET /__set?mode=ok|401|402|429|500|400|hang|reset|partial&delay=MS   GET /__count
+//   GET /__set?mode=ok|faithful|401|402|429|500|400|hang|reset|partial&delay=MS   GET /__count
 import http from "node:http";
 const port = Number(process.argv[process.argv.indexOf("--port") + 1]) || 18866;
 let mode = "ok", delay = 0, count = 0;
+// Keeps numbers, protected parts and emphasis, as the checks on real papers demand.
+const faithful = (text) => text.split(/(⟦D+\d+⟧)/u).map((part, i) => (i % 2 ? part : part.replace(/[\p{Script=Latin}][\p{Script=Latin}\p{M}'’-]*/gu, "译文").replace(/译文 (?=译文)/gu, "译文"))).join("");
 const zh = (text) => (text.match(/⟦D+\d+⟧/gu) || []).join("") + "本文提出的方法在保持最终精度的同时减少了每一轮训练的通信开销".repeat(Math.max(1, Math.ceil(text.length / 60))) + "。";
 http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
@@ -23,7 +25,7 @@ http.createServer((req, res) => {
     let rows = [];
     try { rows = JSON.parse(content.slice(at)); } catch {}
     const list = rows.filter((r) => r && typeof r.source_text === "string");
-    const out = list.length ? { translations: (now === "partial" ? list.slice(1) : list).map((r) => ({ id: r.id, translation: zh(r.source_text) })) } : { terms: [] };
+    const out = list.length ? { translations: (now === "partial" ? list.slice(1) : list).map((r) => ({ id: r.id, translation: now === "faithful" ? faithful(r.source_text) : zh(r.source_text) })) } : { terms: [] };
     json(200, { choices: [{ message: { role: "assistant", content: JSON.stringify(out) } }] });
   });
 }).listen(port, "127.0.0.1");

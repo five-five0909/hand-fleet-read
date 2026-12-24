@@ -19,4 +19,5 @@ async function make(name, topic, pages, picture = true) {
 }
 fs.mkdirSync(dir, { recursive: true });
 for (const [i, topic] of topics.entries()) await make(`paper${i + 1}.pdf`, topic, 4);
+await make("long.pdf", "model personalization", 30, false);
 if (big) await make("big.pdf", "very long documents", big, false);

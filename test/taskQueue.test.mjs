@@ -233,4 +233,19 @@ for (const [error, kind] of [[http(402), "balance"], [http(429, '{"error":{"code
   await until(() => e.Q.getStatus().mode === "done", "done");
   assert.match(e.shown[0][2], /找不到这个 PDF/);
 }
+{ // The PDF tab disappears halfway: the paper is opened again. If that never helps, it ends with an explanation.
+  let runs = 0;
+  const gone = () => Object.assign(new Error("The PDF tab was closed"), { kind: "closed", noRetry: true });
+  const e = env({ book: async (id, { gate }) => { const r = gate.begin(); gate.end(r); if (++runs < 4) throw gone(); return DONE; } });
+  e.Q.enqueue([paper(1)]);
+  await until(() => e.state(1) === "done", "done");
+  assert.equal(runs, 4);
+  assert.equal(e.opened.length, 4);
+  runs = 0;
+  const never = env({ book: async () => { runs++; throw gone(); } });
+  never.Q.enqueue([paper(1), paper(2)]);
+  await until(() => never.Q.getStatus().mode === "done", "done");
+  assert.equal(runs, 6, "three goes per paper");
+  assert.match(never.shown[0][2], /标签页被关闭/);
+}
 console.log("PASS taskQueue");

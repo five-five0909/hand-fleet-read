@@ -22,6 +22,8 @@
     if (error.exhausted) return false;
     // Setup problems such as a missing token or model: repeating the same call cannot help.
     if (error.noRetry) return false;
+    // The window that was read from no longer exists; only a new one helps.
+    if (/dead object/i.test(String(error.message))) return false;
     if ([401, 402, 403, 404].includes(Number(error.status))) return false;
     // Some providers report an empty balance or an unknown model as 400 or 429.
     return !(/^LLM /.test(String(error.message)) && DeepRead.util?.describeError?.(error).hold);

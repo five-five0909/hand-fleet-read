@@ -188,9 +188,88 @@
 
   function findOpenReader(attachmentID) {
     for (const reader of Zotero.Reader?._readers || []) {
-      if (reader.itemID === attachmentID && reader.type === "pdf") return reader;
+      if (reader.itemID === attachmentID && reader.type === "pdf" && !tabLost(reader)) return reader;
     }
     return null;
+  }
+
+  // ---- The tab a running translation reads from ---------------------------
+  const tabOf = (reader) => { try { return reader._window?.Zotero_Tabs?._tabs?.find((tab) => tab.id === reader.tabID) || null; } catch { return null; } };
+
+  /** The tab was closed, or unloaded by Zotero. A reader in its own window has none. */
+  function tabLost(reader) {
+    try {
+      if (!reader.tabID || !reader._window?.Zotero_Tabs?._tabs) return false;
+      const tab = tabOf(reader);
+      return !tab || /-unloaded$/.test(tab.type);
+    } catch { return true; }
+  }
+  /** Nothing can be read from this reader any more. */
+  function isGone(reader) {
+    try {
+      const content = reader._iframeWindow;
+      return tabLost(reader) || !content || !!content.closed || (typeof Components !== "undefined" && !!Components.utils.isDeadWrapper?.(content));
+    } catch { return true; }
+  }
+
+  const pinned = new Map(); // reader -> how many need it
+  let pinTimer = 0;
+
+  /**
+   * Zotero keeps only the 3 or 5 PDF tabs that were used last and unloads the others whenever a tab is
+   * selected. It must pass over a tab that a translation reads from. (Making the tab look recently used
+   * is not enough: the selected tab has no time, which upsets Zotero's sorting.)
+   */
+  const guarded = new Map(); // Zotero_Tabs -> { guard, original }
+  const isPinned = (id) => [...pinned.keys()].some((reader) => reader.tabID === id);
+  function guardTabs(tabs) {
+    if (typeof tabs?.unload !== "function" || guarded.has(tabs)) return;
+    const original = tabs.unload;
+    const guard = function (id, ...rest) { return isPinned(id) ? undefined : original.call(this, id, ...rest); };
+    tabs.unload = guard;
+    guarded.set(tabs, { guard, original });
+  }
+  function unguardTabs() {
+    for (const [tabs, { guard, original }] of guarded) {
+      // Someone else may have wrapped it since; then the guard stays below and lets everything through.
+      try { if (tabs.unload === guard) tabs.unload = original; } catch {}
+    }
+    guarded.clear();
+  }
+
+  /**
+   * PDF.js draws a page in steps, one per animation frame, and Gecko makes the frames of a tab in the
+   * background rarer and rarer: reading the text in figures took longer with every page until it
+   * seemed to hang. Zotero wakes a tab in the same way while it reads aloud, and puts it back to
+   * sleep whenever a tab is selected, so this is repeated.
+   */
+  function stayAwake(reader, awake) {
+    try {
+      const frame = reader._iframe, on = awake || reader._window.Zotero_Tabs.selectedID === reader.tabID;
+      if (frame && reader.tabID && frame.docShellIsActive !== on) frame.docShellIsActive = on;
+    } catch {}
+  }
+  function pinAll() {
+    clearTimeout(pinTimer);
+    pinTimer = 0;
+    for (const reader of pinned.keys()) stayAwake(reader, true);
+    if (pinned.size) pinTimer = setTimeout(pinAll, 1000);
+  }
+  /** Keeps the tab of `reader` loaded and awake. Returns the way to let go. */
+  function pin(reader) {
+    pinned.set(reader, (pinned.get(reader) || 0) + 1);
+    try { guardTabs(reader._window?.Zotero_Tabs); } catch {}
+    pinAll();
+    let needed = true;
+    return () => {
+      if (!needed) return;
+      needed = false;
+      const left = pinned.get(reader) - 1;
+      if (left) return pinned.set(reader, left);
+      pinned.delete(reader);
+      stayAwake(reader, false);
+      if (!pinned.size) unguardTabs();
+    };
   }
 
   async function waitForReaderReady(reader, signal = null) {
@@ -198,6 +277,7 @@
     await limited(reader._initPromise, { signal, ms: TIMES.open });
     for (const start = Date.now(); !(app()?.pdfDocument?.numPages > 0);) {
       if (signal?.aborted) throw abortError();
+      if (tabLost(reader)) throw Object.assign(new Error("The PDF tab was closed"), { kind: "closed", noRetry: true });
       if (Date.now() - start > TIMES.open) throw openTimeout();
       await new Promise((r) => setTimeout(r, 120));
     }
@@ -207,27 +287,32 @@
   async function acquireBackgroundReader(attachment, win, signal = null) {
     const existing = findOpenReader(attachment.id);
     if (existing) {
-      await waitForReaderReady(existing, signal);
-      return { reader: existing, temporary: false, prevTabID: null };
+      const unpin = pin(existing);
+      try { await waitForReaderReady(existing, signal); } catch (error) { unpin(); throw error; }
+      return { reader: existing, temporary: false, prevTabID: null, unpin };
     }
     const tabs = win?.Zotero_Tabs;
     const prevTabID = tabs?.selectedID || null;
+    // An unloaded tab of the user's is loaded again in place; it is not ours to close.
+    const theirs = !!tabs?._tabs?.some((tab) => tab.data?.itemID === attachment.id);
     // Ensure focus stays strictly on the library tab even on Zotero builds
     // that ignore the background flag.
     const keepFocus = () => { if (prevTabID && tabs?.selectedID !== prevTabID) try { tabs.select(prevTabID); } catch {} };
     const opening = Promise.resolve(Zotero.Reader.open(attachment.id, null, { openInWindow: false, background: true }));
-    let reader = null;
+    let reader = null, unpin = null;
     try {
       reader = await limited(opening, { signal, ms: TIMES.open });
+      unpin = pin(reader);
       keepFocus();
       await waitForReaderReady(reader, signal);
     } catch (error) {
       // Nobody waits for this tab any more, whenever it appears.
-      opening.then((late) => closeTemporaryReader(late, win), () => {});
+      unpin?.();
+      if (!theirs) opening.then((late) => closeTemporaryReader(late, win), () => {});
       throw error;
     }
     keepFocus();
-    return { reader, temporary: true, prevTabID };
+    return { reader, temporary: !theirs, prevTabID, unpin };
   }
 
   function closeTemporaryReader(reader, win) {
@@ -236,7 +321,7 @@
       const tabs = win?.Zotero_Tabs;
       const tabID = reader.tabID;
       // The user is reading this paper by now: the tab is theirs.
-      if ((tabID && tabs?.selectedID === tabID) || DeepRead.Session?.forReader?.(reader)?.comparison?.root) return;
+      if ((tabID && tabs?.selectedID === tabID) || (!isGone(reader) && DeepRead.Session?.forReader?.(reader)?.comparison?.root)) return;
       if (tabID && tabs?.close) tabs.close(tabID);
       else if (typeof reader.close === "function") reader.close();
       else if (typeof Zotero.Reader?.close === "function") Zotero.Reader.close(reader);
@@ -329,7 +414,7 @@
   function makeTask(fields) {
     return {
       id: crypto.randomUUID(), key: "", title: "", item: null, restart: false, exportDual: false, source: "background", range: "",
-      state: "queued", phase: "", status: "", note: "", idle: false, pageDone: 0, pageTotal: 0, redone: [], failedPages: [], failure: null,
+      state: "queued", phase: "", status: "", note: "", idle: false, pageDone: 0, pageTotal: 0, redone: [], restartAt: 0, failedPages: [], failure: null,
       addedAt: Date.now(), startedAt: 0, finishedAt: 0, activity: 0, gate: null, stop: null, ...fields
     };
   }
@@ -373,7 +458,7 @@
   }
 
   // ---- Remembering the list ----------------------------------------------
-  const FIELDS = ["id", "key", "title", "restart", "exportDual", "source", "range", "state", "note", "idle", "pageDone", "pageTotal", "redone", "failedPages", "failure", "addedAt", "startedAt", "finishedAt"];
+  const FIELDS = ["id", "key", "title", "restart", "exportDual", "source", "range", "state", "note", "idle", "pageDone", "pageTotal", "redone", "restartAt", "failedPages", "failure", "addedAt", "startedAt", "finishedAt"];
   const filePath = () => (typeof PathUtils !== "undefined" && Zotero.DataDirectory?.dir ? PathUtils.join(Zotero.DataDirectory.dir, "deepread", "tasks.json") : "");
 
   function scheduleSave() {
@@ -425,7 +510,11 @@
     clearTimeout(tickTimer);
     if (!tasks.some((task) => task.state === "running")) return;
     tickTimer = setTimeout(tick, TIMES.tick);
-    if (current && !queue.paused && !current.task.gate.active) {
+    const idle = !!current && !current.task.gate.active;
+    // The tab is gone. Pages already read are finished first and a parser still at work is let
+    // finish too: both are paid for. Then the paper is opened again.
+    if (idle && current.reader && current.task.phase !== "parse" && isGone(current.reader)) current.round?.abort();
+    if (idle && !queue.paused) {
       const { task } = current;
       if (Date.now() - task.activity > (task.phase === "parse" ? TIMES.parse : TIMES.stall)) {
         current.stalled = true;
@@ -435,32 +524,38 @@
     changed();
   }
 
+  /** One go at a paper with one tab. Sets `current.lost` when that tab disappeared underneath. */
   async function translate(task, controller) {
-    const { signal } = controller, target = activeWindow(win);
+    const round = new AbortController(), { signal } = round, target = activeWindow(win), run = current;
+    const forward = () => round.abort();
+    controller.signal.addEventListener("abort", forward, { once: true });
+    if (controller.signal.aborted) round.abort();
+    Object.assign(run, { round, reader: null, lost: false });
     const item = await limited(itemOf(task), { signal, ms: TIMES.init });
     const file = item && (typeof item.getFilePathAsync === "function" ? await limited(item.getFilePathAsync(), { signal, ms: TIMES.init }) : true);
     if (!file) throw Object.assign(new Error("PDF file not found"), { kind: "file", noRetry: true });
     let handle = null, work = null;
-    const release = (it) => { if (it?.temporary) closeTemporaryReader(it.reader, target); };
+    const release = (it) => { it?.unpin?.(); if (it?.temporary) closeTemporaryReader(it.reader, target); };
     try {
       // Opening or parsing the paper is retried automatically (3 tries in total). Pages retry themselves
       // inside runBackgroundBook and are not retried again here. An error that reaches this level happened
       // before the page loop reset or translated anything, so repeating `restart` is safe, and pages that
       // are already translated are read from the cache instead of being paid for twice.
       return await DeepRead.Retry.run(async (attempt) => {
-        if (attempt > 1 && handle?.temporary) { release(handle); handle = null; }
+        if (attempt > 1 && (handle?.temporary || (handle && isGone(handle.reader)))) { release(handle); handle = null; }
         task.phase = "open";
         task.status = tr("正在打开 PDF（后台）…", "Opening the PDF in the background…");
         touch(task);
         changed();
         handle ||= await acquireBackgroundReader(item, target, signal);
+        run.reader = handle.reader;
         const session = DeepRead.Session.forReader(handle.reader);
         if (!session) throw new Error(tr("无法初始化阅读器会话", "Could not initialize reader session"));
         await limited(session.init(), { signal, ms: TIMES.init });
         session.comparison ||= new DeepRead.ParallelReader(session);
         const live = () => current?.controller === controller;
         work = session.comparison.runBackgroundBook({
-          restart: task.restart, redone: new Set(task.redone), signal, gate: task.gate,
+          restart: task.restart, redone: new Set(task.redone), since: task.restartAt, signal, gate: task.gate,
           onPhase: (phase) => { task.phase = phase; touch(task); },
           onPage: (index) => {
             if (!live() || !task.restart || task.redone.includes(index)) return;
@@ -493,6 +588,9 @@
     } finally {
       // A stopped run answers at once, but its tab closes only after it has put its pages back in order.
       const opened = handle;
+      run.lost = !!opened && isGone(opened.reader);
+      run.reader = run.round = null;
+      controller.signal.removeEventListener("abort", forward);
       if (signal.aborted && work) {
         const rest = limited(work.catch(() => {}), { ms: TIMES.unwind }).catch(() => {}).then(() => { release(opened); unwinding.delete(task.key); });
         unwinding.set(task.key, rest);
@@ -519,9 +617,22 @@
       await unwinding.get(task.key);
       let result;
       // The user changed the model or prompt halfway: go on with the new settings, finished pages stay.
-      for (let round = 1; ; round++) {
-        try { result = await translate(task, controller); break; }
-        catch (error) { if (!error?.settingsChanged || controller.signal.aborted || round >= 5) throw error; }
+      // The tab is gone, closed by hand or by Zotero: open the paper again and go on.
+      for (let round = 1, idle = 0; ; round++) {
+        const before = task.gate.sent;
+        let problem = null;
+        try { result = await translate(task, controller); } catch (error) { problem = error; }
+        if (controller.signal.aborted) throw problem || abortError();
+        const lost = (current.lost || problem?.kind === "closed") && result?.status !== "done";
+        if (!problem && !lost) break;
+        if (!lost && !(problem?.settingsChanged && round < 5)) throw problem;
+        idle = task.gate.sent > before ? 0 : idle + 1;
+        if (lost && idle >= 3) throw Object.assign(new Error("The PDF tab was closed"), { kind: "closed" });
+        result = null;
+        task.status = lost ? tr("PDF 标签页被关闭，正在重新打开并接着翻…", "The PDF tab was closed; opening it again…") : tr("设置已更改，正在用新设置接着翻…", "Settings changed; going on with the new ones…");
+        touch(task);
+        changed();
+        await limited(unwinding.get(task.key), { signal: controller.signal });
       }
       if (result.status === "aborted") throw abortError();
       if (result.status === "partial") {
@@ -644,7 +755,7 @@
       const busy = activeFor(entry.key);
       const waiting = busy.find((task) => task.state === "queued" || task.state === "interrupted");
       if (waiting && restart && !waiting.restart) {
-        Object.assign(waiting, { restart: true, redone: [], state: "queued" });
+        Object.assign(waiting, { restart: true, redone: [], restartAt: Date.now(), state: "queued" });
         upgraded.push(waiting);
         continue;
       }
@@ -652,7 +763,7 @@
       if (waiting?.state === "interrupted") { waiting.state = "queued"; added.push(waiting); continue; }
       if (busy.length && !(restart && !busy.some((task) => task.restart))) { known.push(busy[0]); continue; }
       for (const old of tasks.filter((task) => task.key === entry.key && !ACTIVE.has(task.state))) tasks.splice(tasks.indexOf(old), 1);
-      const task = makeTask({ key: entry.key, item: entry.item || null, title: entry.title, restart: !!restart, exportDual: !!exportDual,
+      const task = makeTask({ key: entry.key, item: entry.item || null, title: entry.title, restart: !!restart, restartAt: restart ? Date.now() : 0, exportDual: !!exportDual,
         pageDone: restart ? 0 : entry.translatedPages || 0, pageTotal: entry.totalPages || 0 });
       tasks.push(task);
       added.push(task);
@@ -752,11 +863,12 @@
     const key = itemKey(session.item);
     for (const old of tasks.filter((t) => t.key === key && !ACTIVE.has(t.state))) tasks.splice(tasks.indexOf(old), 1);
     const task = makeTask({
-      key, item: session.item, title: displayTitle(session.item), source: "reader", range, restart, state: "running", phase: "translate",
+      key, item: session.item, title: displayTitle(session.item), source: "reader", range, restart, restartAt: restart ? Date.now() : 0, state: "running", phase: "translate",
       status: tr("正在阅读器中翻译", "Translating in the reader"), pageTotal: total, startedAt: Date.now(), activity: Date.now(), stop: halt
     });
     task.gate = makeGate(task, false);
     tasks.push(task);
+    const unpin = session.reader ? pin(session.reader) : null;
     changed({ save: true });
     tick();
     return {
@@ -769,6 +881,7 @@
         changed({ save: restart });
       },
       finish({ state, error = null, failedPages = [], idle = false }) {
+        unpin?.();
         const failure = error ? failureOf(error, { page: failedPages.join(", ") }) : null;
         finish(task, state, { failure, failedPages: [...failedPages].sort((a, b) => a - b), idle, note: idle ? tr("之前已全部译完，没有调用模型", "Already translated; the model was not called") : "" });
         task.gate = null;
@@ -835,6 +948,7 @@
         if (!wasOpen) comparison.close(false);
       }
     } finally {
+      handle.unpin?.();
       if (handle.temporary) closeTemporaryReader(handle.reader, win);
     }
   }

@@ -17,12 +17,14 @@
    * Chrome-side facade over the reader's pdf.js objects. Arguments are cloned into the content
    * compartment and page data is copied out as plain JSON (much faster to iterate than x-rays).
    */
-  function createPdfAdapter(view, pageDataCache = null) {
+  function createPdfAdapter(view, pageDataCache = null, gone = new Promise(() => {})) {
     const win = view._iframeWindow;
     const app = waived(win).PDFViewerApplication;
     const clone = (value) => Components.utils.cloneInto(value, win);
     const copyOut = (value) => JSON.parse(win.JSON.stringify(value));
     const doc = app.pdfDocument;
+    // A promise from a window that no longer exists never settles.
+    const live = (promise) => Promise.race([promise, gone]);
     const fp = Array.from(doc?.fingerprints || []).join("/");
     // pageIndex → { viewport: { viewBox, originalViewBox, width, height } }; filled by prepareGeometry().
     const geometry = [];
@@ -32,7 +34,7 @@
       async prepareGeometry() {
         for (let i = 0; i < doc.numPages; i++) {
           if (geometry[i]) continue;
-          const page = waived(await doc.getPage(i + 1));
+          const page = waived(await live(doc.getPage(i + 1)));
           const view = Array.from(page.view);
           const viewport = { viewBox: view, originalViewBox: view, width: view[2] - view[0], height: view[3] - view[1] };
           geometry[i] = viewport;
@@ -53,7 +55,7 @@
             pageDataCache.set(cacheKey, hit);
             return hit;
           }
-          const pending = Promise.resolve(doc.getPageData(clone({ pageIndex: idx }))).then(copyOut);
+          const pending = live(doc.getPageData(clone({ pageIndex: idx }))).then(copyOut);
           if (cacheKey) {
             if (pageDataCache.size >= MAX_PAGE_DATA_CACHE) {
               const oldest = pageDataCache.keys().next().value;
@@ -67,7 +69,7 @@
           return pending;
         },
         async getPage(pageNumber) {
-          const page = waived(await doc.getPage(pageNumber));
+          const page = waived(await live(doc.getPage(pageNumber)));
           return {
             view: Array.from(page.view),
             rotate: page.rotate,
@@ -159,6 +161,8 @@
       this.userState = {};
       this._listeners = new Set();
       this._pageDataCache = new Map();
+      this._gone = new Promise((_, reject) => { this._leave = () => reject(Object.assign(new Error("The PDF tab was closed"), { kind: "closed", noRetry: true })); });
+      this._gone.catch(() => {});
       this.overlay = new DeepRead.Overlay(this);
     }
 
@@ -244,6 +248,7 @@
 
     destroy() {
       this.destroyed = true;
+      this._leave();
       this.comparison?.close(false);
       this.overlay.detach();
       DeepRead.UI?.uninstall(this.reader._iframeWindow?.document);
@@ -257,7 +262,7 @@
       const doc = win && waived(win)?.PDFViewerApplication?.pdfDocument;
       if (this._pdfAdapter && this._pdfAdapterDoc === doc) return this._pdfAdapter;
       this._pdfAdapterDoc = doc;
-      this._pdfAdapter = createPdfAdapter(this.view, this._pageDataCache);
+      this._pdfAdapter = createPdfAdapter(this.view, this._pageDataCache, this._gone);
       return this._pdfAdapter;
     }
 

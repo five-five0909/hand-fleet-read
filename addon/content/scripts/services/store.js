@@ -925,7 +925,7 @@ DeepRead.Store = {
     return this.comparisonData(key, fingerprint, slot, { shared: false });
   },
 
-  async restartComparisonTranslations(key, fingerprint, language, indices, suffix = "", backup = false, { clearTerms = true, layout = "" } = {}) {
+  async restartComparisonTranslations(key, fingerprint, language, indices, suffix = "", backup = false, { clearTerms = true, layout = "", since = 0 } = {}) {
     // `layout`: the parser this page is being redone with. It stays with the page when settings change later.
     const state = { generation: crypto.randomUUID(), resetAt: Date.now(), ...(layout ? { layout } : {}), translations: [] };
     const backedUp = [];
@@ -934,7 +934,10 @@ DeepRead.Store = {
         const slot = `page:${index}:${language}${suffix}`;
         if (backup) {
           const old = await this.comparisonData(key, fingerprint, slot);
-          if ((old?.translations ?? old ?? []).length) {
+          // This run was interrupted on this very page. Its backup is the text from before; the half
+          // finished page must not replace it.
+          if (since && Number(old?.resetAt) >= since && (await this.hasComparisonBackup(key, fingerprint, slot))) backedUp.push(index);
+          else if ((old?.translations ?? old ?? []).length) {
             await this.saveComparisonData(key, fingerprint, "backup:" + slot, old);
             backedUp.push(index);
           }
