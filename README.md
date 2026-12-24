@@ -2,7 +2,7 @@
 
 Zotero 7–11 的 PDF 双栏对照阅读插件。在原生阅读器中保留原文、页码、目录、缩放与标注，按需生成工整的译文并保存在本机，专注于安静、流畅、不被 AI 喧宾夺主的人工精读体验。
 
-> 当前版本 **1.0.6**。新配置默认使用 PaddleOCR-VL，需在 [百度飞桨 AI Studio（PaddleOCR）](https://aistudio.baidu.com/paddleocr/task) 注册并获取自己的 Token；翻译还需要单独配置兼容 OpenAI 接口的大模型。解析和翻译可能产生费用。
+> 当前版本 **1.0.7**。新配置默认使用 PaddleOCR-VL，需在 [百度飞桨 AI Studio（PaddleOCR）](https://aistudio.baidu.com/paddleocr/task) 注册并获取自己的 Token；翻译还需要单独配置兼容 OpenAI 接口的大模型。解析和翻译可能产生费用。
 
 ## 设计理念
 
@@ -37,12 +37,12 @@ AI 擅长把一篇三十页的论文压缩成三百字结论，但真正让理�
 
 ## 安装和升级
 
-1. 准备 **Zotero 7–11**，前往 [GitHub Releases](https://github.com/five-five0909/hand-fleet-read/releases/latest) 下载 `hand-fleet-read-1.0.6.xpi`。也可以在源码根目录运行 `npm install` 和 `npm run build`（需要 Node.js、npm 和系统 zip），生成 `build/hand-fleet-read-1.0.6.xpi`。
+1. 准备 **Zotero 7–11**，前往 [GitHub Releases](https://github.com/five-five0909/hand-fleet-read/releases/latest) 下载 `hand-fleet-read-1.0.7.xpi`。也可以在源码根目录运行 `npm install` 和 `npm run build`（需要 Node.js、npm 和系统 zip），生成 `build/hand-fleet-read-1.0.7.xpi`。
 2. 在 Zotero 中打开「工具 → 插件」，点击右上角齿轮「从文件安装附加组件」，选中 XPI。
 3. 打开「设置 → hand-fleet-read」完成解析器与翻译模型配置。已有安装保留既有插件 ID、偏好键和数据库名，覆盖安装后原有配置、术语表和译文缓存全部保留。
 
 > [!IMPORTANT]
-> 本次版本统一整合为 **`v1.0.0`**。如果你此前安装的是 `1.18.x`，由于 Zotero 插件管理器按版本号大小比对（`1.0.0 < 1.18.7`），检查更新不会自动提示降级，请**手动覆盖安装这一次 `hand-fleet-read-1.0.6.xpi`**；安装完成后，后续 `1.0.x` / `1.x.x` 新版即可直接在「工具 → 插件 → ⚙ → 检查更新」或自动更新中热升级（需可访问 `raw.githubusercontent.com` 与 `github.com`）。
+> 本次版本统一整合为 **`v1.0.0`**。如果你此前安装的是 `1.18.x`，由于 Zotero 插件管理器按版本号大小比对（`1.0.0 < 1.18.7`），检查更新不会自动提示降级，请**手动覆盖安装这一次 `hand-fleet-read-1.0.7.xpi`**；安装完成后，后续 `1.0.x` / `1.x.x` 新版即可直接在「工具 → 插件 → ⚙ → 检查更新」或自动更新中热升级（需可访问 `raw.githubusercontent.com` 与 `github.com`）。
 
 ## 首次配置
 
