@@ -57,6 +57,7 @@
     "reader/session.js",
     "reader/toolbar.js",
     "services/batchQueue.js",
+    "reader/taskUI.js",
     "reader/contextMenu.js",
     "panes/common.js",
   ];
@@ -89,6 +90,9 @@
       DeepRead.onMainWindowLoad(win);
     }
     DeepRead.AutoSync.start();
+    DeepRead.TaskUI.start();
+    const unfinished = await DeepRead.BatchQueue.restore().catch((e) => { DeepRead.log("Task list unavailable", String(e)); return 0; });
+    if (unfinished) DeepRead.TaskUI.askResume(unfinished);
   };
 
   DeepRead.onMainWindowLoad = function (win) {
@@ -104,7 +108,7 @@
 
   DeepRead.shutdown = async function () {
     DeepRead.log("shutting down");
-    DeepRead.BatchQueue?.shutdown();
+    await DeepRead.BatchQueue?.shutdown();
     DeepRead.ContextMenu?.unregister();
     DeepRead.Session.destroyAll();
     DeepRead.UI.closeAll();

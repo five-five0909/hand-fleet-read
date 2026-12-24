@@ -118,10 +118,9 @@ E2E.run = async function () {
       const ev = new win.Event("popupshowing", { bubbles: false });
       itemPopup.dispatchEvent(ev);
       await until(() => !itemMenu.hidden && !doc.getElementById("dr-ctx-open").hidden, 3000);
-      await sleep(150);
-      const trLabel = doc.getElementById("dr-ctx-translate").getAttribute("label") || "";
-      check("single-item context menu adapts label to existing cache",
-        trLabel.includes("继续翻译") || trLabel.includes("补译") || trLabel.includes("Resume") || trLabel.includes("missing pages"));
+      const label = () => doc.getElementById("dr-ctx-translate").getAttribute("label") || "";
+      await until(() => /已全部译完|already complete/.test(label()), 5000).catch(() => {});
+      check("single-item context menu says that the paper is complete", /已全部译完|already complete/.test(label()));
     } finally {
       win.ZoteroPane.getSelectedItems = origSelected;
     }

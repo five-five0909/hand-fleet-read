@@ -22,27 +22,6 @@
     return win?.ZoteroPane?.getSelectedCollection?.() || null;
   }
 
-  async function queueSingle(attachment, { restart = false, win = null } = {}) {
-    if (restart) {
-      const ok = Services.prompt.confirm(
-        win || null,
-        "hand-fleet-read",
-        tr(
-          "重新翻译此文献全文？原有译文会先自动备份，完成后静默更新缓存。",
-          "Retranslate this entire PDF in the background? Existing translations will be backed up first."
-        )
-      );
-      if (!ok) return;
-    }
-    const entry = await DeepRead.BatchQueue.inspectAttachment(attachment);
-    DeepRead.BatchQueue.enqueue([entry], {
-      restart,
-      exportDual: false,
-      sourceLabel: entry.title,
-      win
-    });
-  }
-
   async function runExportSingle(attachment, win) {
     try {
       await DeepRead.BatchQueue.exportItemDual(attachment, win);
@@ -104,6 +83,8 @@
       const expItem = createXulEl(doc, "menuitem", { id: "dr-ctx-export", label: tr("导出双语 PDF 到附件", "Attach bilingual PDF") });
       const batchItem = createXulEl(doc, "menuitem", { id: "dr-ctx-batch", label: tr("批量翻译所选文献…", "Batch translate selected…") });
       const syncItem = createXulEl(doc, "menuitem", { id: "dr-ctx-sync", label: tr("同步译文缓存（云端）", "Sync translation cache (cloud)") });
+      const tasksItem = createXulEl(doc, "menuitem", { id: "dr-ctx-tasks", label: tr("翻译任务列表…", "Translation tasks…") });
+      tasksItem.addEventListener("command", () => DeepRead.TaskUI.openWindow(win));
       const noPdfItem = createXulEl(doc, "menuitem", {
         id: "dr-ctx-nopdf",
         disabled: true,
@@ -118,11 +99,11 @@
       });
       trItem.addEventListener("command", async () => {
         const atts = await DeepRead.BatchQueue.resolveAttachments(selectedItems(win));
-        if (atts[0]) queueSingle(atts[0], { restart: false, win });
+        if (atts[0]) await DeepRead.BatchQueue.translateOne(atts[0], win);
       });
       reItem.addEventListener("command", async () => {
         const atts = await DeepRead.BatchQueue.resolveAttachments(selectedItems(win));
-        if (atts[0]) queueSingle(atts[0], { restart: true, win });
+        if (atts[0]) await DeepRead.BatchQueue.retranslateOne(atts[0], win);
       });
       expItem.addEventListener("command", async () => {
         const atts = await DeepRead.BatchQueue.resolveAttachments(selectedItems(win));
@@ -141,7 +122,7 @@
         if (atts.length) await syncSelected(atts, win);
       });
 
-      popup.append(openItem, trItem, reItem, sep, expItem, batchItem, syncItem, noPdfItem);
+      popup.append(openItem, trItem, reItem, sep, expItem, batchItem, syncItem, noPdfItem, tasksItem);
       menu.append(popup);
       itemMenu.append(menu);
 
@@ -170,12 +151,14 @@
           if (myToken !== token) return;
           openItem.hidden = trItem.hidden = reItem.hidden = sep.hidden = expItem.hidden = false;
           batchItem.hidden = true;
-          trItem.setAttribute("label", info.status === "partial"
+          trItem.setAttribute("label", info.status === "partial" && !info.checked && info.totalPages > 0 && info.translatedPages >= info.totalPages
+            ? tr(`检查并补译（后台 · 已有 ${info.translatedPages} 页）`, `Check and complete in background (${info.translatedPages} pages)`)
+            : info.status === "partial"
             ? (info.totalPages > 0
                 ? tr(`继续翻译（后台 · 已译 ${info.translatedPages}/${info.totalPages} 页）`, `Resume in background (${info.translatedPages}/${info.totalPages})`)
                 : tr(`继续翻译（后台 · 已译 ${info.translatedPages} 页）`, `Resume in background (${info.translatedPages} pages)`))
             : info.status === "done"
-              ? tr("翻译全文（后台 · 补译缺失页）", "Translate missing pages (background)")
+              ? tr("翻译全文（已全部译完）", "Translate PDF (already complete)")
               : tr("翻译全文（后台）", "Translate PDF (background)"));
           expItem.disabled = info.translatedPages === 0;
         } else if (atts.length >= 2) {
@@ -189,6 +172,14 @@
         itemMenu.removeEventListener("popupshowing", onShowing);
         menu.remove();
       });
+    }
+
+    const toolsMenu = doc.getElementById("menu_ToolsPopup");
+    if (toolsMenu) {
+      const node = createXulEl(doc, "menuitem", { id: "dr-tools-tasks", label: tr("hand-fleet-read 翻译任务", "hand-fleet-read translation tasks") });
+      node.addEventListener("command", () => DeepRead.TaskUI.openWindow(win));
+      toolsMenu.append(node);
+      xulCleanup.push(() => node.remove());
     }
 
     const colMenu = doc.getElementById("zotero-collectionmenu");
@@ -210,7 +201,9 @@
           win
         });
       });
-      popup.append(batchCol);
+      const tasksCol = createXulEl(doc, "menuitem", { id: "dr-ctx-col-tasks", label: tr("翻译任务列表…", "Translation tasks…") });
+      tasksCol.addEventListener("command", () => DeepRead.TaskUI.openWindow(win));
+      popup.append(batchCol, tasksCol);
       menu.append(popup);
       colMenu.append(menu);
       const onColShowing = (event) => {

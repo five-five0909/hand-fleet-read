@@ -1,0 +1,162 @@
+/* Translation tasks: window, progress card, prompts. License: AGPL-3.0-or-later */
+.dr-tasks, .dr-batch-card, .dr-task-pops, .dr-preflight-backdrop {
+  --t-bg: #ffffff; --t-soft: #f4f6fa; --t-text: #1f2937; --t-muted: #5b6779; --t-line: rgba(100, 116, 139, 0.22);
+  --t-accent: #2459a9; --t-on: #ffffff; --t-bad: #a12924; --t-bad-soft: rgba(180, 48, 42, 0.09); --t-good: #166534; --t-warn: #8b5710;
+}
+@media (prefers-color-scheme: dark) {
+  .dr-tasks, .dr-batch-card, .dr-task-pops, .dr-preflight-backdrop {
+    --t-bg: #1f242d; --t-soft: #29303b; --t-text: #e5e7eb; --t-muted: #a3adba; --t-line: rgba(255, 255, 255, 0.15);
+    --t-accent: #93c5fd; --t-on: #132238; --t-bad: #fca5a5; --t-bad-soft: rgba(248, 113, 113, 0.14); --t-good: #6ee7b7; --t-warn: #edc58e;
+  }
+}
+.dr-batch-card {
+  position: fixed; right: 16px; bottom: 16px; z-index: 2147483000;
+  width: min(350px, calc(100vw - 32px)); box-sizing: border-box;
+  border-radius: 10px; padding: 11px 13px;
+  background: var(--material-background, #ffffff);
+  color: var(--fill-primary, #1f2937);
+  border: 1px solid var(--fill-quinary, rgba(0, 0, 0, 0.14));
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+  font: 12.5px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.dr-batch-card.dr-collapsed { width: auto; padding: 7px 11px; cursor: pointer; }
+.dr-batch-head { display: flex; align-items: center; gap: 8px; }
+.dr-batch-badge {
+  flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 1px 6px;
+  border-radius: 999px; background: rgba(36, 89, 169, 0.12); color: #2459a9;
+}
+.dr-batch-badge.dr-paused { background: rgba(180, 118, 16, 0.14); color: #9a6209; }
+.dr-batch-badge.dr-error { background: rgba(180, 48, 42, 0.14); color: #a12924; }
+.dr-batch-badge.dr-done { background: rgba(22, 130, 74, 0.14); color: #166534; }
+.dr-batch-title {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 600; cursor: pointer; color: inherit; background: none; border: 0; padding: 0; text-align: left; font-size: 12.5px;
+}
+.dr-batch-title:hover { color: #2459a9; text-decoration: underline; }
+.dr-batch-icon-btn {
+  flex: 0 0 auto; background: none; border: 0; color: #64748b; cursor: pointer;
+  padding: 2px 5px; border-radius: 5px; font-size: 12px; line-height: 1;
+}
+.dr-batch-icon-btn:hover { background: rgba(100, 116, 139, 0.14); color: inherit; }
+.dr-batch-sub {
+  margin-top: 5px; font-size: 11.5px; color: #64748b;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dr-batch-bar {
+  margin-top: 7px; height: 4px; border-radius: 999px;
+  background: rgba(100, 116, 139, 0.18); overflow: hidden;
+}
+.dr-batch-bar > div { height: 100%; background: #2459a9; transition: width 180ms ease; }
+.dr-batch-actions {
+  margin-top: 9px; display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap;
+}
+.dr-batch-actions button, .dr-preflight-actions button, .dr-task-btn {
+  appearance: none; font: 12px/1.2 inherit; padding: 5px 10px; border-radius: 6px;
+  border: 1px solid rgba(100, 116, 139, 0.28); background: transparent; color: inherit; cursor: pointer;
+}
+.dr-batch-actions button:hover, .dr-preflight-actions button:hover, .dr-task-btn:hover { background: rgba(100, 116, 139, 0.1); }
+.dr-batch-actions button.dr-primary, .dr-preflight-actions button.dr-primary, .dr-task-btn.dr-primary {
+  background: var(--t-accent); border-color: var(--t-accent); color: var(--t-on); font-weight: 500;
+}
+.dr-batch-actions button.dr-primary:hover, .dr-preflight-actions button.dr-primary:hover, .dr-task-btn.dr-primary:hover { background: var(--t-accent); filter: brightness(0.94); }
+.dr-batch-failures {
+  margin-top: 7px; max-height: 92px; overflow: auto; font-size: 11.5px; color: #a12924;
+  border-top: 1px solid rgba(100, 116, 139, 0.18); padding-top: 6px;
+}
+.dr-batch-failures div { margin-bottom: 3px; word-break: break-word; }
+.dr-preflight-backdrop {
+  position: fixed; inset: 0; z-index: 2147483001;
+  background: rgba(15, 23, 42, 0.34);
+  display: flex; align-items: center; justify-content: center;
+}
+.dr-preflight-dialog {
+  width: min(440px, calc(100vw - 32px)); max-height: min(80vh, 560px);
+  display: flex; flex-direction: column; box-sizing: border-box;
+  padding: 16px 18px; border-radius: 12px;
+  background: var(--material-background, #ffffff);
+  color: var(--fill-primary, #1f2937);
+  border: 1px solid var(--fill-quinary, rgba(0, 0, 0, 0.14));
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.28);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.dr-preflight-dialog h2 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+.dr-preflight-meta { font-size: 12px; color: #64748b; margin-bottom: 10px; }
+.dr-preflight-summary {
+  padding: 8px 10px; border-radius: 8px; background: rgba(36, 89, 169, 0.08);
+  font-size: 12.5px; margin-bottom: 10px;
+}
+.dr-preflight-checks { display: grid; gap: 6px; margin-bottom: 10px; font-size: 12.5px; }
+.dr-preflight-checks label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.dr-preflight-list {
+  flex: 1 1 auto; min-height: 60px; max-height: 200px; overflow: auto;
+  border: 1px solid rgba(100, 116, 139, 0.2); border-radius: 8px; padding: 4px 0; margin-bottom: 12px;
+}
+.dr-preflight-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 4px 10px; font-size: 12px;
+}
+.dr-preflight-row + .dr-preflight-row { border-top: 1px solid rgba(100, 116, 139, 0.1); }
+.dr-preflight-row-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dr-preflight-row-state { flex: 0 0 auto; font-size: 11px; color: #64748b; white-space: nowrap; }
+.dr-preflight-row-state.dr-done { color: #166534; }
+.dr-preflight-row-state.dr-partial { color: #2459a9; }
+.dr-preflight-actions { display: flex; justify-content: flex-end; gap: 8px; }
+@media (prefers-color-scheme: dark) {
+  .dr-batch-card, .dr-preflight-dialog {
+    background: var(--material-background, #1f242d);
+    color: var(--fill-primary, #e5e7eb);
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+  .dr-batch-sub, .dr-preflight-meta, .dr-preflight-row-state { color: #9ca3af; }
+  .dr-batch-badge { background: rgba(96, 165, 250, 0.18); color: #93c5fd; }
+  .dr-batch-badge.dr-done { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }
+  .dr-batch-badge.dr-error { background: rgba(248, 113, 113, 0.18); color: #fca5a5; }
+  .dr-preflight-summary { background: rgba(96, 165, 250, 0.12); }
+}
+
+.dr-batch-actions button:focus-visible, .dr-preflight-actions button:focus-visible, .dr-task-btn:focus-visible { outline: 2px solid var(--t-accent); outline-offset: 1px; }
+.dr-batch-actions button:disabled, .dr-preflight-actions button:disabled, .dr-task-btn:disabled { opacity: 0.45; cursor: default; }
+.dr-batch-sub { white-space: normal; }
+.dr-preflight-dialog p { margin: 0 0 14px; }
+.dr-preflight-dialog.dr-ask { width: min(400px, calc(100vw - 32px)); }
+
+/* Prompts at the top of the window. They never block the queue or the page below. */
+.dr-task-pops {
+  position: fixed; top: 52px; left: 50%; transform: translateX(-50%); z-index: 2147483001;
+  width: min(460px, calc(100vw - 32px)); display: grid; gap: 10px; pointer-events: none;
+}
+.dr-task-pop {
+  pointer-events: auto; box-sizing: border-box; padding: 13px 15px; border-radius: 10px;
+  background: var(--t-bg); color: var(--t-text); border: 1px solid var(--t-line); border-left: 4px solid var(--t-accent);
+  box-shadow: 0 12px 34px rgba(15, 23, 42, 0.24);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.dr-task-pop.dr-bad { border-left-color: var(--t-bad); }
+.dr-task-pop h3 { margin: 0 0 4px; font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
+.dr-task-pop p { margin: 0 0 3px; overflow-wrap: anywhere; }
+.dr-task-pop p.dr-muted { color: var(--t-muted); font-size: 12px; }
+.dr-task-pop .dr-batch-actions { justify-content: flex-start; }
+
+/* The task window */
+.dr-tasks {
+  margin: 0; height: 100vh; box-sizing: border-box; display: flex; flex-direction: column;
+  background: var(--t-bg); color: var(--t-text);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.dr-tasks-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--t-line); }
+.dr-tasks-summary { flex: 1 1 200px; min-width: 0; color: var(--t-muted); }
+.dr-tasks-hold { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; padding: 9px 14px; background: var(--t-bad-soft); color: var(--t-bad); }
+.dr-tasks-hold span { flex: 1 1 auto; overflow-wrap: anywhere; }
+.dr-tasks-list { flex: 1 1 auto; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.dr-tasks-empty { margin: auto; padding: 40px 24px; text-align: center; color: var(--t-muted); max-width: 40ch; }
+.dr-task { padding: 10px 14px 11px; border-bottom: 1px solid var(--t-line); }
+.dr-task-head { display: flex; align-items: center; gap: 8px; }
+.dr-task-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.dr-task-pages { flex: 0 0 auto; color: var(--t-muted); font-variant-numeric: tabular-nums; }
+.dr-task-foot { margin-top: 5px; display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; }
+.dr-task-line { flex: 1 1 250px; min-width: 0; color: var(--t-muted); font-size: 12px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.dr-task-line.dr-bad { color: var(--t-bad); }
+.dr-task-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.dr-task-btn { padding: 4px 9px; }
+.dr-task .dr-batch-bar { margin-top: 6px; }
+.dr-tasks [hidden], .dr-batch-card [hidden], .dr-task-pops[hidden] { display: none !important; }

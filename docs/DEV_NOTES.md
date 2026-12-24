@@ -413,3 +413,23 @@ Three more entries in `DeepRead.Modules.LIST` (prefs `view.skim`, `view.lookup`,
   every deep read (flags reset by `run()` / `clearResults()`); `blocks()` is the shared prompt input.
 - Store: columns `questions`, `glossary` (migration loop in `Store.init`).
 - e2e: `test/e2e/v09.js` (`E2E_PARSER=builtin`, so the demo paper's references are parsed from the PDF).
+
+## Translation tasks
+
+`services/batchQueue.js` holds the list and runs it, `reader/taskUI.js` shows it (window `content/tasks.xhtml`, card,
+prompts, dialogs). States and their exits are listed at the top of `batchQueue.js`.
+
+- **Requests** of a task pass its `gate` (`translationTransport(limit, signal, gate)`): `wait()` holds them while the
+  queue is paused, `begin()/end()` count them for the "waiting for the model" line and the stall check.
+- **Pause between requests, not between pages.** Simulated with 4 pages side by side and 8 requests at a time: 0 more
+  requests after a pause and quiet after 7 s, against 34 more requests and 34 s when only the page loop waits.
+- **Time limits** (`TIMES`): opening took 0.6 s for both a 4 page and a 1500 page PDF, so 60 s is generous. The stall limit
+  (300 s) must stay above the 240 s limit of one request.
+- **Complete or not** comes from the slot `status:<language><suffix>` = `{ count, pages: { index: passages | false } }`,
+  written after each page (`Store.markPages`). Comparing parsed blocks with saved passages on demand is as fast (500 papers
+  in 0.27 s either way) but wrong: the built-in parser stores no layout, and blocks are not passages. Without the
+  slot (older versions, other computers) a paper is "to verify"; running it once fills it in without model calls.
+- **Errors** are put into words only in `util.describeError` (`hold` = every paper would fail) and `util.errorDetail`
+  (redacted original).
+- Tests: `test/taskQueue.test.mjs`; `test/e2e/taskQueue.js` with `node test/build-task-pdfs.mjs DIR` (`DEEPREAD_E2E_DIR`) and
+  `node test/fake-faults.mjs --port N` (`E2E_LLM_URL=http://127.0.0.1:N/v1`).

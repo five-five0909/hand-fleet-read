@@ -125,24 +125,73 @@ DeepRead.util = {
     Zotero.Utilities.Internal.copyTextToClipboard(String(text ?? ""));
   },
 
-  formatError(error) {
-    if (!error) return "Unknown error";
-    const msg = typeof error === "string" ? error : (error.message || String(error));
+  /**
+   * What went wrong, in the user's words.
+   *   kind    short name of the cause
+   *   reason  what happened, hint: what to do about it
+   *   action  "settings" when the fix is in the plugin's settings
+   *   hold    every other paper would fail the same way until the user changes something
+   */
+  describeError(error) {
     const tr = (zh, en) => (typeof DeepRead !== "undefined" && DeepRead.bilingual ? DeepRead.bilingual(zh, en) : zh);
-    const status = typeof error === "object" && Number.isFinite(Number(error.status)) ? Number(error.status)
-      : (/LLM HTTP (\d{3})/.exec(msg) ? Number(/LLM HTTP (\d{3})/.exec(msg)[1]) : 0);
-    if (status === 401) return tr("API Key 无效或已过期 (401)，请在设置中核对密钥。", "Invalid or expired API key (401). Check your key in settings.");
-    if (status === 402) return tr("账户余额不足或额度已用完 (402)，请检查服务商配额。", "Insufficient balance or quota (402). Check your provider account.");
-    if (status === 403) return tr("无权访问该接口或模型 (403)，请检查权限和模型名称。", "Access denied (403). Check permissions and model availability.");
-    if (status === 404) return tr("接口地址或模型不存在 (404)，请确认接口以 /v1 结尾且模型 ID 正确。", "Endpoint or model not found (404). Check Base URL and model ID.");
-    if (status === 429) return tr("请求过于频繁或触发限流 (429)，请稍后重试或在设置中调低并发数。", "Rate limited (429). Retry shortly or lower concurrency in settings.");
-    if (error?.name === "TimeoutError" || /request timeout/i.test(msg)) {
-      return tr("请求超时：模型响应过慢，可重试或调低思考强度/并发数。", "Request timed out. Retry or lower reasoning effort / concurrency.");
+    const msg = !error ? "" : typeof error === "string" ? error : String(error.message || error);
+    const code = Number(error?.status) || Number(/\bHTTP (\d{3})\b/.exec(msg)?.[1]) || 0;
+    const parser = /^(?:PaddleOCR|MinerU|Self-hosted parse|GROBID)/i.test(msg);
+    const body = `${msg} ${error?.body || ""}`;
+    const make = (kind, reason, hint = "", more = {}) => ({ kind, reason, hint, action: "", hold: false, status: code, ...more });
+    const settings = { action: "settings", hold: true };
+    if (error?.kind === "file") return make("file", tr("本地找不到这个 PDF 文件。", "The PDF file is not on this computer."),
+      tr("请先在 Zotero 里双击打开它，确认已经下载，再重试。", "Open it in Zotero first so that it is downloaded, then retry."));
+    if (error?.kind === "open") return make("open", tr("打开 PDF 超时。", "Opening the PDF timed out."),
+      tr("文件可能很大或已损坏。请先手动打开确认能正常显示，再重试。", "The file may be very large or damaged. Check that it opens by itself, then retry."));
+    if (error?.kind === "stalled") return make("stalled", tr("长时间没有任何进展，已自动结束这一篇。", "Nothing happened for a long time, so this paper was ended."),
+      tr("已译好的页都保存了，重试会接着翻。", "Finished pages are saved; a retry continues from there."));
+    if (error?.setup) return make("setup", msg, "", settings);
+    if (error?.incomplete) return make("incomplete", tr("模型的回复缺少部分段落。", "The model left out some passages."),
+      tr("重试只补翻缺的段落；反复出现时，换一个模型通常能解决。", "A retry only translates what is missing. If it keeps happening, try another model."));
+    if (!parser) {
+      if (code === 402 || ([400, 403, 429].includes(code) && /insufficient[ _-]?(?:user[ _-]?)?(?:quota|balance)|exceeded your current quota|余额不足|欠费|arrear/i.test(body)))
+        return make("balance", tr(`账户余额不足或额度已用完 (${code})。`, `Insufficient balance or quota (${code}).`), tr("请到服务商充值，或换一个服务配置。", "Top up with your provider, or switch to another profile."), settings);
+      if (code === 401) return make("key", tr("API Key 无效或已过期 (401)。", "Invalid or expired API key (401)."), tr("请在设置中核对密钥。", "Check your key in settings."), settings);
+      if (code === 404 || (code === 400 && /model[^"]{0,40}(?:not exist|not found|不存在)/i.test(body)))
+        return make("model", tr(`接口地址或模型不存在 (${code})。`, `Endpoint or model not found (${code}).`), tr("请确认接口以 /v1 结尾且模型 ID 正确。", "Check Base URL and model ID."), settings);
+      if (code === 403) return make("access", tr("无权访问该接口或模型 (403)。", "Access denied (403)."), tr("请检查权限和模型名称。", "Check permissions and model availability."), settings);
+      if (code === 429) return make("limit", tr("请求过于频繁，被服务商限流 (429)。", "Rate limited (429)."), tr("请稍后重试，或在设置中调低并发数。", "Retry shortly or lower concurrency in settings."), { action: "settings" });
+      if (code === 400 && /context[ _]?length|maximum context|too many tokens|上下文/i.test(body))
+        return make("context", tr("单次请求超出了模型的上下文长度 (400)。", "The request is longer than the model's context (400)."), tr("请在设置里把这个模型的「上下文」改小，或换模型。", "Lower this model's context setting, or use another model."), { action: "settings" });
+      if ((code === 400 || code === 422) && /content[ _-]?(?:filter|policy)|content exists risk|sensitive|敏感/i.test(body))
+        return make("blocked", tr("服务商的内容审核拦截了这段文字。", "The provider's content filter blocked this text."), tr("可以换一个模型或服务商重试。", "Try another model or provider."), { action: "settings" });
+      if (code >= 500) return make("server", tr(`模型服务暂时出错 (${code})。`, `The model service failed (${code}).`), tr("这是服务商一侧的问题，请稍后重试。", "This is on the provider's side. Retry later."));
+      if (error?.name === "TimeoutError" || /request timeout/i.test(msg))
+        return make("timeout", tr("请求超时：模型响应过慢。", "Request timed out: the model is too slow."), tr("可重试，或调低思考强度、换更快的模型。", "Retry, lower the reasoning effort, or use a faster model."), { action: "settings" });
+      if (/^LLM network error:/i.test(msg))
+        return make("network", tr("网络连接失败：无法访问接口地址。", "Network error: could not reach the API endpoint."), tr("请检查网络、代理或接口地址。", "Check network, proxy, or URL."));
+      if (code >= 400) return make("request", tr(`模型接口拒绝了请求 (${code})。`, `The model endpoint rejected the request (${code}).`), tr("请核对模型和接口设置，原始信息可用「复制详情」查看。", "Check the model settings. Use Copy details for the original message."), { action: "settings" });
+    } else {
+      if (code === 401 || code === 403) return make("parser-key", tr(`解析服务的 Token 无效或无权限 (${code})。`, `The parser token is invalid (${code}).`), tr("请在设置中核对解析服务的 Token。", "Check the parser token in settings."), settings);
+      if (code === 429) return make("parser-limit", tr("解析服务限流或当天额度已用完 (429)。", "The parser is rate limited or out of quota (429)."), tr("请稍后再试，或在设置里换一个解析服务。", "Retry later or choose another parser."), { action: "settings" });
+      if (code >= 500 || /network/i.test(msg)) return make("parser-server", tr("解析服务暂时不可用。", "The parsing service is unavailable."), tr("请稍后重试，或在设置里换一个解析服务。", "Retry later or choose another parser."), { action: "settings" });
     }
-    if (/^LLM network error:/i.test(msg)) {
-      return tr("网络连接失败：无法访问接口地址，请检查网络、代理或地址配置。", "Network error: could not reach the API endpoint. Check network, proxy, or URL.");
-    }
-    return msg;
+    if (/NetworkError|Failed to fetch/i.test(msg)) return make("network", tr("网络连接失败。", "Network error."), tr("请检查网络或代理。", "Check your network or proxy."));
+    if (/password/i.test(error?.name || "") || /PasswordException/i.test(msg)) return make("password", tr("这个 PDF 有密码保护，无法翻译。", "This PDF is password protected."), tr("请先去掉密码再试。", "Remove the password first."));
+    // Text in Chinese was written for the user; anything else stays readable but short.
+    return make("other", msg.replace(/\s+/g, " ").slice(0, 200) || tr("未知错误", "Unknown error"));
+  },
+
+  formatError(error) {
+    const { reason, hint } = this.describeError(error);
+    return hint ? reason + hint : reason;
+  },
+
+  /** The original message for a bug report, without keys, tokens or signed addresses. */
+  errorDetail(error, context = {}) {
+    let text = [error?.name, error?.message || error, error?.body].filter(Boolean).map(String).join("\n").slice(0, 3000);
+    const prefs = DeepRead.prefs;
+    const secrets = [prefs?.get?.("llm.apiKey"), prefs?.get?.("parser.paddleToken"), prefs?.get?.("parser.mineruToken"), prefs?.get?.("parser.selfHostToken"),
+      ...Object.values(prefs?.llmConfig?.().extraHeaders || {})];
+    for (const secret of secrets) if (String(secret || "").length >= 6) text = text.replaceAll(String(secret), "[redacted]");
+    text = text.replace(/\b(?:Bearer\s+|sk-)[\w.\-]{6,}/gi, "[redacted]").replace(/(https?:\/\/[^\s"'<>?]+)\?[^\s"'<>]*/g, "$1?[redacted]");
+    return [`hand-fleet-read ${DeepRead.version || ""}`, ...Object.entries(context).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`), text].join("\n");
   },
 
   /** Dismiss a modal <dialog> when clicking its blank backdrop outside the dialog box. */

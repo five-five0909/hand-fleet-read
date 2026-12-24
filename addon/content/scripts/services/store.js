@@ -268,8 +268,33 @@ DeepRead.Store = {
     return !!found;
   },
 
+  /**
+   * Remembers for each page whether every passage on it is translated: { index: number of passages }, or false.
+   * Rows alone cannot tell: one translated passage makes a row, and a page of pictures never has one.
+   */
+  async markPages(key, fingerprint, language, suffix, count, changes) {
+    if (!this.db || !fingerprint) return;
+    const slot = `status:${language}${suffix}`;
+    // Pages finish side by side; one write at a time keeps every change.
+    const write = async () => {
+      const saved = (await this.comparisonData(key, fingerprint, slot))?.pages || {};
+      const pages = { ...saved, ...changes };
+      await this.db.queryAsync(
+        "INSERT OR REPLACE INTO comparison_cache (attachment_key, fingerprint, slot, payload, updated_at) VALUES (?, ?, ?, ?, strftime('%s', 'now'))",
+        [key, fingerprint, slot, JSON.stringify({ count, pages })]
+      );
+    };
+    const turn = (this._marking || Promise.resolve()).then(write);
+    this._marking = turn.catch(() => {});
+    await turn;
+  },
+
+  /**
+   * `complete`: every page is known to be fully translated. `checked`: that was looked at page by page
+   * (papers translated by older versions were not).
+   */
   async comparisonProgress(key, language, suffix = "") {
-    if (!this.db || !key) return { fingerprint: "", translatedPages: 0, totalPages: 0, pageIndices: [] };
+    if (!this.db || !key) return { fingerprint: "", translatedPages: 0, totalPages: 0, pageIndices: [], checked: false, complete: false };
     const fp = String((await this.db.valueQueryAsync(
       "SELECT fingerprint FROM comparison_cache WHERE attachment_key=? AND fingerprint<>'' ORDER BY updated_at DESC LIMIT 1",
       [key]
@@ -299,6 +324,19 @@ DeepRead.Store = {
       const idx = Number(slot.slice(prefix.length, slot.length - ending.length));
       if (Number.isInteger(idx) && idx >= 0) pageSet.add(idx);
     }
+    const mark = fp ? await this.comparisonData(key, fp, `status:${language}${suffix}`) : null;
+    if (Number(mark?.count) > 0) {
+      const known = mark.pages || {}, pageIndices = [];
+      let checked = 0, complete = 0;
+      for (let index = 0; index < mark.count; index++) {
+        const units = known[index];
+        if (units !== undefined) checked++;
+        if (units === false || (units !== 0 && !pageSet.has(index))) continue;
+        pageIndices.push(index);
+        if (units !== undefined) complete++;
+      }
+      return { fingerprint: fp, translatedPages: pageIndices.length, totalPages: mark.count, pageIndices, checked: checked === mark.count, complete: complete === mark.count };
+    }
     let totalPages = 0;
     if (fp) {
       const parseRows = await this.db.queryAsync(
@@ -322,7 +360,7 @@ DeepRead.Store = {
       if (maxIdx >= 0) totalPages = maxIdx + 1;
     }
     const pageIndices = [...pageSet].sort((a, b) => a - b);
-    return { fingerprint: fp, translatedPages: pageIndices.length, totalPages, pageIndices };
+    return { fingerprint: fp, translatedPages: pageIndices.length, totalPages, pageIndices, checked: false, complete: false };
   },
 
   async saveComparisonData(key, fingerprint, slot, data) {
@@ -472,10 +510,10 @@ DeepRead.Store = {
   async deletePaperCache(attachmentKey, { keepParse = false } = {}) {
     if (!this.db || !attachmentKey) return { removedRows: 0 };
     const where = keepParse
-      ? "attachment_key=? AND (slot LIKE ? OR slot LIKE ? OR slot LIKE ?)"
+      ? "attachment_key=? AND (slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?)"
       : "attachment_key=?";
     const params = keepParse
-      ? [attachmentKey, "page:%", "backup:%", "terms:%"]
+      ? [attachmentKey, "page:%", "backup:%", "terms:%", "status:%"]
       : [attachmentKey];
     const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache WHERE ${where}`, params)) || 0;
     await this.db.queryAsync(`DELETE FROM comparison_cache WHERE ${where}`, params);
@@ -552,8 +590,8 @@ DeepRead.Store = {
 
   async clearCache({ keepParse = false } = {}) {
     if (!this.db) return { removedRows: 0 };
-    const where = keepParse ? "WHERE slot LIKE ? OR slot LIKE ? OR slot LIKE ?" : "";
-    const params = keepParse ? ["page:%", "backup:%", "terms:%"] : [];
+    const where = keepParse ? "WHERE slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?" : "";
+    const params = keepParse ? ["page:%", "backup:%", "terms:%", "status:%"] : [];
     const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache ${where}`, params)) || 0;
     await this.db.queryAsync(`DELETE FROM comparison_cache ${where}`, params);
     if (removedRows > 0) {
@@ -912,12 +950,19 @@ DeepRead.Store = {
     return state;
   },
 
-  async restoreComparisonBackup(key, fingerprint, slot, expectedGeneration) {
-    let restored = null;
+  /**
+   * With `expectedGeneration`: only if that run is still the page's latest and left it empty. `fill` also
+   * takes a half finished page, for runs nobody is watching: it keeps the new passages and puts the old
+   * text back for the others. In the reader those stay open, to be completed by the new model.
+   */
+  async restoreComparisonBackup(key, fingerprint, slot, expectedGeneration, { fill = false } = {}) {
+    let restored = null, fresh = [];
     await this.db.executeTransaction(async () => {
       if (expectedGeneration !== undefined) {
         const current = await this.comparisonData(key, fingerprint, slot, { shared: false });
-        if (!current || current.generation !== expectedGeneration || (current.translations ?? []).length) return;
+        if (!current || current.generation !== expectedGeneration) return;
+        fresh = current.translations ?? [];
+        if (fresh.length && !fill) return;
       }
       const backup = await this.comparisonData(key, fingerprint, "backup:" + slot, { shared: false });
       if (!backup) return;
@@ -925,6 +970,13 @@ DeepRead.Store = {
       // It is the user's current choice, so it is newer than whatever the abandoned run left elsewhere.
       restored = {generation:crypto.randomUUID(), ...(backup.layout ? {layout:backup.layout} : {}),
         translations:(backup.translations ?? backup).map(row => ({...row, at:Date.now()}))};
+      if (fresh.length) {
+        // The backup stays, because it is now the only complete old version.
+        const done = new Set(fresh.map(row => row.identity));
+        restored.translations = [...fresh, ...restored.translations.filter(row => !done.has(row.identity))];
+        await this.saveComparisonData(key, fingerprint, slot, restored);
+        return;
+      }
       await this.saveComparisonData(key, fingerprint, slot, restored);
       await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=? AND slot=?", [key, "backup:" + slot]);
     });

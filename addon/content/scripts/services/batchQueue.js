@@ -1,138 +1,49 @@
 /*
- * Silent background translation queue, pre-flight confirmation dialog,
- * and collapsible bottom-right floating progress card for Zotero main window.
+ * The list of translation tasks: what runs in the background, what waits, how it ended.
+ * One paper at a time. reader/taskUI.js shows it.
+ *
+ *   state        meaning                           leaves through
+ *   queued       waits for its turn                its turn, stop
+ *   running      being translated                  end, stop, a cause that hits every paper (back to queued)
+ *   interrupted  Zotero was closed before the end  resume, stop
+ *   done         every page is translated          retranslate, remove
+ *   partial      some pages are missing            retry, remove
+ *   failed       nothing new was translated        retry, remove
+ *   stopped      ended by the user                 resume, remove
+ *
+ * Pausing belongs to the queue, not to a paper: no request leaves until it is resumed; replies
+ * already paid for are still saved. Every wait ends by itself (TIMES) and at once on stop.
  *
  * License: AGPL-3.0-or-later
  */
-/* global DeepRead, Zotero, Services, PathUtils, IOUtils */
+/* global DeepRead, Zotero, PathUtils, IOUtils, crypto, setTimeout, clearTimeout, AbortController */
 
 (function () {
-  const HTML_NS = "http://www.w3.org/1999/xhtml";
   const tr = (zh, en) => DeepRead.bilingual(zh, en);
+  const TIMES = {
+    open: 60e3,         // opening a PDF; see docs/DEV_NOTES.md for the measurements
+    init: 30e3,         // reading what is saved for it
+    stall: 300e3,       // no reply, no page, nothing: longer than the 240 s one request may take
+    parse: 31 * 60e3,   // the parsing services end themselves after 30 minutes
+    unwind: 10e3,       // cleaning up after a stop, before the same paper may start again
+    tick: 1e3
+  };
+  const KEEP_FINISHED = 100;
+  const ACTIVE = new Set(["queued", "running", "interrupted"]);
 
-  const STYLE = `
-.dr-batch-card {
-  position: fixed; right: 16px; bottom: 16px; z-index: 2147483000;
-  width: min(350px, calc(100vw - 32px)); box-sizing: border-box;
-  border-radius: 10px; padding: 11px 13px;
-  background: var(--material-background, #ffffff);
-  color: var(--fill-primary, #1f2937);
-  border: 1px solid var(--fill-quinary, rgba(0, 0, 0, 0.14));
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
-  font: 12.5px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-}
-.dr-batch-card.dr-collapsed { width: auto; padding: 7px 11px; cursor: pointer; }
-.dr-batch-head { display: flex; align-items: center; gap: 8px; }
-.dr-batch-badge {
-  flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 1px 6px;
-  border-radius: 999px; background: rgba(36, 89, 169, 0.12); color: #2459a9;
-}
-.dr-batch-badge.dr-paused { background: rgba(180, 118, 16, 0.14); color: #9a6209; }
-.dr-batch-badge.dr-error { background: rgba(180, 48, 42, 0.14); color: #a12924; }
-.dr-batch-badge.dr-done { background: rgba(22, 130, 74, 0.14); color: #166534; }
-.dr-batch-title {
-  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-weight: 600; cursor: pointer; color: inherit; background: none; border: 0; padding: 0; text-align: left; font-size: 12.5px;
-}
-.dr-batch-title:hover { color: #2459a9; text-decoration: underline; }
-.dr-batch-icon-btn {
-  flex: 0 0 auto; background: none; border: 0; color: #64748b; cursor: pointer;
-  padding: 2px 5px; border-radius: 5px; font-size: 12px; line-height: 1;
-}
-.dr-batch-icon-btn:hover { background: rgba(100, 116, 139, 0.14); color: inherit; }
-.dr-batch-sub {
-  margin-top: 5px; font-size: 11.5px; color: #64748b;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.dr-batch-bar {
-  margin-top: 7px; height: 4px; border-radius: 999px;
-  background: rgba(100, 116, 139, 0.18); overflow: hidden;
-}
-.dr-batch-bar > div { height: 100%; background: #2459a9; transition: width 180ms ease; }
-.dr-batch-actions {
-  margin-top: 9px; display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap;
-}
-.dr-batch-actions button, .dr-preflight-actions button {
-  appearance: none; font: 12px/1.2 inherit; padding: 5px 10px; border-radius: 6px;
-  border: 1px solid rgba(100, 116, 139, 0.28); background: transparent; color: inherit; cursor: pointer;
-}
-.dr-batch-actions button:hover, .dr-preflight-actions button:hover { background: rgba(100, 116, 139, 0.1); }
-.dr-batch-actions button.dr-primary, .dr-preflight-actions button.dr-primary {
-  background: #2459a9; border-color: #2459a9; color: #fff; font-weight: 500;
-}
-.dr-batch-actions button.dr-primary:hover, .dr-preflight-actions button.dr-primary:hover { background: #1d4a8e; }
-.dr-batch-failures {
-  margin-top: 7px; max-height: 92px; overflow: auto; font-size: 11.5px; color: #a12924;
-  border-top: 1px solid rgba(100, 116, 139, 0.18); padding-top: 6px;
-}
-.dr-batch-failures div { margin-bottom: 3px; word-break: break-word; }
-.dr-preflight-backdrop {
-  position: fixed; inset: 0; z-index: 2147483001;
-  background: rgba(15, 23, 42, 0.34);
-  display: flex; align-items: center; justify-content: center;
-}
-.dr-preflight-dialog {
-  width: min(440px, calc(100vw - 32px)); max-height: min(80vh, 560px);
-  display: flex; flex-direction: column; box-sizing: border-box;
-  padding: 16px 18px; border-radius: 12px;
-  background: var(--material-background, #ffffff);
-  color: var(--fill-primary, #1f2937);
-  border: 1px solid var(--fill-quinary, rgba(0, 0, 0, 0.14));
-  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.28);
-  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-}
-.dr-preflight-dialog h2 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
-.dr-preflight-meta { font-size: 12px; color: #64748b; margin-bottom: 10px; }
-.dr-preflight-summary {
-  padding: 8px 10px; border-radius: 8px; background: rgba(36, 89, 169, 0.08);
-  font-size: 12.5px; margin-bottom: 10px;
-}
-.dr-preflight-checks { display: grid; gap: 6px; margin-bottom: 10px; font-size: 12.5px; }
-.dr-preflight-checks label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
-.dr-preflight-list {
-  flex: 1 1 auto; min-height: 60px; max-height: 200px; overflow: auto;
-  border: 1px solid rgba(100, 116, 139, 0.2); border-radius: 8px; padding: 4px 0; margin-bottom: 12px;
-}
-.dr-preflight-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 4px 10px; font-size: 12px;
-}
-.dr-preflight-row + .dr-preflight-row { border-top: 1px solid rgba(100, 116, 139, 0.1); }
-.dr-preflight-row-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dr-preflight-row-state { flex: 0 0 auto; font-size: 11px; color: #64748b; white-space: nowrap; }
-.dr-preflight-row-state.dr-done { color: #166534; }
-.dr-preflight-row-state.dr-partial { color: #2459a9; }
-.dr-preflight-actions { display: flex; justify-content: flex-end; gap: 8px; }
-@media (prefers-color-scheme: dark) {
-  .dr-batch-card, .dr-preflight-dialog {
-    background: var(--material-background, #1f242d);
-    color: var(--fill-primary, #e5e7eb);
-    border-color: rgba(255, 255, 255, 0.14);
-  }
-  .dr-batch-sub, .dr-preflight-meta, .dr-preflight-row-state { color: #9ca3af; }
-  .dr-batch-badge { background: rgba(96, 165, 250, 0.18); color: #93c5fd; }
-  .dr-batch-badge.dr-done { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }
-  .dr-batch-badge.dr-error { background: rgba(248, 113, 113, 0.18); color: #fca5a5; }
-  .dr-preflight-summary { background: rgba(96, 165, 250, 0.12); }
-}
-`;
+  const abortError = () => Object.assign(new Error("Aborted"), { name: "AbortError" });
+  const openTimeout = () => Object.assign(new Error("Timed out opening the PDF"), { kind: "open" });
 
-  function el(doc, tag, props = {}, ...children) {
-    const node = doc.createElementNS(HTML_NS, tag);
-    for (const [k, v] of Object.entries(props)) {
-      if (v === undefined || v === null || v === false) continue;
-      if (k === "class") node.className = v;
-      else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
-      else node.setAttribute(k, v === true ? "" : String(v));
-    }
-    node.append(...children.flat().filter((c) => c !== null && c !== undefined));
-    return node;
-  }
-
-  function ensureStyle(doc) {
-    if (!doc || doc.getElementById("deepread-batch-css")) return;
-    const style = el(doc, "style", { id: "deepread-batch-css" }, STYLE);
-    (doc.head || doc.documentElement).append(style);
+  /** `promise`, but no longer than `ms` and not past an abort. */
+  function limited(promise, { signal = null, ms = 0, error = openTimeout } = {}) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(abortError());
+      const end = (settle, value) => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); settle(value); };
+      const onAbort = () => end(reject, abortError());
+      const timer = ms > 0 ? setTimeout(() => end(reject, error()), ms) : 0;
+      signal?.addEventListener("abort", onAbort, { once: true });
+      Promise.resolve(promise).then((value) => end(resolve, value), (reason) => end(reject, reason));
+    });
   }
 
   function itemKey(item) {
@@ -245,11 +156,12 @@
   }
 
   function statusLabel(entry) {
+    const { translatedPages: n, totalPages: total } = entry;
     if (entry.status === "done") return tr("已译完", "Done");
     if (entry.status === "partial") {
-      return entry.totalPages > 0
-        ? tr(`部分 ${entry.translatedPages}/${entry.totalPages}`, `Partial ${entry.translatedPages}/${entry.totalPages}`)
-        : tr(`已译 ${entry.translatedPages} 页`, `${entry.translatedPages} pages`);
+      // Papers from older versions have no record of every page yet; running them once fills it in for free.
+      if (entry.checked === false && total > 0 && n >= total) return tr(`${n} 页，待核对`, `${n} pages, to verify`);
+      return total > 0 ? tr(`部分 ${n}/${total}`, `Partial ${n}/${total}`) : tr(`已译 ${n} 页`, `${n} pages`);
     }
     return tr("未译", "New");
   }
@@ -268,8 +180,10 @@
     return `${parserName} · ${model}`;
   }
 
+  /** The window to show things in; the one a task was started from may be closed by now. */
   function activeWindow(preferred = null) {
-    return preferred || (typeof Zotero !== "undefined" ? Zotero.getMainWindow() : null);
+    try { if (preferred && !preferred.closed && preferred.document) return preferred; } catch {}
+    return typeof Zotero !== "undefined" ? Zotero.getMainWindow() : null;
   }
 
   function findOpenReader(attachmentID) {
@@ -279,44 +193,40 @@
     return null;
   }
 
-  async function waitForReaderReady(reader, timeoutMs = 25000) {
-    const start = Date.now();
-    if (reader._initPromise) {
-      await Promise.race([
-        reader._initPromise,
-        new Promise((_, reject) => setTimeout(() => reject(new Error(tr("打开 PDF 超时", "Timed out opening PDF"))), timeoutMs))
-      ]);
-    }
-    while (Date.now() - start < timeoutMs) {
-      const win = reader._iframeWindow;
-      const app = (win?.wrappedJSObject || win)?.PDFViewerApplication;
-      if (app?.pdfDocument?.numPages > 0) return reader;
+  async function waitForReaderReady(reader, signal = null) {
+    const app = () => (reader._iframeWindow?.wrappedJSObject || reader._iframeWindow)?.PDFViewerApplication;
+    await limited(reader._initPromise, { signal, ms: TIMES.open });
+    for (const start = Date.now(); !(app()?.pdfDocument?.numPages > 0);) {
+      if (signal?.aborted) throw abortError();
+      if (Date.now() - start > TIMES.open) throw openTimeout();
       await new Promise((r) => setTimeout(r, 120));
     }
-    throw new Error(tr("PDF 尚未加载完成", "PDF did not finish loading"));
+    return reader;
   }
 
-  async function acquireBackgroundReader(attachment, win) {
+  async function acquireBackgroundReader(attachment, win, signal = null) {
     const existing = findOpenReader(attachment.id);
     if (existing) {
-      await waitForReaderReady(existing);
+      await waitForReaderReady(existing, signal);
       return { reader: existing, temporary: false, prevTabID: null };
     }
     const tabs = win?.Zotero_Tabs;
     const prevTabID = tabs?.selectedID || null;
-    const reader = await Zotero.Reader.open(attachment.id, null, {
-      openInWindow: false,
-      background: true
-    });
     // Ensure focus stays strictly on the library tab even on Zotero builds
     // that ignore the background flag.
-    if (prevTabID && tabs?.selectedID !== prevTabID) {
-      try { tabs.select(prevTabID); } catch {}
+    const keepFocus = () => { if (prevTabID && tabs?.selectedID !== prevTabID) try { tabs.select(prevTabID); } catch {} };
+    const opening = Promise.resolve(Zotero.Reader.open(attachment.id, null, { openInWindow: false, background: true }));
+    let reader = null;
+    try {
+      reader = await limited(opening, { signal, ms: TIMES.open });
+      keepFocus();
+      await waitForReaderReady(reader, signal);
+    } catch (error) {
+      // Nobody waits for this tab any more, whenever it appears.
+      opening.then((late) => closeTemporaryReader(late, win), () => {});
+      throw error;
     }
-    await waitForReaderReady(reader);
-    if (prevTabID && tabs?.selectedID !== prevTabID) {
-      try { tabs.select(prevTabID); } catch {}
-    }
+    keepFocus();
     return { reader, temporary: true, prevTabID };
   }
 
@@ -325,6 +235,8 @@
     try {
       const tabs = win?.Zotero_Tabs;
       const tabID = reader.tabID;
+      // The user is reading this paper by now: the tab is theirs.
+      if ((tabID && tabs?.selectedID === tabID) || DeepRead.Session?.forReader?.(reader)?.comparison?.root) return;
       if (tabID && tabs?.close) tabs.close(tabID);
       else if (typeof reader.close === "function") reader.close();
       else if (typeof Zotero.Reader?.close === "function") Zotero.Reader.close(reader);
@@ -341,10 +253,7 @@
       suffix = (await DeepRead.ParallelReader?.computeCacheSuffix?.()) || "";
     } catch {}
     const prog = await DeepRead.Store.comparisonProgress(key, language, suffix);
-    let status = "new";
-    if (prog.translatedPages > 0) {
-      status = prog.totalPages > 0 && prog.translatedPages >= prog.totalPages ? "done" : "partial";
-    }
+    const status = prog.complete ? "done" : prog.translatedPages > 0 ? "partial" : "new";
     return {
       item: attachment,
       key,
@@ -352,6 +261,7 @@
       fingerprint: prog.fingerprint,
       translatedPages: prog.translatedPages,
       totalPages: prog.totalPages,
+      checked: prog.checked,
       status
     };
   }
@@ -364,176 +274,532 @@
     return dedupeByFingerprint(raw);
   }
 
-  // ---- Singleton queue state & floating widget ----
-  const state = {
-    mode: "idle", // idle | running | paused | done | stopped
-    queue: [],
-    current: null,
-    currentIndex: 0,
-    totalCount: 0,
-    completed: 0,
-    skipped: 0,
-    failed: [], // { entry, error }
-    pageDone: 0,
-    pageTotal: 0,
-    statusText: "",
-    collapsed: false,
-    controller: null,
-    itemController: null,
-    skipRequested: false,
-    exportDual: false,
-    restart: false,
-    sourceLabel: "",
-    widget: null,
-    dismissTimer: 0,
-    win: null
+  // ---- Tasks -------------------------------------------------------------
+  const tasks = [];
+  const listeners = new Set();
+  const unwinding = new Map(); // paper key -> a stopped run that is still cleaning up
+  const queue = { paused: false, hold: null, pumping: false, ended: "idle", waiters: new Set(), run: new Set(), lastCause: "" };
+  let current = null; // { task, controller, stalled }
+  let closed = false; // after shutdown nothing may overwrite the saved list
+  let win = null, notifyTimer = 0, tickTimer = 0, saveTimer = 0, saving = Promise.resolve();
+
+  const find = (id) => tasks.find((task) => task.id === id);
+  const activeFor = (key) => tasks.filter((task) => task.key === key && ACTIVE.has(task.state));
+  const touch = (task) => { task.activity = Date.now(); };
+
+  function changed({ save = false } = {}) {
+    if (save) scheduleSave();
+    if (notifyTimer) return;
+    notifyTimer = setTimeout(() => {
+      notifyTimer = 0;
+      for (const listener of [...listeners]) {
+        // A window that is being closed must not stop the queue.
+        try { listener(); } catch (e) { DeepRead.log?.("Task list view failed", String(e)); }
+      }
+    }, 40);
+  }
+
+  /** What a running task is waiting for, and whether requests may leave. */
+  function makeGate(task, pausable) {
+    const open = new Map();
+    let id = 0;
+    return {
+      sent: 0,
+      get active() { return open.size; },
+      get oldest() { return open.size ? Math.min(...open.values()) : 0; },
+      wait(signal) {
+        if (!pausable || !queue.paused || signal?.aborted) return Promise.resolve();
+        return new Promise((resolve) => {
+          const go = () => { queue.waiters.delete(go); signal?.removeEventListener("abort", go); resolve(); };
+          queue.waiters.add(go);
+          signal?.addEventListener("abort", go, { once: true });
+        }).then(() => this.wait(signal));
+      },
+      begin() {
+        this.sent++;
+        open.set(++id, Date.now());
+        touch(task);
+        changed();
+        return id;
+      },
+      end(request) { open.delete(request); touch(task); changed(); }
+    };
+  }
+
+  function makeTask(fields) {
+    return {
+      id: crypto.randomUUID(), key: "", title: "", item: null, restart: false, exportDual: false, source: "background", range: "",
+      state: "queued", phase: "", status: "", note: "", idle: false, pageDone: 0, pageTotal: 0, redone: [], failedPages: [], failure: null,
+      addedAt: Date.now(), startedAt: 0, finishedAt: 0, activity: 0, gate: null, stop: null, ...fields
+    };
+  }
+
+  function failureOf(error, { title = "", page = "" } = {}) {
+    const { kind, reason, hint, action, hold } = DeepRead.util.describeError(error);
+    const cfg = DeepRead.prefs?.llmConfig?.() || {};
+    return {
+      kind, reason, hint, action, hold, note: DeepRead.Retry.note(error),
+      detail: DeepRead.util.errorDetail(error, { Zotero: Zotero.version, model: cfg.model, parser: DeepRead.prefs?.parserConfig?.().provider, page, time: new Date().toISOString() })
+    };
+  }
+  const failureText = (task) => {
+    const { failure: f, failedPages: pages } = task;
+    if (!f) return "";
+    return (pages.length ? tr(`第 ${pages.join(", ")} 页未完成：`, `Pages ${pages.join(", ")} incomplete: `) : "") + f.reason + f.hint + f.note;
   };
 
-  function clearWidget() {
-    clearTimeout(state.dismissTimer);
-    state.dismissTimer = 0;
-    state.widget?.remove();
-    state.widget = null;
-  }
-
-  function renderWidget() {
-    const win = activeWindow(state.win);
-    const doc = win?.document;
-    if (!doc) return;
-    if (state.mode === "idle") {
-      clearWidget();
-      return;
+  /** One line about what is going on right now. */
+  function activityText(task) {
+    const { gate } = task;
+    const active = gate?.active || 0, seconds = (since) => Math.max(0, Math.round((Date.now() - since) / 1000));
+    if (task.state === "queued") return queue.paused ? tr("排队中（队列已暂停）", "Waiting (queue paused)") : tr("排队中", "Waiting");
+    if (task.state !== "running") return "";
+    if (queue.paused && task.source === "background") {
+      if (active) return tr(`正在收尾：等 ${active} 个已发出的请求返回，不再发新请求`, `Finishing ${active} request(s) already sent; no new ones`);
+      if (task.phase === "parse") return tr("正在收尾：等解析服务返回，之后暂停", "Waiting for the parser, then pausing");
+      return tr("已暂停，没有请求在进行", "Paused; nothing is being sent");
     }
-    ensureStyle(doc);
-    const parent = doc.body || doc.documentElement;
-    if (!state.widget || !state.widget.isConnected) {
-      state.widget = el(doc, "div", { class: "dr-batch-card" });
-      parent.append(state.widget);
-    }
-    const card = state.widget;
-    card.textContent = "";
-    card.classList.toggle("dr-collapsed", state.collapsed);
-    const isSingle = state.totalCount === 1;
-    const badgeClass = state.mode === "paused"
-      ? "dr-paused"
-      : state.mode === "done"
-        ? (state.failed.length ? "dr-error" : "dr-done")
-        : state.mode === "stopped"
-          ? "dr-paused"
-          : "";
-    const badgeText = state.mode === "paused"
-      ? tr("已暂停", "Paused")
-      : state.mode === "done"
-        ? (state.failed.length ? tr("完成（有失败）", "Done w/ errors") : tr("已完成", "Done"))
-        : state.mode === "stopped"
-          ? tr("已停止", "Stopped")
-          : isSingle
-            ? tr("后台翻译", "Translating")
-            : tr(`批量 ${Math.min(state.currentIndex + 1, state.totalCount)}/${state.totalCount}`,
-                 `Batch ${Math.min(state.currentIndex + 1, state.totalCount)}/${state.totalCount}`);
-
-    if (state.collapsed) {
-      card.onclick = () => { state.collapsed = false; renderWidget(); };
-      const miniText = state.mode === "running" && state.pageTotal
-        ? `${badgeText} · ${state.pageDone}/${state.pageTotal}`
-        : badgeText;
-      card.append(el(doc, "div", { class: "dr-batch-head" },
-        el(doc, "span", { class: `dr-batch-badge ${badgeClass}`.trim() }, miniText)));
-      return;
-    }
-    card.onclick = null;
-    const titleLabel = state.mode === "running" || state.mode === "paused"
-      ? (state.current?.title || state.sourceLabel || "PDF")
-      : tr(
-          `成功 ${state.completed} · 跳过 ${state.skipped} · 失败 ${state.failed.length}`,
-          `Done ${state.completed} · Skipped ${state.skipped} · Failed ${state.failed.length}`
-        );
-    const titleBtn = el(doc, "button", {
-      type: "button",
-      class: "dr-batch-title",
-      title: state.current ? tr("点击打开此文献双栏对照", "Open parallel view for this paper") : "",
-      onclick: () => {
-        if (state.current?.item) openAndCompare(state.current.item, state.win);
+    if (active) {
+      const waited = seconds(gate.oldest);
+      if (waited >= 15) {
+        return tr(`正在等模型回复（${active} 个请求，最久 ${waited} 秒）`, `Waiting for the model (${active} request(s), longest ${waited} s)`) +
+          (waited >= 90 ? tr("。模型较慢，可停止后调低思考强度或换模型", ". It is slow; try a lower reasoning effort or another model") : "");
       }
-    }, titleLabel);
-    const collapseBtn = el(doc, "button", {
-      type: "button",
-      class: "dr-batch-icon-btn",
-      title: tr("收起", "Collapse"),
-      onclick: () => { state.collapsed = true; renderWidget(); }
-    }, "—");
-    card.append(el(doc, "div", { class: "dr-batch-head" },
-      el(doc, "span", { class: `dr-batch-badge ${badgeClass}`.trim() }, badgeText),
-      titleBtn,
-      collapseBtn
-    ));
-
-    if (state.mode === "running" || state.mode === "paused") {
-      const sub = state.statusText || (state.pageTotal
-        ? tr(`第 ${state.pageDone}/${state.pageTotal} 页`, `Page ${state.pageDone}/${state.pageTotal}`)
-        : tr("准备中…", "Preparing…"));
-      card.append(el(doc, "div", { class: "dr-batch-sub" }, sub));
-      const pct = state.pageTotal > 0 ? Math.min(100, Math.round((state.pageDone / state.pageTotal) * 100)) : 8;
-      card.append(el(doc, "div", { class: "dr-batch-bar" },
-        el(doc, "div", { style: `width:${pct}%` })));
-      const actions = el(doc, "div", { class: "dr-batch-actions" },
-        el(doc, "button", {
-          type: "button",
-          onclick: () => (state.mode === "paused" ? resume() : pause())
-        }, state.mode === "paused" ? tr("继续", "Resume") : tr("暂停", "Pause")),
-        !isSingle ? el(doc, "button", {
-          type: "button",
-          onclick: () => skipCurrent()
-        }, tr("跳过", "Skip")) : null,
-        el(doc, "button", {
-          type: "button",
-          onclick: () => stop()
-        }, tr("停止", "Stop"))
-      );
-      card.append(actions);
     } else {
-      if (state.failed.length) {
-        const list = el(doc, "div", { class: "dr-batch-failures" });
-        for (const f of state.failed.slice(0, 6)) {
-          list.append(el(doc, "div", {}, `• ${f.entry.title}: ${f.error}`));
-        }
-        if (state.failed.length > 6) {
-          list.append(el(doc, "div", {}, tr(`… 还有 ${state.failed.length - 6} 篇失败`, `… and ${state.failed.length - 6} more failed`)));
-        }
-        card.append(list);
+      const idle = seconds(task.activity);
+      if (idle >= 20 && task.phase !== "parse") return tr(`已 ${idle} 秒没有新进展，满 ${TIMES.stall / 60e3} 分钟会自动结束这一篇`, `No progress for ${idle} s; ends by itself after ${TIMES.stall / 60e3} minutes`);
+    }
+    return task.status || tr("准备中…", "Preparing…");
+  }
+
+  // ---- Remembering the list ----------------------------------------------
+  const FIELDS = ["id", "key", "title", "restart", "exportDual", "source", "range", "state", "note", "idle", "pageDone", "pageTotal", "redone", "failedPages", "failure", "addedAt", "startedAt", "finishedAt"];
+  const filePath = () => (typeof PathUtils !== "undefined" && Zotero.DataDirectory?.dir ? PathUtils.join(Zotero.DataDirectory.dir, "deepread", "tasks.json") : "");
+
+  function scheduleSave() {
+    if (!saveTimer && !closed) saveTimer = setTimeout(() => { saveTimer = 0; save(); }, 300);
+  }
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    const path = filePath();
+    if (!path) return saving;
+    const list = tasks.map((task) => Object.fromEntries(FIELDS.map((field) => [field, task[field]])));
+    const text = JSON.stringify({ version: 1, tasks: list });
+    saving = saving.then(async () => {
+      await IOUtils.makeDirectory(PathUtils.parent(path), { createAncestors: true, ignoreExisting: true });
+      await IOUtils.writeUTF8(path, text, { tmpPath: path + ".tmp" });
+    }).catch((e) => DeepRead.log?.("Could not save the task list", String(e)));
+    return saving;
+  }
+
+  /** At startup: brings the list back and returns how many papers were not finished. Nothing starts by itself. */
+  async function restore() {
+    const path = filePath();
+    if (!path || !(await IOUtils.exists(path))) return 0;
+    let saved = null;
+    try { saved = JSON.parse(await IOUtils.readUTF8(path)); } catch (e) { DeepRead.log?.("Task list unreadable", String(e)); }
+    for (const row of Array.isArray(saved?.tasks) ? saved.tasks : []) {
+      if (typeof row?.key !== "string" || typeof row.id !== "string" || find(row.id)) continue;
+      const task = makeTask(Object.fromEntries(FIELDS.filter((field) => row[field] !== undefined).map((field) => [field, row[field]])));
+      if (ACTIVE.has(task.state)) {
+        // Some pages chosen in the reader are not the whole paper: do not turn them into it.
+        task.state = task.range ? "stopped" : "interrupted";
+        if (!task.range) task.source = "background";
       }
-      card.append(el(doc, "div", { class: "dr-batch-actions" },
-        state.failed.length ? el(doc, "button", {
-          type: "button",
-          class: "dr-primary",
-          onclick: () => retryFailed()
-        }, tr("重试失败篇目", "Retry failed")) : null,
-        el(doc, "button", {
-          type: "button",
-          onclick: () => { state.mode = "idle"; renderWidget(); }
-        }, tr("关闭", "Close"))
-      ));
+      tasks.push(task);
+    }
+    changed();
+    return tasks.filter((task) => task.state === "interrupted").length;
+  }
+
+  async function itemOf(task) {
+    if (task.item) return task.item;
+    const [, library, key] = /^(\d+)_(.+)$/.exec(task.key) || [];
+    const item = library ? await Zotero.Items.getByLibraryAndKeyAsync(Number(library), key) : null;
+    return item && !item.deleted ? (task.item = item) : null;
+  }
+
+  // ---- Running -----------------------------------------------------------
+  function tick() {
+    clearTimeout(tickTimer);
+    if (!tasks.some((task) => task.state === "running")) return;
+    tickTimer = setTimeout(tick, TIMES.tick);
+    if (current && !queue.paused && !current.task.gate.active) {
+      const { task } = current;
+      if (Date.now() - task.activity > (task.phase === "parse" ? TIMES.parse : TIMES.stall)) {
+        current.stalled = true;
+        current.controller.abort();
+      }
+    }
+    changed();
+  }
+
+  async function translate(task, controller) {
+    const { signal } = controller, target = activeWindow(win);
+    const item = await limited(itemOf(task), { signal, ms: TIMES.init });
+    const file = item && (typeof item.getFilePathAsync === "function" ? await limited(item.getFilePathAsync(), { signal, ms: TIMES.init }) : true);
+    if (!file) throw Object.assign(new Error("PDF file not found"), { kind: "file", noRetry: true });
+    let handle = null, work = null;
+    const release = (it) => { if (it?.temporary) closeTemporaryReader(it.reader, target); };
+    try {
+      // Opening or parsing the paper is retried automatically (3 tries in total). Pages retry themselves
+      // inside runBackgroundBook and are not retried again here. An error that reaches this level happened
+      // before the page loop reset or translated anything, so repeating `restart` is safe, and pages that
+      // are already translated are read from the cache instead of being paid for twice.
+      return await DeepRead.Retry.run(async (attempt) => {
+        if (attempt > 1 && handle?.temporary) { release(handle); handle = null; }
+        task.phase = "open";
+        task.status = tr("正在打开 PDF（后台）…", "Opening the PDF in the background…");
+        touch(task);
+        changed();
+        handle ||= await acquireBackgroundReader(item, target, signal);
+        const session = DeepRead.Session.forReader(handle.reader);
+        if (!session) throw new Error(tr("无法初始化阅读器会话", "Could not initialize reader session"));
+        await limited(session.init(), { signal, ms: TIMES.init });
+        session.comparison ||= new DeepRead.ParallelReader(session);
+        const live = () => current?.controller === controller;
+        work = session.comparison.runBackgroundBook({
+          restart: task.restart, redone: new Set(task.redone), signal, gate: task.gate,
+          onPhase: (phase) => { task.phase = phase; touch(task); },
+          onPage: (index) => {
+            if (!live() || !task.restart || task.redone.includes(index)) return;
+            task.redone.push(index);
+            scheduleSave();
+          },
+          onProgress: ({ done, total }) => {
+            if (!live()) return;
+            if (done !== task.pageDone) touch(task);
+            Object.assign(task, { pageDone: done, pageTotal: total });
+            changed();
+          },
+          onStatus: (text) => {
+            if (!live() || !text || text === task.status) return;
+            task.status = text;
+            touch(task);
+            changed();
+          }
+        });
+        return await limited(work, { signal });
+      }, {
+        signal,
+        onRetry: (next, total) => {
+          if (signal.aborted) return;
+          task.status = tr(`出错，正在自动重试（${next}/${total}）…`, `Failed; retrying automatically (${next}/${total})…`);
+          touch(task);
+          changed();
+        }
+      });
+    } finally {
+      // A stopped run answers at once, but its tab closes only after it has put its pages back in order.
+      const opened = handle;
+      if (signal.aborted && work) {
+        const rest = limited(work.catch(() => {}), { ms: TIMES.unwind }).catch(() => {}).then(() => { release(opened); unwinding.delete(task.key); });
+        unwinding.set(task.key, rest);
+      } else release(opened);
     }
   }
 
-  async function waitIfPaused() {
-    while (state.mode === "paused" && !state.controller?.signal.aborted) {
-      await new Promise((r) => setTimeout(r, 200));
+  function finish(task, state, fields = {}) {
+    Object.assign(task, { state, phase: "", status: "", finishedAt: Date.now() }, fields);
+    const finished = tasks.filter((t) => !ACTIVE.has(t.state)).sort((a, b) => b.finishedAt - a.finishedAt);
+    for (const old of finished.slice(KEEP_FINISHED)) tasks.splice(tasks.indexOf(old), 1);
+    changed({ save: true });
+  }
+
+  async function runTask(task) {
+    const controller = new AbortController();
+    current = { task, controller, stalled: false };
+    task.gate = makeGate(task, true);
+    Object.assign(task, { state: "running", phase: "open", status: "", note: "", idle: false, startedAt: Date.now(), finishedAt: 0, failure: null, failedPages: [] });
+    touch(task);
+    changed({ save: true });
+    tick();
+    try {
+      await unwinding.get(task.key);
+      let result;
+      // The user changed the model or prompt halfway: go on with the new settings, finished pages stay.
+      for (let round = 1; ; round++) {
+        try { result = await translate(task, controller); break; }
+        catch (error) { if (!error?.settingsChanged || controller.signal.aborted || round >= 5) throw error; }
+      }
+      if (result.status === "aborted") throw abortError();
+      if (result.status === "partial") {
+        const failure = failureOf(result.error, { title: task.title, page: result.failedPages.join(", ") });
+        if (result.stoppedEarly) failure.hint += tr("连续几页都失败，已提前结束这一篇。", " Several pages in a row failed, so the rest of this paper was not tried.");
+        // Pages without any text are no achievement.
+        finish(task, result.visited > (result.originals || 0) ? "partial" : "failed", { failure, failedPages: result.failedPages });
+        return failed(task);
+      }
+      queue.lastCause = "";
+      if (result.skipped) return finish(task, "done", { idle: true, note: tr("之前已全部译完，没有调用模型", "Already translated; the model was not called") });
+      if (task.exportDual) {
+        task.phase = "export";
+        task.status = tr("正在导回双语 PDF 附件…", "Attaching bilingual PDF…");
+        touch(task);
+        changed();
+        try { await limited(exportItemDual(task.item, win), { signal: controller.signal, ms: TIMES.parse }); }
+        catch (error) {
+          if (controller.signal.aborted) throw error;
+          // The translation itself is complete; only the attachment is missing.
+          return finish(task, "done", { note: tr("已译完，但双语 PDF 导回失败：", "Translated, but attaching the bilingual PDF failed: ") + DeepRead.util.formatError(error) });
+        }
+      }
+      finish(task, "done");
+    } catch (error) {
+      if (controller.signal.aborted && !current.stalled) {
+        if (task.state === "running") finish(task, "stopped");
+        return;
+      }
+      const reason = current.stalled ? Object.assign(new Error("No progress"), { kind: "stalled" }) : error;
+      const failure = failureOf(reason, { title: task.title });
+      if (failure.hold) {
+        // Every paper would fail like this one. Keep them all and wait for the user.
+        Object.assign(task, { state: "queued", phase: "", status: "", failure });
+        hold(failure);
+        return;
+      }
+      finish(task, "failed", { failure });
+      failed(task);
+    } finally {
+      current = null;
+      task.gate = null;
     }
+  }
+
+  function hold(failure) {
+    queue.paused = true;
+    queue.hold = failure;
+    changed({ save: true });
+    DeepRead.TaskUI?.held(failure, tasks.filter((task) => task.state === "queued").length, activeWindow(win));
+  }
+
+  function failed(task) {
+    DeepRead.TaskUI?.failed(task, activeWindow(win));
+    // Two papers in a row that could not reach the service: the third would not either.
+    const outage = ["network", "server", "limit", "parser-server", "parser-limit"].includes(task.failure.kind) ? task.failure.kind : "";
+    const repeated = outage && outage === queue.lastCause;
+    queue.lastCause = outage;
+    if (repeated && tasks.some((t) => t.state === "queued")) {
+      queue.lastCause = "";
+      hold({ ...task.failure, hint: tr("连续两篇都因为这个失败，剩下的先留着。", "Two papers in a row failed like this; the others are kept.") + task.failure.hint });
+    }
+  }
+
+  async function pump() {
+    if (queue.pumping) return;
+    queue.pumping = true;
+    queue.ended = "";
+    try {
+      for (;;) {
+        while (queue.paused && tasks.some((t) => t.state === "queued")) await new Promise((resolve) => {
+          const go = () => { queue.waiters.delete(go); resolve(); };
+          queue.waiters.add(go);
+        });
+        const task = tasks.find((t) => t.state === "queued");
+        if (!task) break;
+        await runTask(task).catch((e) => {
+          DeepRead.log?.("Task failed unexpectedly", String(e));
+          finish(task, "failed", { failure: failureOf(e) });
+        });
+      }
+    } finally {
+      queue.pumping = false;
+      queue.paused = false;
+      queue.hold = null;
+      queue.lastCause = "";
+      DeepRead.TaskUI?.dismissHeld();
+      const run = tasks.filter((task) => queue.run.has(task.id));
+      queue.ended = run.length && run.every((task) => task.state === "stopped") ? "stopped" : "done";
+      changed({ save: true });
+    }
+  }
+
+  // ---- What the user can do ----------------------------------------------
+  function toast(text, type = "info") {
+    DeepRead.Toast?.show?.(activeWindow(win)?.document, text, type);
+  }
+
+  function start(list) {
+    // Counters and the card describe one run of the queue.
+    if (!queue.pumping) queue.run = new Set();
+    for (const task of list) queue.run.add(task.id);
+    changed({ save: true });
+    pump();
+  }
+
+  /** Adds papers. `restart` belongs to each paper, whatever else is in the queue. Returns how many were added. */
+  function enqueue(entries, { restart = false, exportDual = false, win: from = null } = {}) {
+    if (!entries?.length) return 0;
+    closed = false;
+    win = activeWindow(from);
+    if (!DeepRead.LLM.isConfigured()) {
+      const error = Object.assign(new Error(DeepRead.t("error.noLLM")), { setup: true });
+      if (DeepRead.TaskUI) DeepRead.TaskUI.notice(failureOf(error), win);
+      else toast(error.message, "error");
+      return 0;
+    }
+    const added = [], known = [], upgraded = [];
+    for (const entry of entries) {
+      const busy = activeFor(entry.key);
+      const waiting = busy.find((task) => task.state === "queued" || task.state === "interrupted");
+      if (waiting && restart && !waiting.restart) {
+        Object.assign(waiting, { restart: true, redone: [], state: "queued" });
+        upgraded.push(waiting);
+        continue;
+      }
+      // A retranslation may follow the run in progress; everything else is already being done.
+      if (waiting?.state === "interrupted") { waiting.state = "queued"; added.push(waiting); continue; }
+      if (busy.length && !(restart && !busy.some((task) => task.restart))) { known.push(busy[0]); continue; }
+      for (const old of tasks.filter((task) => task.key === entry.key && !ACTIVE.has(task.state))) tasks.splice(tasks.indexOf(old), 1);
+      const task = makeTask({ key: entry.key, item: entry.item || null, title: entry.title, restart: !!restart, exportDual: !!exportDual,
+        pageDone: restart ? 0 : entry.translatedPages || 0, pageTotal: entry.totalPages || 0 });
+      tasks.push(task);
+      added.push(task);
+    }
+    const wasRunning = queue.pumping;
+    if (added.length || upgraded.length) start([...added, ...upgraded]);
+    if (upgraded.length) toast(tr(`《${upgraded[0].title}》已在队列中，已改为重新翻译。`, `“${upgraded[0].title}” was waiting; it will be retranslated.`));
+    else if (known.length && !added.length) {
+      toast(known.length > 1 ? tr(`这 ${known.length} 篇都已经在翻译列表里了。`, `These ${known.length} papers are already in the list.`)
+        : known[0].source === "reader" ? tr(`《${known[0].title}》正在阅读器里翻译。`, `“${known[0].title}” is being translated in the reader.`)
+          : known[0].state === "running" ? tr(`《${known[0].title}》正在翻译。`, `“${known[0].title}” is being translated.`)
+            : tr(`《${known[0].title}》已经在排队。`, `“${known[0].title}” is already waiting.`));
+    } else if (wasRunning && added.length) {
+      toast(tr(`已加入翻译列表（+${added.length} 篇）`, `Added ${added.length} paper(s)`) + (known.length ? tr(`，另有 ${known.length} 篇已在列表里`, `; ${known.length} already there`) : ""));
+    }
+    return added.length + upgraded.length;
+  }
+
+  function pause() {
+    if (!queue.pumping || queue.paused) return;
+    queue.paused = true;
+    changed();
+  }
+  function release() {
+    for (const go of [...queue.waiters]) go();
+  }
+  function resume() {
+    if (!queue.paused) return;
+    queue.paused = false;
+    queue.hold = null;
+    DeepRead.TaskUI?.dismissHeld();
+    for (const task of tasks) if (task.state === "queued") task.failure = null;
+    if (current) touch(current.task);
+    release();
+    changed();
+  }
+
+  /** Stops one paper; the queue goes on with the next. */
+  function stopTask(id) {
+    const task = find(id);
+    if (!task || !ACTIVE.has(task.state)) return;
+    if (task.source === "reader") return task.stop?.();
+    const running = current?.task === task ? current.controller : null;
+    finish(task, "stopped");
+    running?.abort();
+    if (!tasks.some((t) => t.state === "queued")) release(); // nothing left to wait for
+  }
+  function stop() {
+    for (const task of tasks.filter((t) => t.source === "background" && (t.state === "queued" || t.state === "running"))) stopTask(task.id);
+    release();
+  }
+  const skipCurrent = () => current && stopTask(current.task.id);
+
+  /** Runs tasks again. A retranslation goes on where it ended instead of starting over. */
+  function retry(ids) {
+    const list = ids.map(find).filter((task) => task && !task.range && task.state !== "running" && task.state !== "queued" && !activeFor(task.key).some((t) => t !== task));
+    for (const task of list) Object.assign(task, { state: "queued", source: "background", range: "", failure: null, failedPages: [], note: "", finishedAt: 0, addedAt: Date.now() });
+    if (list.length) start(list);
+    return list.length;
+  }
+  const retryFailed = () => retry(tasks.filter((task) => ["failed", "partial"].includes(task.state)).map((task) => task.id));
+  const resumeInterrupted = () => retry(tasks.filter((task) => task.state === "interrupted").map((task) => task.id));
+  function dismissInterrupted() {
+    for (const task of tasks) if (task.state === "interrupted") finish(task, "stopped");
+  }
+  function remove(id) {
+    const task = find(id);
+    if (!task || ACTIVE.has(task.state)) return;
+    tasks.splice(tasks.indexOf(task), 1);
+    changed({ save: true });
+  }
+  function clearFinished() {
+    for (const task of tasks.filter((t) => !ACTIVE.has(t.state))) tasks.splice(tasks.indexOf(task), 1);
+    changed({ save: true });
+  }
+
+  /** "Translate" on one paper: a finished one gets a choice instead of a run that does nothing. */
+  async function translateOne(attachment, from = null) {
+    const entry = await inspectAttachment(attachment);
+    if (entry.status === "done" && !activeFor(entry.key).length && DeepRead.TaskUI) {
+      const answer = await DeepRead.TaskUI.askDone(activeWindow(from), { title: entry.title, pages: entry.totalPages });
+      if (answer === "open") return openAndCompare(attachment, from);
+      if (answer === "again") return retranslateOne(attachment, from, { confirmed: true });
+      return;
+    }
+    enqueue([entry], { win: from });
+  }
+
+  async function retranslateOne(attachment, from = null, { confirmed = false } = {}) {
+    if (!confirmed && DeepRead.TaskUI && (await DeepRead.TaskUI.askAgain(activeWindow(from), { title: displayTitle(attachment) })) !== "again") return;
+    enqueue([await inspectAttachment(attachment)], { restart: true, win: from });
+  }
+
+  /** A run started inside the reader appears in the same list. */
+  function track(session, { range = "", restart = false, total = 0, stop: halt }) {
+    closed = false;
+    const key = itemKey(session.item);
+    for (const old of tasks.filter((t) => t.key === key && !ACTIVE.has(t.state))) tasks.splice(tasks.indexOf(old), 1);
+    const task = makeTask({
+      key, item: session.item, title: displayTitle(session.item), source: "reader", range, restart, state: "running", phase: "translate",
+      status: tr("正在阅读器中翻译", "Translating in the reader"), pageTotal: total, startedAt: Date.now(), activity: Date.now(), stop: halt
+    });
+    task.gate = makeGate(task, false);
+    tasks.push(task);
+    changed({ save: true });
+    tick();
+    return {
+      gate: task.gate,
+      phase(name) { task.phase = name; touch(task); changed(); },
+      page(index) {
+        task.pageDone++;
+        if (restart) task.redone.push(index);
+        touch(task);
+        changed({ save: restart });
+      },
+      finish({ state, error = null, failedPages = [], idle = false }) {
+        const failure = error ? failureOf(error, { page: failedPages.join(", ") }) : null;
+        finish(task, state, { failure, failedPages: [...failedPages].sort((a, b) => a - b), idle, note: idle ? tr("之前已全部译完，没有调用模型", "Already translated; the model was not called") : "" });
+        task.gate = null;
+        if (failure) DeepRead.TaskUI?.failed(task, session.reader?._window);
+      }
+    };
+  }
+
+  /** One page in the reader could not be translated. */
+  function pageFailed(session, index, error, again) {
+    DeepRead.TaskUI?.notice(failureOf(error, { page: index + 1 }), session.reader?._window, {
+      title: tr(`第 ${index + 1} 页没有译完`, `Page ${index + 1} is not finished`), retry: again
+    });
   }
 
   async function openAndCompare(attachment, preferredWin = null) {
-    const win = activeWindow(preferredWin);
-    const reader = await Zotero.Reader.open(attachment.id, null, { openInWindow: false });
-    await waitForReaderReady(reader);
-    const session = DeepRead.Session.forReader(reader);
-    if (!session) return;
-    await session.init();
-    session.comparison ||= new DeepRead.ParallelReader(session);
-    const btn = reader._iframeWindow?.document?.querySelector(".dr-parallel-button") || null;
-    if (!session.comparison.root) await session.comparison.open(btn);
-    if (win?.Zotero_Tabs && reader.tabID) {
-      try { win.Zotero_Tabs.select(reader.tabID); } catch {}
+    const target = activeWindow(preferredWin);
+    try {
+      const reader = await limited(Zotero.Reader.open(attachment.id, null, { openInWindow: false }), { ms: TIMES.open });
+      await waitForReaderReady(reader);
+      const session = DeepRead.Session.forReader(reader);
+      if (!session) return;
+      await session.init();
+      session.comparison ||= new DeepRead.ParallelReader(session);
+      const btn = reader._iframeWindow?.document?.querySelector(".dr-parallel-button") || null;
+      if (target?.Zotero_Tabs && reader.tabID) {
+        try { target.Zotero_Tabs.select(reader.tabID); } catch {}
+      }
+      if (!session.comparison.root) await session.comparison.open(btn);
+    } catch (error) {
+      DeepRead.TaskUI?.notice(failureOf(error), target, { title: tr("打不开双栏对照", "Could not open the parallel view") });
     }
   }
 
@@ -573,323 +839,50 @@
     }
   }
 
-  async function runQueueLoop() {
-    const controller = state.controller;
-    const win = activeWindow(state.win);
-    for (let i = 0; i < state.queue.length; i++) {
-      if (controller.signal.aborted) break;
-      await waitIfPaused();
-      if (controller.signal.aborted) break;
-      const entry = state.queue[i];
-      state.currentIndex = i;
-      state.current = entry;
-      state.pageDone = 0;
-      state.pageTotal = entry.totalPages || 0;
-      state.statusText = tr("正在打开文献（后台）…", "Opening PDF in background…");
-      state.skipRequested = false;
-      const itemCtrl = (state.itemController = new AbortController());
-      const forwardAbort = () => itemCtrl.abort();
-      controller.signal.addEventListener("abort", forwardAbort, { once: true });
-      renderWidget();
-      let handle = null;
-      try {
-        // Opening or parsing the paper is retried automatically (3 tries in total). Pages retry themselves
-        // inside runBackgroundBook and are not retried again here. An error that reaches this level happened
-        // before the page loop reset or translated anything, so repeating `restart` is safe, and pages that
-        // are already translated are read from the cache instead of being paid for twice.
-        const result = await DeepRead.Retry.run(async (attempt) => {
-          if (attempt > 1 && handle?.temporary) {
-            closeTemporaryReader(handle.reader, win);
-            handle = null;
-          }
-          handle ||= await acquireBackgroundReader(entry.item, win);
-          if (itemCtrl.signal.aborted) return { status: "aborted" };
-          const session = DeepRead.Session.forReader(handle.reader);
-          if (!session) throw new Error(tr("无法初始化阅读器会话", "Could not initialize reader session"));
-          await session.init();
-          session.comparison ||= new DeepRead.ParallelReader(session);
-          return await session.comparison.runBackgroundBook({
-            restart: state.restart,
-            signal: itemCtrl.signal,
-            onProgress: ({ done, total }) => {
-              if (state.itemController !== itemCtrl) return;
-              state.pageDone = done;
-              state.pageTotal = total;
-              state.statusText = tr(`第 ${done}/${total} 页`, `Page ${done}/${total}`);
-              renderWidget();
-            },
-            onStatus: (text) => {
-              if (state.itemController !== itemCtrl || !text) return;
-              state.statusText = text;
-              renderWidget();
-            }
-          });
-        }, {
-          signal: itemCtrl.signal,
-          onRetry: (next, total) => {
-            if (state.itemController !== itemCtrl) return;
-            state.statusText = tr(`出错，正在自动重试（${next}/${total}）…`, `Failed; retrying automatically (${next}/${total})…`);
-            renderWidget();
-          }
-        });
-        if (itemCtrl.signal.aborted || result.status === "aborted") {
-          if (state.skipRequested) state.skipped++;
-          continue;
-        }
-        if (result.status === "partial" && result.failedPages?.length) {
-          state.failed.push({
-            entry,
-            error: tr(`第 ${result.failedPages.join(", ")} 页未完成`, `Pages ${result.failedPages.join(", ")} incomplete`) +
-              DeepRead.Retry.note({ attempts: result.attempts })
-          });
-        } else if (result.skipped) {
-          state.skipped++;
-        } else {
-          state.completed++;
-          if (state.exportDual && !itemCtrl.signal.aborted) {
-            state.statusText = tr("正在导回双语 PDF 附件…", "Attaching bilingual PDF…");
-            renderWidget();
-            await exportItemDual(entry.item, win);
-          }
-        }
-      } catch (error) {
-        if (!itemCtrl.signal.aborted) {
-          state.failed.push({ entry, error: DeepRead.util.formatError(error) + DeepRead.Retry.note(error) });
-        } else if (state.skipRequested) {
-          state.skipped++;
-        }
-      } finally {
-        controller.signal.removeEventListener("abort", forwardAbort);
-        state.itemController = null;
-        if (handle?.temporary) closeTemporaryReader(handle.reader, win);
-      }
-    }
-    if (state.controller !== controller) return;
-    state.controller = null;
-    state.current = null;
-    state.mode = controller.signal.aborted ? "stopped" : "done";
-    state.collapsed = false;
-    renderWidget();
-    if (state.mode === "done" && !state.failed.length) {
-      state.dismissTimer = setTimeout(() => {
-        if (state.mode === "done" && !state.failed.length) {
-          state.mode = "idle";
-          renderWidget();
-        }
-      }, 8000);
-    }
-  }
-
-  function enqueue(entries, { restart = false, exportDual = false, sourceLabel = "", win = null } = {}) {
-    if (!entries?.length) return false;
-    if (!DeepRead.LLM.isConfigured()) {
-      DeepRead.Toast?.show?.(activeWindow(win)?.document, DeepRead.t("error.noLLM"), "error");
-      return false;
-    }
-    if (state.mode === "running" || state.mode === "paused") {
-      // Append unique items to the active queue instead of clobbering it.
-      const existingKeys = new Set(state.queue.map((e) => e.key));
-      let added = 0;
-      for (const e of entries) {
-        if (existingKeys.has(e.key)) continue;
-        existingKeys.add(e.key);
-        state.queue.push(e);
-        state.totalCount++;
-        added++;
-      }
-      if (added) {
-        renderWidget();
-        DeepRead.Toast?.show?.(activeWindow(win)?.document, tr(`已加入后台翻译队列（+${added} 篇）`, `Queued ${added} more PDF(s)`), "info");
-      }
-      return true;
-    }
-    clearTimeout(state.dismissTimer);
-    state.dismissTimer = 0;
-    state.win = activeWindow(win);
-    state.queue = [...entries];
-    state.current = null;
-    state.currentIndex = 0;
-    state.totalCount = entries.length;
-    state.completed = 0;
-    state.skipped = 0;
-    state.failed = [];
-    state.pageDone = 0;
-    state.pageTotal = 0;
-    state.statusText = "";
-    state.collapsed = false;
-    state.restart = !!restart;
-    state.exportDual = !!exportDual;
-    state.sourceLabel = sourceLabel;
-    state.mode = "running";
-    state.controller = new AbortController();
-    renderWidget();
-    runQueueLoop().catch((e) => DeepRead.log?.("BatchQueue loop error", String(e)));
-    return true;
-  }
-
-  function pause() {
-    if (state.mode !== "running") return;
-    state.mode = "paused";
-    renderWidget();
-  }
-
-  function resume() {
-    if (state.mode !== "paused") return;
-    state.mode = "running";
-    renderWidget();
-  }
-
-  function skipCurrent() {
-    if (state.mode !== "running" && state.mode !== "paused") return;
-    state.skipRequested = true;
-    state.itemController?.abort();
-  }
-
-  function stop() {
-    state.controller?.abort();
-    state.itemController?.abort();
-    if (state.mode === "paused") {
-      state.mode = "stopped";
-      renderWidget();
-    }
-  }
-
-  function retryFailed() {
-    const entries = state.failed.map((f) => f.entry);
-    if (!entries.length) return;
-    enqueue(entries, { restart: false, exportDual: state.exportDual, sourceLabel: tr("重试失败篇目", "Retry failed"), win: state.win });
-  }
-
-  /**
-   * Show the pre-flight confirmation modal for multi-select or collection batch
-   * translation. Displays exact cache status, active model/parser, and safe defaults.
-   */
-  async function showPreflightDialog({ title, collection = null, items = null, win = null }) {
-    const targetWin = activeWindow(win);
-    const doc = targetWin?.document;
-    if (!doc) return;
-    if (!DeepRead.LLM.isConfigured()) {
-      DeepRead.Toast?.show?.(doc, DeepRead.t("error.noLLM"), "error");
-      return;
-    }
-    ensureStyle(doc);
-    let includeSub = true;
-    let skipDone = true;
-    let exportDual = false;
-    let entries = [];
-
-    const backdrop = el(doc, "div", { class: "dr-preflight-backdrop" });
-    const dialog = el(doc, "div", { class: "dr-preflight-dialog", role: "dialog", "aria-modal": "true" });
-    const heading = el(doc, "h2", {}, title || tr("批量翻译文献", "Batch translate PDFs"));
-    const meta = el(doc, "div", { class: "dr-preflight-meta" }, tr(`当前配置：${currentConfigLabel()} · 可能产生解析/模型费用`, `Active: ${currentConfigLabel()} · Parsing/LLM charges may apply`));
-    const summaryBox = el(doc, "div", { class: "dr-preflight-summary" }, tr("正在扫描文献库…", "Scanning library…"));
-    const listBox = el(doc, "div", { class: "dr-preflight-list" });
-    const checks = el(doc, "div", { class: "dr-preflight-checks" });
-
-    const startBtn = el(doc, "button", { type: "button", class: "dr-primary", disabled: true }, tr("开始翻译", "Start"));
-    const close = () => {
-      doc.removeEventListener("keydown", onKey, true);
-      backdrop.remove();
+  // ---- For the views -----------------------------------------------------
+  const mode = () => {
+    if (queue.pumping) return queue.paused ? "paused" : "running";
+    return queue.ended;
+  };
+  function getStatus() {
+    const run = tasks.filter((task) => queue.run.has(task.id));
+    const count = (...states) => run.filter((task) => states.includes(task.state)).length;
+    const bad = run.filter((task) => ["failed", "partial"].includes(task.state));
+    const shown = current?.task || null;
+    return {
+      mode: mode(), hold: queue.hold, current: shown,
+      totalCount: run.length, currentIndex: Math.max(0, shown ? run.indexOf(shown) : run.length - count("queued")),
+      completed: run.filter((task) => task.state === "done" && !task.idle).length,
+      skipped: run.filter((task) => task.state === "done" && task.idle).length + count("stopped"),
+      failed: bad.length, failedMessages: bad.map(failureText),
+      queued: count("queued"), pageDone: shown?.pageDone || 0, pageTotal: shown?.pageTotal || 0
     };
-    const onKey = (e) => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
-    };
-    doc.addEventListener("keydown", onKey, true);
-    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
-
-    const refreshView = () => {
-      const counts = summarizeStatuses(entries);
-      const selected = skipDone ? entries.filter((e) => e.status !== "done") : entries;
-      summaryBox.textContent = counts.total
-        ? tr(
-            `共 ${counts.total} 篇 PDF（已译完 ${counts.done} · 部分 ${counts.partial} · 未译 ${counts.fresh}）· 本次将处理 ${selected.length} 篇`,
-            `${counts.total} PDF(s) (${counts.done} done · ${counts.partial} partial · ${counts.fresh} new) · Will run ${selected.length}`
-          )
-        : tr("未找到可翻译的 PDF 附件。", "No PDF attachments found.");
-      listBox.textContent = "";
-      for (const e of entries) {
-        const cls = e.status === "done" ? "dr-done" : e.status === "partial" ? "dr-partial" : "";
-        listBox.append(el(doc, "div", { class: "dr-preflight-row" },
-          el(doc, "span", { class: "dr-preflight-row-title", title: e.title }, e.title),
-          el(doc, "span", { class: `dr-preflight-row-state ${cls}`.trim() }, statusLabel(e))
-        ));
-      }
-      startBtn.disabled = !selected.length;
-      startBtn.textContent = selected.length
-        ? tr(`开始翻译（${selected.length} 篇）`, `Start (${selected.length})`)
-        : tr("无可翻译文献", "Nothing to run");
-    };
-
-    const rescan = async () => {
-      summaryBox.textContent = tr("正在扫描文献库…", "Scanning library…");
-      startBtn.disabled = true;
-      const sourceItems = collection ? collectCollectionItems(collection, includeSub) : (items || []);
-      const atts = await resolveAttachments(sourceItems);
-      entries = await inspectAttachments(atts);
-      refreshView();
-    };
-
-    if (collection) {
-      const subBox = el(doc, "input", { type: "checkbox", checked: true });
-      subBox.addEventListener("change", () => { includeSub = subBox.checked; rescan(); });
-      checks.append(el(doc, "label", {}, subBox, tr("包含子文件夹", "Include subcollections")));
-    }
-    const skipBox = el(doc, "input", { type: "checkbox", checked: true });
-    skipBox.addEventListener("change", () => { skipDone = skipBox.checked; refreshView(); });
-    checks.append(el(doc, "label", {}, skipBox, tr("跳过已翻译完成的文献（推荐）", "Skip completed PDFs (recommended)")));
-    const exportBox = el(doc, "input", { type: "checkbox" });
-    exportBox.addEventListener("change", () => { exportDual = exportBox.checked; });
-    checks.append(el(doc, "label", {}, exportBox, tr("翻译完成后自动导回双语 PDF 附件", "Auto-attach bilingual PDF when done")));
-
-    startBtn.addEventListener("click", () => {
-      const targets = skipDone ? entries.filter((e) => e.status !== "done") : entries;
-      close();
-      enqueue(targets, { restart: false, exportDual, sourceLabel: title || "", win: targetWin });
-    });
-    const cancelBtn = el(doc, "button", { type: "button", onclick: close }, tr("取消", "Cancel"));
-    dialog.append(heading, meta, summaryBox, checks, listBox, el(doc, "div", { class: "dr-preflight-actions" }, cancelBtn, startBtn));
-    backdrop.append(dialog);
-    (doc.body || doc.documentElement).append(backdrop);
-    await rescan();
   }
 
-  function shutdown() {
-    stop();
-    clearWidget();
-    for (const win of Zotero.getMainWindows?.() || []) {
-      win.document?.getElementById("deepread-batch-css")?.remove();
-      win.document?.querySelectorAll(".dr-preflight-backdrop, .dr-batch-card").forEach((n) => n.remove());
-    }
+  async function shutdown() {
+    // Not a stop: what was running is offered again after the next start.
+    const pending = closed ? null : save();
+    closed = true;
+    for (const task of tasks.filter((t) => t.source === "background" && ACTIVE.has(t.state))) task.state = "interrupted";
+    current?.controller.abort();
+    release();
+    clearTimeout(tickTimer);
+    clearTimeout(notifyTimer);
+    notifyTimer = 0;
+    tasks.length = 0;
+    queue.run.clear();
+    queue.ended = "idle";
+    DeepRead.TaskUI?.shutdown();
+    await pending;
   }
 
   DeepRead.BatchQueue = {
-    resolveAttachments,
-    collectCollectionItems,
-    dedupeByFingerprint,
-    summarizeStatuses,
-    statusLabel,
-    inspectAttachment,
-    inspectAttachments,
-    openAndCompare,
-    exportItemDual,
-    enqueue,
-    showPreflightDialog,
-    pause,
-    resume,
-    skipCurrent,
-    stop,
-    retryFailed,
-    getStatus: () => ({
-      mode: state.mode,
-      totalCount: state.totalCount,
-      completed: state.completed,
-      skipped: state.skipped,
-      failed: state.failed.length,
-      failedMessages: state.failed.map((f) => String(f.error || "")),
-      currentIndex: state.currentIndex,
-      pageDone: state.pageDone,
-      pageTotal: state.pageTotal
-    }),
-    shutdown
+    TIMES, tasks: () => [...tasks], find, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    activityText, failureText, failureOf, currentConfigLabel, displayTitle, activeWindow,
+    resolveAttachments, collectCollectionItems, dedupeByFingerprint, summarizeStatuses, statusLabel, inspectAttachment, inspectAttachments,
+    translateOne, retranslateOne, openAndCompare, exportItemDual, enqueue, track, pageFailed, itemOf,
+    showPreflightDialog: (options) => DeepRead.TaskUI.preflight(options),
+    pause, resume, stop, stopTask, skipCurrent, retry, retryFailed, remove, clearFinished,
+    restore, resumeInterrupted, dismissInterrupted, getStatus, shutdown
   };
 })();
