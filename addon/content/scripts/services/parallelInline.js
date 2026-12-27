@@ -615,6 +615,76 @@
   }
 
   const pattern = /⟦D+\d+⟧/gu;
+  const markup = /\$\$[^$]*\$\$|\$[^$\n]*\$|`[^`]*`|\\\([\s\S]*?\\\)|<\/?[A-Za-z][^<>]*>/gu;
+
+  const texSymbols = { leq: "≤", le: "≤", geq: "≥", ge: "≥", neq: "≠", ne: "≠", times: "×", cdot: "·", pm: "±", in: "∈",
+    infty: "∞", sum: "∑", prod: "∏", int: "∫", partial: "∂", approx: "≈", sim: "~", to: "→", rightarrow: "→", mid: "|",
+    vert: "|", ldots: "...", dots: "...", cdots: "...", cup: "∪", cap: "∩", subset: "⊂", subseteq: "⊆", forall: "∀", exists: "∃" };
+  // One spelling for the same expression in PDF text, in our label and in TeX.
+  function formulaKey(text) {
+    return String(text || "")
+      .replace(/^\s*(?:\$+|\\\()|(?:\$+|\\\))\s*$/gu, "")
+      .replace(/\\(?:left|right|displaystyle|math(?:bf|rm|it|sf|cal|bb|frak|scr)|boldsymbol|bm|text(?:bf|it|rm)?|operatorname|quad|qquad)(?![A-Za-z])/gu, "")
+      .replace(/\\([A-Za-z]+)/gu, (raw, name) => {
+        const letter = greek[name.toLowerCase()];
+        if (letter) return name[0] === name[0].toUpperCase() ? letter.toUpperCase() : letter;
+        return texSymbols[name] || name;
+      })
+      .normalize("NFKC")
+      .replace(/[−‐‑–]/gu, "-").replace(/∣/gu, "|")
+      .replace(/[\s\\_^{}*]/gu, "");
+  }
+  /**
+   * A model may write a protected expression itself ("$k-1$") instead of copying
+   * its token. When the reply contains that same expression, put the token back.
+   */
+  function heal(unit, text) {
+    const expected = unit.tokens || [];
+    if (typeof text !== "string" || !expected.length) return text;
+    let actual = text.match(pattern) || [];
+    if (actual.some((id) => !expected.some((t) => t.id === id))) return text;
+    const outside = (value) => value.replace(pattern, (id) => "\u0000".repeat(id.length));
+    const occurrences = (value, key, math) => {
+      const found = [];
+      let rest = outside(value);
+      if (math) {
+        rest = rest.replace(texPattern, (span, at) => {
+          if (formulaKey(span) === key) found.push([at, at + span.length]);
+          return "\u0000".repeat(span.length);
+        });
+      }
+      const chars = [...key].map((c) => c === "-" ? "[-−‐‑–]" : c.replace(/[\\^$.*+?()[\]{}|/]/gu, "\\$&"));
+      const plain = new RegExp("(?<![\\p{Script=Latin}\\p{Script=Greek}\\d_\\\\$." + (math ? "" : "+±−‐–,-") + "])" + chars.join(math ? "[\\s_^{}]*" : "\\s*") +
+        "(?![\\p{Script=Latin}\\p{Script=Greek}\\d_$]|\\.\\d" + (math ? "" : "|\\s*[%‰％]") + ")", "gu");
+      for (const m of rest.matchAll(plain)) found.push([m.index, m.index + m[0].length]);
+      return found.sort((a, b) => a[0] - b[0]);
+    };
+    for (const token of expected) {
+      if (actual.includes(token.id)) continue;
+      const math = token.kind === "math";
+      const keys = new Set((math ? [token.display, token.source].map(formulaKey) : [String(token.display || "").replace(/\s+/gu, "")])
+        .filter(Boolean));
+      for (const key of keys) {
+        const found = occurrences(text, key, math);
+        // The source can also print this expression outside a token. All mentions must be there.
+        const owed = occurrences(unit.modelText || "", key, math).length +
+          expected.filter((t) => !actual.includes(t.id) && [t.display, t.source].some((s) =>
+            (math ? formulaKey(s) : String(s || "").replace(/\s+/gu, "")) === key)).length;
+        if (!found.length || found.length < owed) continue;
+        text = text.slice(0, found[0][0]) + token.id + text.slice(found[0][1]);
+        actual = text.match(pattern) || [];
+        break;
+      }
+    }
+    // Chinese may name a variable a second time where English says "it".
+    for (const token of expected) {
+      if (token.kind !== "math" || actual.filter((id) => id === token.id).length < 2) continue;
+      const label = String(token.display || token.source).replace(/^\$|\$$/gu, "");
+      let seen = 0;
+      text = text.replaceAll(token.id, (id) => seen++ ? (/^[\p{L}\d]+$/u.test(label) ? label : "$" + label + "$") : id);
+    }
+    return text;
+  }
   function isCodeFragment(raw) {
     if (!raw) return false;
     if (/[_:=<>`{}\[\];]|->|=>|::|--|\(\)|\/[A-Za-z0-9_.-]+/u.test(raw)) return true;
@@ -681,11 +751,9 @@
     const actual = text.match(pattern) || [],
       expected = unit.tokens || [];
     if (actual.length !== expected.length || !expected.every((s) => actual.includes(s.id))) return "placeholders";
-    if (
-      actual.length &&
-      /(?:\$[^$\n]*⟦D+\d+⟧[^$\n]*\$|<[^>]*⟦D+\d+⟧[^>]*>|`[^`]*⟦D+\d+⟧[^`]*`|\\\([^)]*⟦D+\d+⟧[^)]*\\\))/u.test(text)
-    )
-      return "placeholder_markup";
+    // Read the delimiters in pairs from the left. In "$k$ … ⟦D0⟧ … $k$" the
+    // token stands between two formulas, not inside one.
+    if (actual.length && (text.match(markup) || []).some((part) => part.search(pattern) >= 0)) return "placeholder_markup";
     const unlocked = text.replace(pattern, " ");
     if (expected.some(t=>t.kind==="scaled_count" &&
         /^(?:\s|\*)*(?:[十百千]?[万萬亿億]|million\b|billion\b|trillion\b)/iu.test(text.slice(text.indexOf(t.id)+t.id.length))))
@@ -708,7 +776,11 @@
       return "protected_value";
     if (expected.some((s) => s.kind === "number" && /[%‰]/u.test(s.display)) && /\d\s*[%‰％]/u.test(unlocked))
       return "protected_value";
-    // Count ordinary emphasis after protected literals and complete-heading styles are handled.
+    return "";
+  }
+  // A translation without the source's bold or italics is still a complete
+  // translation. It is worth one more request, never a reason to discard it.
+  function lostEmphasis(unit, text) {
     if (unit.modelText && !unit.title) {
       const counts = (s) => {
         const result = { bold: 0, italic: 0 };
@@ -720,14 +792,14 @@
       };
       const wanted = counts(unit.modelText),
         got = counts(text);
-      if (got.italic < wanted.italic || got.bold < wanted.bold) return "emphasis";
+      if (got.italic < wanted.italic || got.bold < wanted.bold) return true;
       if (
         /^(?:[•‣◦▪●]\s*)?\*\*[^*]+\*\*\s*\p{L}/u.test(unit.modelText) &&
         !/^\*\*[^*]+\*\*[\s\S]*\p{L}/u.test(text)
       )
-        return "emphasis";
+        return true;
     }
-    return "";
+    return false;
   }
   const valid = (unit, text) => !issue(unit, text);
 
@@ -764,5 +836,5 @@
       .replace(/[ˆˇ˘˙˚˜]/gu, "")
       .replace(/[^\p{L}\p{N}]/gu, "");
   }
-  DeepRead.ParallelInline = { describe, valid, issue, fromLegacy, alignOCR, geometryText, numbers };
+  DeepRead.ParallelInline = { describe, valid, issue, lostEmphasis, heal, fromLegacy, alignOCR, geometryText, numbers };
 })();

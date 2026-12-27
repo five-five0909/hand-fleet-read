@@ -275,18 +275,57 @@ DeepRead.Store = {
   async markPages(key, fingerprint, language, suffix, count, changes) {
     if (!this.db || !fingerprint) return;
     const slot = `status:${language}${suffix}`;
-    // Pages finish side by side; one write at a time keeps every change.
-    const write = async () => {
-      const saved = (await this.comparisonData(key, fingerprint, slot))?.pages || {};
-      const pages = { ...saved, ...changes };
+    await this._marks(async () => {
+      const mark = await this.comparisonData(key, fingerprint, slot);
+      const pages = { ...mark?.pages, ...changes };
+      const lists = mark && !mark.lists ? 0 : 1;
       await this.db.queryAsync(
         "INSERT OR REPLACE INTO comparison_cache (attachment_key, fingerprint, slot, payload, updated_at) VALUES (?, ?, ?, ?, strftime('%s', 'now'))",
-        [key, fingerprint, slot, JSON.stringify({ count, pages })]
+        [key, fingerprint, slot, JSON.stringify({ count, pages, lists })]
       );
-    };
+    });
+  },
+
+  /** Pages finish side by side; one write at a time keeps every change. */
+  _marks(write) {
     const turn = (this._marking || Promise.resolve()).then(write);
     this._marking = turn.catch(() => {});
-    await turn;
+    return turn;
+  },
+
+  /**
+   * Up to 1.0.7 a contents page or an index was translated as one running paragraph. Such a page is marked
+   * as not finished, once per paper, so that translating the paper again redoes it and nothing else.
+   */
+  async _recheckLists(key, fingerprint, language, suffix, mark) {
+    if (mark.lists) return mark;
+    const slot = `status:${language}${suffix}`;
+    return this._marks(async () => {
+      const latest = (await this.comparisonData(key, fingerprint, slot)) || mark;
+      if (latest.lists) return latest;
+      const pages = { ...latest.pages };
+      for (const [index, units] of Object.entries(pages)) {
+        if (!units) continue;
+        const saved = await this.comparisonData(key, fingerprint, `page:${index}:${language}${suffix}`);
+        const rows = Array.isArray(saved) ? saved : saved?.translations;
+        if (Array.isArray(rows) && rows.some((row) => this.isFlattenedList(row?.identity))) pages[index] = false;
+      }
+      const next = { ...latest, pages, lists: 1 };
+      await this.db.queryAsync(
+        "INSERT OR REPLACE INTO comparison_cache (attachment_key, fingerprint, slot, payload, updated_at) VALUES (?, ?, ?, ?, strftime('%s', 'now'))",
+        [key, fingerprint, slot, JSON.stringify(next)]
+      );
+      return next;
+    });
+  },
+
+  isFlattenedList(identity) {
+    let source;
+    try { source = JSON.parse(identity)[0]; } catch { return false; }
+    if (typeof source !== "string" || source.length < 80) return false;
+    const contents = source.match(/\p{L}[\p{L})?.,:’”"]*(?:\s*[.·…]{2,})?\s+(?:\d{1,3}|[ivxl]{1,6})(?=\s+(?:\p{Lu}|\d+\.\d))/gu)?.length || 0;
+    const index = source.match(/,\s*\d{1,3}(?:[–-]\d{1,3})?(?=\s+\p{L}{2})/gu)?.length || 0;
+    return contents >= 5 || index >= 6;
   },
 
   /**
@@ -324,8 +363,10 @@ DeepRead.Store = {
       const idx = Number(slot.slice(prefix.length, slot.length - ending.length));
       if (Number.isInteger(idx) && idx >= 0) pageSet.add(idx);
     }
-    const mark = fp ? await this.comparisonData(key, fp, `status:${language}${suffix}`) : null;
+    let mark = fp ? await this.comparisonData(key, fp, `status:${language}${suffix}`) : null;
     if (Number(mark?.count) > 0) {
+      try { mark = await this._recheckLists(key, fp, language, suffix, mark); }
+      catch (error) { DeepRead.log?.("Could not recheck contents pages", String(error)); }
       const known = mark.pages || {}, pageIndices = [];
       let checked = 0, complete = 0;
       for (let index = 0; index < mark.count; index++) {

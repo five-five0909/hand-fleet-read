@@ -185,10 +185,11 @@
       return aligned >= 3 && (inKnownTable || gutters >= 2 || (gutters >= 1 && numbered));
     }
     const printedRows = DeepRead.ParallelVisual.lines(chars);
-    const claimedLabels = new Set();
+    const claimedLabels = new Set(), taken = new Set();
 
     recoverAlgorithms();
     recoverContents();
+    recoverIndex();
     recoverPrintedLabels();
     recoverListingNotes();
     recoverTables();
@@ -307,51 +308,198 @@
       }
     }
 
+    // Lists that print one entry per line: contents pages, lists of figures
+    // and the index. A parser can return the whole list as a single block,
+    // which would otherwise be translated and set as one running paragraph.
+    function entryBlocks(listed) {
+      const boxes = items.map(it => it.bbox && regionOf(it.bbox));
+      const middle = row => { const r = union(row); return [(r[0]+r[2])/2, (r[1]+r[3])/2]; };
+      const within = (box, [x,y]) => x >= box[0]-2 && x <= box[2]+2 && y >= box[1]-2 && y <= box[3]+2;
+      return items.flatMap((item, i) => {
+        const id = item.id ?? `item:${i}`;
+        if (!["text","list"].includes(item.type) || item.physicalParts || item.parentId != null ||
+            !item.bbox || replaced.has(id)) return [];
+        const raw = item.text || (item.list_items || []).filter(t => typeof t === "string").join("\n");
+        const words = norm(raw), repeated = new Set();
+        const own = rows.filter(row => {
+          const key = norm(text(row));
+          if (!key || taken.has(row)) return false;
+          const at = middle(row);
+          if (!within(boxes[i], at)) return false;
+          const inner = items.find((other, j) => j !== i && boxes[j] && within(boxes[j], at) &&
+            (boxes[j][3]-boxes[j][1]) < (boxes[i][3]-boxes[i][1]));
+          if (inner && norm(inner.text).includes(key)) repeated.add(row);
+          return !inner || words.includes(key);
+        });
+        const printed = norm(own.map(text).join("")).length;
+        // Only take a block apart when all of its words are on these lines.
+        if (!own.length || Math.abs(printed - words.length) > Math.max(6, words.length * .12)) return [];
+        // A heading above the list is not one of its entries.
+        if (item.text_level && !own.every(listed)) return [];
+        // A smaller frame that also holds one of these lines, such as a heading, keeps it.
+        return [{ item, id, rows: own.filter(row => !repeated.has(row)), lines: raw.split(/\s*\n\s*/u).map(norm).filter(Boolean) }];
+      });
+    }
+    // The parser may have kept a wrapped entry together on one line of its own.
+    function joinedByParser(block, a, b) {
+      const key = norm(text(a)) + norm(text(b));
+      return block.lines.length > 1 && block.lines.some(line => line.includes(key));
+    }
+    function pitchBetween(a, b) {
+      return (union(a)[3] - union(b)[3]) / Math.max(a[0].fontSize || 9, 1);
+    }
+    function roman(numeral) {
+      const value = {i:1,v:5,x:10,l:50,c:100};
+      return [...numeral.toLowerCase()].reduce((sum, c, i, all) =>
+        sum + (value[c] < (value[all[i+1]] || 0) ? -value[c] : value[c]), 0);
+    }
+
     function recoverContents() {
       // Keep section numbers, dot leaders and destination page numbers as
-      // original ink. Require several destinations aligned at the right edge.
-      const entries = [];
-      for (const row of rows) {
-        const s = text(row);
-        const entry = /^(?:((?:[A-Z]|[IVXLCDM]+|\d+)(?:\.\d+)*\.?)\s+)?(.+?)\s+(\d{1,4})$/u.exec(s);
-        if (!entry || !/[a-z]{2}/iu.test(entry[2]) || !row.at(-1).rect) continue;
-        const label = entry[2].replace(/(?:\s*[.·…]){3,}\s*$/u, "").trim();
-        if (!label || label.length > 185) continue;
-        const titleStart = s.indexOf(label, entry[1]?.length || 0);
+      // original ink. A list of destinations is recognized by its page
+      // numbers: they share a right edge and rise down the page. Many books
+      // print them without any dots.
+      const part = (row, from, to) => {
         let at = 0;
-        const run = row.filter((c) => {
+        return row.filter(c => {
           const begin = at;
           at += glyph(c).length + (c.spaceAfter || breaks(c) ? 1 : 0);
-          return begin < titleStart + label.length && begin + glyph(c).length > titleStart;
+          return begin < to && begin + glyph(c).length > from;
         });
-        if (!run.length) continue;
-        const dots = label !== entry[2].trim();
-        const pageStart = row.at(-entry[3].length);
-        if (!entry[1] && !dots && pageStart.rect[0] - run.at(-1).rect[2] < pageStart.fontSize * 2) continue;
-        entries.push({ row, run, right: row.at(-1).rect[2], numberedLeaders: !!entry[1] && dots });
+      };
+      const parse = row => {
+        const s = text(row);
+        // Program output prints tables and counts with the same shape.
+        if (/^(?:#|>|\$\s)/u.test(s) || row.filter(DeepRead.Typography.monospace).length > row.length * .5) return null;
+        const found = /^(.*?[\p{L}\p{N})\]”"’'?!.…·:]\s*)(?<!\p{L}|\p{N})(\d{1,4}|[ivxlc]{1,7})$/u.exec(s);
+        if (!found) return null;
+        const head = found[1], number = found[2];
+        const label = head.replace(/(?:\s*[.·…‥⋯]){3,}\s*$/u, "").replace(/\s*…\s*$/u,"").trimEnd();
+        // "tests, 34" belongs to an index and "vol. 12" to a reference.
+        if (!/\p{L}{2}/u.test(label) || label.length > 185 || /[,;–-]$|\b(?:vol|no|pp?|fig)\.$/iu.test(label)) return null;
+        const start = part(row, s.length - number.length, s.length)[0];
+        const body = part(row, 0, label.length);
+        if (!start || !body.length) return null;
+        return { row, s, label: label.length, dots: label.length < head.trimEnd().length,
+          gap: start.rect[0] - body.at(-1).rect[2], em: start.fontSize || 9, right: row.at(-1).rect[2],
+          page: /\d/u.test(number) ? Number(number) : roman(number) - 1000 };
+      };
+      const entries = rows.map(parse).filter(Boolean);
+      const rising = list => {
+        let falls = 0;
+        for (let i = 1; i < list.length; i++) if (list[i].page < list[i-1].page) falls++;
+        return falls <= Math.max(list.length >= 6 ? 1 : 0, Math.floor(list.length * .12));
+      };
+      const titled = rows.some(row => row.length < 60 && /^(?:[\divxl]+\s+)?(?:(?:table of|list of|detailed|brief)\s+)?(?:contents|figures|tables|illustrations)(?:\s+[\divxl]+)?$/iu.test(text(row)));
+      const toc = new Map();
+      for (const e of entries) {
+        if (toc.has(e.row)) continue;
+        const column = entries.filter(o => Math.abs(o.right - e.right) < Math.max(3, e.em * .45));
+        // At least a few must stand clearly apart from their titles.
+        const apart = column.filter(o => o.dots || o.gap > o.em * 2).length;
+        if (apart < (titled ? 2 : 3) || column.length < (titled || column.filter(o => o.dots).length >= 2 ? 3 : 4) || !rising(column)) continue;
+        for (const o of column) toc.set(o.row, o);
       }
-      const toc = entries.filter(
-        (e) => entries.filter((other) => Math.abs(e.right - other.right) < 5 && other.numberedLeaders).length >= 2
-      );
-      const covered = new Map();
-      for (const e of toc) for (const c of e.row) covered.set(c, e);
-      for (const s of streams) {
-        if (!s) continue;
-        const ink = chars.slice(s.start, s.end).filter((c) => norm(glyph(c)));
-        if (!ink.length || !ink.every((c) => covered.has(c))) continue;
-        const matches = [...new Set(ink.map((c) => covered.get(c)))];
-        // An actual section heading following the contents is a separate frame.
-        if (!matches.every((e) => s.start <= ids.get(e.row[0]) + 2 && s.end >= ids.get(e.row.at(-1)) - 2))
-          continue;
-        replaced.add(s.id);
-        for (const e of matches) {
-          const frame = addFrame(e.run, s.item, "text", "contents-" + ids.get(e.row[0]));
-          const punctuation = e.row.slice(e.row.indexOf(e.run.at(-1)) + 1).filter(c => /^[.·…]$/u.test(glyph(c)));
+      if (titled) {
+        // Some publishers set the page number right after the title.
+        const section = /^\d+(?:\.\d+)*\.?\s+\p{L}/u;
+        const numbered = entries.filter(o => {
+          if (toc.has(o.row) || section.test(o.s)) return true;
+          const before = rows[rows.indexOf(o.row) - 1]; // the last line of a wrapped title
+          return before && section.test(text(before)) && !entries.some(e => e.row === before) &&
+            o.row[0].rect[0] > before[0].rect[0] + o.em * .6;
+        });
+        if (numbered.length >= 3 && rising(numbered)) for (const o of numbered) toc.set(o.row, o);
+      }
+      if (toc.size < 2) return;
+      const leading = row => /^((?:[A-Z]|[IVXLCDM]+|\d+)(?:\.\d+)*\.?)\s+(?=\S)/u.exec(text(row));
+      const sectionNumber = row => {
+        const m = leading(row);
+        if (!m) return 0;
+        // "A" and "I" are also words. A section letter is set apart, or
+        // continues in the neighbouring entries (A, B, C ...).
+        if (/^[A-Z]$/u.test(m[1])) {
+          const [a, b] = part(row, 0, m[0].length + 1).filter(c => glyph(c).trim());
+          const near = String.fromCharCode(m[1].charCodeAt(0) + 1), before = String.fromCharCode(m[1].charCodeAt(0) - 1);
+          if (!(b && b.rect[0] - a.rect[2] > a.fontSize * .7) &&
+              ![...toc.keys()].some(r => r !== row && [near,before].includes(leading(r)?.[1]))) return 0;
+        }
+        return m[0].length;
+      };
+      for (const block of entryBlocks(row => toc.has(row))) {
+        block.rows = block.rows.filter(row => !taken.has(row));
+        const listed = block.rows.filter(row => toc.has(row));
+        if (!listed.length || listed.length < block.rows.length * .45) continue;
+        const left = Math.min(...block.rows.map(row => union(row)[0])), end = Math.max(...listed.map(row => toc.get(row).right));
+        const groups = [];
+        let open = null;
+        for (const row of block.rows) {
+          const last = open?.at(-1), pitch = last && pitchBetween(last, row);
+          const follows = last && !sectionNumber(row) && pitch > 0 && pitch < 1.75 &&
+            Math.abs(last[0].fontSize - row[0].fontSize) < row[0].fontSize * .06 &&
+            (joinedByParser(block, last, row) ||
+              (union(last)[2] - left > (end - left) * .58 && row[0].rect[0] > open[0][0].rect[0] + row[0].fontSize * .6));
+          if (follows) open.push(row);
+          else groups.push(open = [row]);
+          if (toc.has(row)) open = null;
+        }
+        // Several lines of prose between destinations are not a contents list.
+        if (groups.some(group => group.length > 4)) continue;
+        replaced.add(block.id);
+        block.rows.forEach(row => taken.add(row));
+        for (const group of groups) {
+          const last = group.at(-1), e = toc.get(last);
+          let run = group.flatMap((row, i) => part(row, i ? 0 : sectionNumber(row), i === group.length-1 && e ? e.label : Infinity));
+          // "page" above the first number belongs to the number.
+          if (e) {
+            const word = run.slice(-4), before = run.at(-5);
+            if (before && word.map(glyph).join("").toLowerCase() === "page" && word[0].rect[0] - before.rect[2] > e.em * 2)
+              run = run.slice(0, -4);
+          }
+          while (run.length && !glyph(run.at(-1)).trim()) run.pop();
+          if (!run.some(c => /\p{L}/u.test(glyph(c)))) continue;
+          const frame = addFrame(run, block.item, "text", "contents-" + ids.get(group[0][0]));
+          if (!e?.dots) continue;
+          const punctuation = last.slice(last.indexOf(run.at(-1)) + 1).filter(c => /^[.·…]$/u.test(glyph(c)));
           if (punctuation.length < 3) continue;
           const [a,b,c] = punctuation.map(g => g.rect);
           const pitch = b[0] - a[0];
           if (pitch > a[2] - a[0] && Math.abs(c[0] - b[0] - pitch) < .5)
             frame.contentsLeader = {dot:a,pitch};
+        }
+      }
+    }
+
+    function recoverIndex() {
+      // "cross-validation, 51, 54–57": every entry keeps its own line and
+      // indentation. Its page numbers are part of the entry.
+      const numbers = /[,\s]\s*\d[\d.]*(?:\s*[–-]\s*\d[\d.]*)?[a-z]{0,2}[.,–-]?$/u;
+      const titled = rows.some(row => row.length < 40 && /\bindex$|^(?:\d+\s+)?index\b/iu.test(text(row)));
+      const code = row => row.filter(DeepRead.Typography.monospace).length > row.length * .5;
+      const located = row => !code(row) && (titled || /,\s*\d/u.test(text(row))) && numbers.test(text(row));
+      const pageRows = rows.filter(row => row.some(c => /\p{L}/u.test(glyph(c))));
+      const found = pageRows.filter(located);
+      if (found.length < 8 || found.length < pageRows.length * .45) return;
+      // A bibliography also ends its lines with numbers: years.
+      if (found.filter(row => /\b(?:19|20)\d\d[a-z]?\W*$/u.test(text(row))).length > found.length * .15) return;
+      for (const block of entryBlocks(() => false)) {
+        block.rows = block.rows.filter(row => !taken.has(row));
+        if (block.rows.length < 2 || !block.rows.some(located)) continue;
+        const groups = [];
+        for (const row of block.rows) {
+          const open = groups.at(-1), last = open?.at(-1), pitch = last && pitchBetween(last, row);
+          const before = last && text(last), indent = last && (row[0].rect[0] - open[0][0].rect[0]) / (row[0].fontSize || 9);
+          const follows = last && pitch > 0 && pitch < 1.9 && (/[,–-]$/u.test(before) || /^[\d\s,.–-]+$/u.test(text(row)) ||
+            joinedByParser(block, last, row) || (indent > 2.2 && !numbers.test(before)));
+          if (follows) open.push(row);
+          else groups.push([row]);
+        }
+        if (groups.length < 2 || groups.some(group => group.length > 9)) continue;
+        replaced.add(block.id);
+        block.rows.forEach(row => taken.add(row));
+        for (const group of groups) {
+          const run = group.flat();
+          if (run.some(c => /\p{L}/u.test(glyph(c)))) addFrame(run, block.item, "text", "contents-" + ids.get(run[0]));
         }
       }
     }

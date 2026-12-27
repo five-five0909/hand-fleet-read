@@ -120,10 +120,12 @@ E2E.run = async function () {
     await until(() => doc.defaultView.performance.now() - native._lastScrollAt >= 150);
     const pair=actions[0];pair.dispatchEvent(new c.surface.doc.defaultView.PointerEvent("pointermove",{bubbles:true}));
     await until(() => native.marked === pair);
+    // PDF.js rounds the page box; the printed page keeps the exact size of its viewport.
     const relative=(o,div=o.parentNode)=>{
+      const ink=[left,right].map(viewer=>viewer.getPageView(0)).find(view=>view.div===div).viewport;
       const b=o.getBoundingClientRect(),p=div.getBoundingClientRect();
-      return [(b.left-p.left-div.clientLeft)/div.clientWidth*c.page.width,(b.top-p.top-div.clientTop)/div.clientHeight*c.page.height,
-        b.width/div.clientWidth*c.page.width,b.height/div.clientHeight*c.page.height];
+      return [(b.left-p.left-div.clientLeft)/ink.width*c.page.width,(b.top-p.top-div.clientTop)/ink.height*c.page.height,
+        b.width/ink.width*c.page.width,b.height/ink.height*c.page.height];
     };
     const sourceRect=pair.dataset.sourceRect.split(" ").map(Number);
     const rightPage=right.getPageView(0).div;

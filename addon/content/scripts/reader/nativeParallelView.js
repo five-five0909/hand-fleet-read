@@ -25,6 +25,15 @@
       x: (area.left - rect.left - div.clientLeft) / div.clientWidth
     };
   }
+  // PDF.js draws the page at the exact zoom, but rounds the page box down to
+  // whole device pixels: up to 4 CSS px at a Windows scaling of 125% or 175%.
+  // Everything laid over the ink has to follow the ink, not the box.
+  function inkSize(view) {
+    const div = view?.div, box = { width: div?.clientWidth || 0, height: div?.clientHeight || 0 };
+    const { width, height } = view?.viewport || {};
+    // While zooming the two can briefly belong to different scales.
+    return Math.abs(width - box.width) < 8 && Math.abs(height - box.height) < 8 ? { width, height } : box;
+  }
   function align(viewer, anchor) {
     if (!anchor) return;
     const div = viewer.getPageView(anchor.index)?.div;
@@ -499,7 +508,7 @@
       if (!div || s.controller.signal.aborted) return;
       if (s.host.parentNode !== div) div.append(s.host);
       if (!s.page) return;
-      const scale = div.clientWidth / s.page.width;
+      const scale = inkSize(view).width / s.page.width;
       if (!(scale > 0)) return;
       s.target.stage.style.transform = "scale(" + scale + ")";
       s.page.screenDensity = scale * (this.rightDoc.defaultView.devicePixelRatio || 1);
@@ -608,7 +617,8 @@
         this.clearHighlight();
         return;
       }
-      const pages = [this.left.pdfViewer,this.right.pdfViewer].map(v=>v.getPageView(index)?.div);
+      const views = [this.left.pdfViewer,this.right.pdfViewer].map(v=>v.getPageView(index));
+      const pages = views.map(view=>view?.div);
       if (!pages.every(div => div?.clientWidth && div.clientHeight)) {
         this.clearHighlight();
         return;
@@ -616,15 +626,16 @@
       const blocks = event.type === "click" || !s._blocks
         ? (s._blocks = [...s.target.stage.querySelectorAll(".dr-parallel-text[data-source-rect]")]) : s._blocks;
       const {width,height} = s.page;
+      const ink = views.map(inkSize);
       const area = node.getBoundingClientRect();
-      const x = (event.clientX - area.left - node.clientLeft) * width / node.clientWidth;
-      const y = (event.clientY - area.top - node.clientTop) * height / node.clientHeight;
+      const x = (event.clientX - area.left - node.clientLeft) * width / ink[side].width;
+      const y = (event.clientY - area.top - node.clientTop) * height / ink[side].height;
       const contains = ([l,t,w,h]) => x>=l && x<=l+w && y>=t && y<=t+h;
       const source = b => b.dataset.sourceRect.split(" ").map(Number);
       const translatedPage = pages[1], origin = translatedPage.getBoundingClientRect();
       const targetRect = element => {
         const box = element.getBoundingClientRect();
-        const sx = width / translatedPage.clientWidth, sy = height / translatedPage.clientHeight;
+        const sx = width / ink[1].width, sy = height / ink[1].height;
         return [(box.left-origin.left-translatedPage.clientLeft)*sx, (box.top-origin.top-translatedPage.clientTop)*sy,
           box.width*sx, box.height*sy];
       };
@@ -669,6 +680,7 @@
       this.clearHighlight();
       const outlines = [];
       for (const [sideIndex, div] of pages.entries()) {
+        const kx = ink[sideIndex].width/width/div.clientWidth*100, ky = ink[sideIndex].height/height/div.clientHeight*100;
         for (const [l,t,w,h] of rectangles[sideIndex]) {
           const isSentence = sentence >= 0;
           const outline = element(div.ownerDocument, "div",
@@ -680,7 +692,7 @@
             position:"absolute",pointerEvents:"none",zIndex:"5",borderRadius:"3px",
             background:isSentence ? "rgba(55, 124, 192, 0.16)" : "rgba(56, 122, 178, 0.08)",
             outline:isSentence ? "1.5px solid rgba(56, 122, 178, 0.72)" : "1.5px solid rgba(56, 122, 178, 0.55)",
-            left:l/width*100+"%",top:t/height*100+"%",width:w/width*100+"%",height:h/height*100+"%"
+            left:l*kx+"%",top:t*ky+"%",width:w*kx+"%",height:h*ky+"%"
           });
           div.append(outline);
           outlines.push(outline);

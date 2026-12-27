@@ -184,7 +184,32 @@ assert.equal(D.ParallelInline.issue(range,"成功率从 ⟦D1⟧ 提升至 ⟦D0
 assert.equal(D.ParallelInline.issue(range,"成功率由 ⟦D0⟧ 提升至 ⟦D1⟧。"),"");
 assert.equal(D.ParallelInline.issue(range,"成功率提升至 ⟦D1⟧，原先仅为 ⟦D0⟧。"),"");
 assert.ok(D.ParallelInline.valid(emph,'**结果。** 我们采用*滚动控制*。'));
-assert.ok(!D.ParallelInline.valid(emph,'**结果。我们采用滚动控制。**'));
+assert.ok(!D.ParallelInline.lostEmphasis(emph,'**结果。** 我们采用*滚动控制*。'));
+assert.ok(D.ParallelInline.lostEmphasis(emph,'**结果。我们采用滚动控制。**'));
+{
+  // A complete translation is never thrown away for the way it writes its formulas.
+  const I=D.ParallelInline;
+  const unit=(modelText,...tokens)=>({language:'zh',modelText,source:modelText,
+    tokens:tokens.map(([display,kind='math',source=display],i)=>({id:`⟦D${i}⟧`,kind,source,display}))});
+  const folds=unit("The algorithm is trained on ⟦D0⟧ of these k subsets and tested on the kth subset.",["k-1"]);
+  assert.equal(I.issue(folds,"算法在 $k$ 个子集中的 ⟦D0⟧ 个上训练，在第 $k$ 个子集上测试。"),"",
+    "a token between two formulas is not inside a formula");
+  assert.equal(I.issue(folds,"在 $x+⟦D0⟧$ 个子集上训练，在第 $k$ 个上测试。"),"placeholder_markup");
+  assert.equal(I.issue(folds,"当 k < ⟦D0⟧ 且 n > 3 时训练并测试。"),"","comparison signs are not an HTML tag");
+  assert.equal(I.issue(folds,"见 <b>⟦D0⟧</b>，<i title=⟦D0⟧>").length>0,true);
+  assert.equal(I.heal(folds,"在 $k$ 个子集中的 $k - 1$ 个上训练，在第 $k$ 个上测试。"),"在 $k$ 个子集中的 ⟦D0⟧ 个上训练，在第 $k$ 个上测试。");
+  assert.equal(I.heal(folds,"在 k 个子集中的 k−1 个上训练。"),"在 k 个子集中的 ⟦D0⟧ 个上训练。");
+  assert.equal(I.heal(folds,"在 $k-10$ 个上训练。"),"在 $k-10$ 个上训练。","a different expression stays rejected");
+  const distribution=unit("distribution, denoted ⟦D0⟧ when ⟦D1⟧ is discrete, ⟦D2⟧ otherwise",["P(x)"],["x"],["\\hat{\\theta}_i","math","θˆi"]);
+  assert.equal(I.heal(distribution,"分布，当 $x$ 离散时记为 $P(x)$，否则为 $\\hat{\\theta}_{i}$"),
+    "分布，当 ⟦D1⟧ 离散时记为 ⟦D0⟧，否则为 ⟦D2⟧");
+  const twice=unit("⟦D0⟧ is large and x is small, so ⟦D1⟧ wins",["x"],["y"]);
+  assert.equal(I.heal(twice,"$x$ 大，所以 ⟦D1⟧ 胜出"),"$x$ 大，所以 ⟦D1⟧ 胜出","a lost mention is not hidden by another one");
+  const share=unit("It reached ⟦D0⟧ of ⟦D1⟧ cases",["53%","number"],["1,200","number"]);
+  assert.equal(I.heal(share,"在 1,200 例中达到 53%"),"在 ⟦D1⟧ 例中达到 ⟦D0⟧");
+  assert.equal(I.heal(unit("It took ⟦D0⟧ runs",["53","number"]),"用了 53% 的次数"),"用了 53% 的次数");
+  assert.equal(I.heal(unit("⟦D0⟧ grows as it is trained",["x_{i}","math","xi"]),"⟦D0⟧ 训练时，⟦D0⟧ 增大"),"⟦D0⟧ 训练时，$x_{i}$ 增大");
+}
 const glyphs = (str) => Array.from(str,(u,i)=>({u,rect:[i*5,20,i*5+5,30],fontSize:10,baseline:22,fontName:'Times-Roman'}));
 {
   for (const text of ["Move to the sink (76 rounds)","The classification cost (He and Garcia, 2009)."]) {
@@ -667,6 +692,59 @@ const splitAtScript=[...atY('the vector ',15,100),...atY('V',72,105,{fontSize:6,
 const repaired=D.ParallelFrames.repairScripts(splitAtScript);
 assert.ok(splitAtScript[11].lineBreakAfter && !repaired[11].lineBreakAfter && repaired[12].scriptContinuation);
 assert.equal(D.ParallelFrames.repairScripts([...atY('normal line',10,110),...atY('next line',10,96)])[10].lineBreakAfter,true);
+
+// Books commonly print a contents page without any leader dots: the number
+// stands at the right margin. The parser returns the list as one block.
+const entryRow=(title,page,x,y,right=360)=>{
+  const row=[...atY(title,x,y),...atY(String(page),right-String(page).length*5,y)];
+  row.forEach(c=>{c.lineBreakAfter=false;}); row.at(-1).lineBreakAfter=true; row[title.length-1].spaceAfter=true; return row;
+};
+const wideView=[0,0,400,240], onWide=(rows)=>rows.flat();
+{
+  const rows=[atY("Contents",20,220),entryRow("Preface","ix",20,200),entryRow("1 Introduction",3,20,186),
+    entryRow("1.1 The Purpose of Evaluation",5,30,172),atY("1.2 A Longer Title That Needs a Second Printed Line in the",30,158),
+    entryRow("Book",14,45,146),entryRow("2 Statistics Overview",27,20,132),entryRow("References",390,20,118)];
+  const block={id:1,type:'text',text:"Preface ix\n1 Introduction 3\n1.1 The Purpose of Evaluation 5\n1.2 A Longer Title That Needs a Second Printed Line in the Book 14\n2 Statistics Overview 27\nReferences 390",bbox:[20,140,960,560]};
+  const units=D.ParallelPage.plan({view:wideView,chars:onWide(rows),items:[{id:0,type:'text',text:'Contents',text_level:1,bbox:[20,40,300,90]},block]});
+  assert.deepEqual(Array.from(units,u=>u.source),["Contents","Preface","Introduction","The Purpose of Evaluation",
+    "A Longer Title That Needs a Second Printed Line in the Book","Statistics Overview","References"],
+    "each entry of a contents page without dots is its own line, a wrapped title included");
+  assert.ok(units.slice(1).every(u=>u.placed && u.layoutPart==='contents' && u.rects.every(r=>r[2]<346)),"page numbers keep their own ink");
+}
+{
+  const words=["accuracy","bagging","bias","boosting","calibration","classifier","confidence","cost","data"];
+  const rows=[atY("Index",20,225),...words.map((w,i)=>atY(`${w}, ${i*7+4}, ${i*7+9}`,20,210-i*12))];
+  const units=D.ParallelPage.plan({view:wideView,chars:onWide(rows),items:[{id:1,type:'text',text_level:1,text:'Index',bbox:[20,20,300,62]},
+    {id:2,type:'text',text:words.map((w,i)=>`${w}, ${i*7+4}, ${i*7+9}`).join('\n'),bbox:[20,80,900,560]}]});
+  assert.equal(units.length,10,"every index entry keeps its own line");
+}
+{
+  // R prints a table with the same shape: names left, rising numbers right.
+  const mono=(row)=>row.map(c=>({...c,fontName:'Inconsolata-Mono'}));
+  const rows=[["## Alpha group",10],["## Beta group",12],["## Gamma group",14],["## Delta group",18],["## Other group",20]].map(([t,n],i)=>mono(entryRow(t,n,20,210-i*12)));
+  const units=D.ParallelPage.plan({view:wideView,chars:onWide(rows),items:[{id:1,type:'text',text:"## Alpha group 10\n## Beta group 12\n## Gamma group 14\n## Delta group 18\n## Other group 20",bbox:[20,60,960,400]}]});
+  assert.ok(units.every(u=>u.layoutPart!=='contents'),"program output is not a contents page");
+}
+{
+  // The model writes formulas as TeX and drops the italics, as the academic prompt asks it to.
+  const run=async (modelText,tokens,answer)=>{
+    const u={source:modelText.replace(/[*]/g,''),modelText,rect:[10,20,190,60],language:'zh',tokens,marker:''};
+    let calls=0;
+    await D.ParallelPage.translate([u],{language:'zh',request:async args=>{
+      calls++;
+      const rows=JSON.parse(args.messages[0].content.split('\n').slice(1).join('\n'));
+      return {content:`{"translations":[${rows.map(r=>`{"id":"${r.id}","translation":"${answer}"}`).join()}]}`};
+    }});
+    return {text:u.translation,calls};
+  };
+  const token=display=>[{id:'⟦D0⟧',kind:'math',source:display,display}];
+  assert.deepEqual(await run("A fold is one of ⟦D0⟧ parts",token('k'),"一折是 $k$ 份之一"),{text:"一折是 ⟦D0⟧ 份之一",calls:1});
+  const plainText=await run("PPV is also referred to as *precision*.",[],"PPV 也称为精确率。");
+  assert.equal(plainText.text,"PPV 也称为精确率。","a translation without the italics is used, not discarded");
+  assert.equal(plainText.calls,2,"after asking once more for them");
+  assert.equal((await run("The vector is small",[],"向量 $\\mathbf{w}$ 与 $\\theta$ 很小")).text,"向量 $\\mathbf{w}$ 与 $\\theta$ 很小",
+    "TeX with single backslashes does not cost the reply");
+}
 console.log('parallelPage: missing IDs, incremental cache, source-language echoes, contents and stacked PDF scripts passed');
 
 assert.ok(D.ParallelInline.valid(proseUnit('The study was published in The International Journal of Robotics Research.'),

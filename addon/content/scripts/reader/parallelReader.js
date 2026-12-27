@@ -1190,7 +1190,6 @@
       if (!undo && text === unit.translation) return;
       const issue = DeepRead.ParallelInline.issue(unit,text);
       if (issue) {
-        if (issue === "emphasis") throw new Error(tr("请保留原有的粗体和斜体标记。", "Keep the source bold and italic markers."));
         if (issue === "placeholders" || issue === "placeholder_markup") throw new Error(tr(
           "请将每个受保护的标记保留一次，并放在公式、代码和 HTML 标记之外。",
           "Keep every protected marker once, outside math, code and HTML delimiters."

@@ -47,6 +47,8 @@ node test/fake-oss.mjs --port 18771 & node test/fake-webdav.mjs --port 18770 &
 E2E_SKIP_SERVICES=1 E2E_PDF="$PWD/test/fixtures/reading/parallel.pdf" DEEPREAD_E2E_PDF2=/tmp/copy.pdf scripts/e2e.sh test/e2e/paperCache.js
 ```
 
+Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/bookPages.js` to check a book's contents page, formulas the model writes out as TeX, and the overlay at a display scaling of 125%. The test generates its own PDF. As root, set `USER` to another name: Zotero otherwise waits at a warning nobody can see.
+
 Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/nativeComparison.js` to exercise both native PDF scroll containers, zoomed math, MathML, incremental full-paper translation and existing split restoration. The test generates its own 13-page paper.
 
 For the packaged offline OCR worker, run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/rasterLabels.js`. The test draws a small raster chart, checks real OCR and the legend cache, compares its data pixels and reads the translated labels back from the exported PDF.

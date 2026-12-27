@@ -33,6 +33,21 @@ vm.runInContext(fs.readFileSync("addon/content/scripts/services/paperCache.js", 
 const S = scope.DeepRead.Store;
 await S.init();
 
+{
+  // Contents pages that 1.0.7 translated as one paragraph are offered again, once, and nothing else is.
+  const flat = "Preface ix 1 Introduction 3 1.1 Purpose of Evaluation 5 1.2 Goals 14 2 Statistics 27 2.1 Random Variables 28 References 390 Index 400";
+  const row = (source) => ({ translations: [{ identity: JSON.stringify([source, source, [0, 0, 1, 1], ""]), text: "译文" }] });
+  const put = (slot, payload) => db.put({ attachment_key: "1_TOC", slot, fingerprint: "toc/1", payload, updated_at: 50 });
+  put("page:0:zh", row("In 2010 we ran 12 trials, 30 of 45 failed. The mean was 5 and the variance 7 across all of the 200 cases that we saw."));
+  put("page:1:zh", row(flat));
+  put("status:zh", { count: 2, pages: { 0: 1, 1: 1 } });
+  const first = await S.comparisonProgress("1_TOC", "zh");
+  assert.deepEqual([first.complete, Array.from(first.pageIndices)], [false, [0]]);
+  await S.markPages("1_TOC", "toc/1", "zh", "", 2, { 1: 8 });
+  assert.equal((await S.comparisonProgress("1_TOC", "zh")).complete, true, "a page translated again counts as finished");
+  db.raw.exec("DELETE FROM comparison_cache WHERE attachment_key='1_TOC'");
+}
+
 // Seed rich test rows
 [
   { attachment_key: "1_KEEP", slot: "page:0:zh", fingerprint: "fp1/mod1", payload: JSON.stringify([{ identity: "u1", text: "人工校译", manual: true }, { identity: "u2", text: "旧译文" }, { identity: "u3", text: "def x", retainedOriginal: true }]), updated_at: 100 },

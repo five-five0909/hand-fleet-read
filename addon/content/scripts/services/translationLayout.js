@@ -160,11 +160,27 @@
     coverage: "Translate the entire passage without shortening it to a summary."
   };
 
+  // TeX commands that start like a JSON escape: \beta, \frac, \nu, \rho, \theta ...
+  const texEscape = "(?:b(?:eta|ar|f|m|inom|oldsymbol|ig[lr]?|mod)|f(?:rac|orall)|n(?:u|eq?|abla|ot(?:in)?|mid)" +
+    "|r(?:ho|ight|m|angle|ceil|floor)|t(?:heta|au|ext(?:bf|it|rm)?|imes|ilde|op|frac|o))(?![A-Za-z])";
+  // "$\mathbf{w}$" with a single backslash is not valid JSON. It must not cost the whole reply.
+  const escapeTeX = (json) => json.replace(
+    new RegExp('\\\\(?:(["\\\\/]|u[\\da-fA-F]{4})|(?=' + texEscape + ')|([bfnrt])|)', "gu"),
+    (raw, escaped, control) => escaped || control ? raw : "\\\\");
+  // "$\theta$" is valid JSON for a tab followed by "heta".
+  const controls = { "\b": "b", "\f": "f", "\n": "n", "\r": "r", "\t": "t" };
+  const restoreTeX = (text) => text.replace(/\$[^$]*[\b\f\n\r\t][^$]*\$/gu, (span) =>
+    span.replace(/([\b\f\n\r\t])([a-z]+)/gu, (raw, control, rest) =>
+      new RegExp("^" + texEscape, "u").test(controls[control] + rest) ? "\\" + controls[control] + rest : raw));
+
   function translationRows(payload) {
     if (typeof payload === "string") {
       const text = payload.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i, "")
         .replace(/^\s*```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "");
-      try { payload = JSON.parse(text); } catch { return []; }
+      try { payload = JSON.parse(text); }
+      catch {
+        try { payload = JSON.parse(escapeTeX(text)); } catch { return []; }
+      }
     }
     return Array.isArray(payload?.translations) ? payload.translations : [];
   }
@@ -185,7 +201,7 @@
         received.set(id, "");
         continue;
       }
-      const text = row.translation
+      const text = restoreTeX(row.translation)
         .replace(/⟦\s*(D+)\s*([0-9０-９]+)\s*⟧/gu,
           (_token, prefix, number) => `⟦${prefix}${number.normalize("NFKC")}⟧`)
         // Heal accidental single-token wrappers emitted by models around code/math slots
@@ -221,6 +237,7 @@
         ? "Read an interrupted sentence across the boundary before translating. Its two translations must concatenate into one fluent sentence. Keep the same subject, complete the comparison only once, and use no filler ellipses." : "",
       "Use concise conventional figure/table labels with the same direction, acronyms, units and symbols. Translate only the comment for code_comment. Preserve **bold** and *italic* including lead-ins. The renderer handles layout and list markers.",
       protection,
+      prompt && protection ? "The user template's rules for writing LaTeX do not apply to ⟦D…⟧ tokens. Never rewrite a token as $...$ and never enclose it in dollar signs." : "",
       roboticsTerms,
       repair ? `Translate the requested units again in full. ${corrections}`.trim() : "",
       `Call ${submit} once with each requested id and its translation. If the tool is unavailable, return the same { "translations": [{ "id": "...", "translation": "..." }] } as JSON only. Copy each id exactly once.`

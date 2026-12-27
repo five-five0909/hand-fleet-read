@@ -1920,7 +1920,7 @@
       cost += length;
     }
     if (batch.length) batches.push(batch);
-    const accepted = new Map(), repairIssues = new Map();
+    const accepted = new Map(), repairIssues = new Map(), plain = new Map();
     async function attempt(group, repair) {
       const rows = group.map((u, i) => ({
         id: i + ":u0", kind: u.marker ? "list-item" : (u.role || "paragraph"),
@@ -1936,8 +1936,14 @@
       const byId = new Map(replies.map(row => [row.id, row.translation]));
       const missing = [], changed = [];
       for (const [i,u] of group.entries()) {
-        const text = byId.get(rows[i].id);
-        const issue = translationIssue(u, text ?? "");
+        const text = DeepRead.ParallelInline.heal(u, byId.get(rows[i].id));
+        let issue = translationIssue(u, text ?? "");
+        // Complete, but without the source's bold or italics. Ask once more
+        // and otherwise use it as it is.
+        if (!issue && DeepRead.ParallelInline.lostEmphasis(u, text)) {
+          if (!plain.has(u)) plain.set(u, text);
+          issue = "emphasis";
+        }
         if (issue) {
           repairIssues.set(u, issue);
           missing.push(u);
@@ -1992,8 +1998,10 @@
           const remaining = await attempt(missing,true);
           translatedCount += Math.max(0, missing.length - remaining.length);
           for (const u of remaining) {
-            const recovered = await recoverParts(u);
+            const leadIn = /^\*\*[^*]+\*\*\s*\p{L}/u.test(u.modelText || "");
+            const recovered = (plain.has(u) && !leadIn ? "" : await recoverParts(u)) || plain.get(u);
             if (!recovered) {
+              DeepRead.log?.("Translation of a passage was not accepted", repairIssues.get(u), (u.modelText || u.source).slice(0, 80));
               if (isCodeTolerantUnit(u)) {
                 const kept = u.modelText || u.source;
                 retainedCount++;
