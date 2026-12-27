@@ -304,7 +304,10 @@
 
   function constrain(unit, glossary) {
     if (!glossary.length || unit.verbatim || unit.manual || ["ref_text", "code_comment"].includes(unit.role)) return null;
-    const input = unit.modelText || unit.styled || unit.source,
+    // A bare "see next page" note has no text of its own, and a joined passage holds other words than its frame.
+    if (unit.bridge?.kind === "absorbed" || unit.loose) return null;
+    const joined = unit.bridge?.ownedText;
+    const input = joined || unit.modelText || unit.styled || unit.source,
       matches = [],
       protectedSpans = [...input.matchAll(/⟦D+\d+⟧/gu)];
     for (const term of glossary) {
@@ -359,7 +362,8 @@
       !/[\p{L}\p{N}]/u.test(modelText.replace(/⟦D+\d+⟧/gu, "")) && DeepRead.ParallelInline.valid(unit, literal)
         ? literal
         : "";
-    return { work: { ...unit, translation: "", modelText, tokens }, restore, ready };
+    const alone = joined ? { before: undefined, after: undefined, context: undefined, foreignNumbers: undefined } : {};
+    return { work: { ...unit, ...alone, translation: "", modelText, tokens, ...(joined ? { bridge: { ...unit.bridge, ownedText: modelText } } : {}) }, restore, ready };
   }
   DeepRead.ParallelTerms = { supported, shortLabels, candidates, extract, userTerms, setUserTerm, compile, constrain, preview };
 })();

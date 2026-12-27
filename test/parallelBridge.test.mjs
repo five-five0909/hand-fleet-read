@@ -198,3 +198,74 @@ assert.equal(B.joinFragments("In our experiments,", "we scale compute."), "In ou
 }
 
 console.log("PASS parallelBridge: cross-page/column seam detection, hyphenation, absorb/split modes, faint markers, token isolation, guards, and cache round-trip passed");
+
+// ---- Two pages translated side by side share one joined sentence ----
+{
+  const { D: R } = await import("./translationSpeed.test.mjs");
+  const FORWARD = {
+    0: ["We first describe the data and how it was collected over several years.", "Then the random variable of interest that we defined above in this chapter for later use"],
+    1: ["is such that its distribution converges to a normal distribution.", "The next paragraph is complete and has nothing to do with the previous page."]
+  };
+  const BACKWARD = {
+    0: ["We first describe the data and how it was collected over several years.", "Then the random variable"],
+    1: ["of interest that we defined above in this chapter for later use has a distribution that converges to a normal distribution.", FORWARD[1][1]]
+  };
+  const make = (PAGES, index) => ({ index, language: "zh", fingerprint: "f", view: [0, 0, 600, 800], units: PAGES[index].map((text, i) =>
+    unit(text, index ? [50, 720 - i * 60, 500, 760 - i * 60] : [50, 100 - i * 60, 500, 140 - i * 60], { id: `${index}.${i}` })) });
+  const scenario = async (pages, { delay = [0, 0], restart = false } = {}) => {
+    const at = (index) => make(pages, index);
+    const saved = new Map();
+    const key = (u) => u.id;
+    const reader = Object.create(R.ParallelReader.prototype);
+    Object.defineProperty(reader, "legacyData", { value: null });
+    const load = (page) => { for (const u of page.units) Object.assign(u, saved.get(key(u)) || {}); return page; };
+    Object.assign(reader, { count: 2, status: {}, session: { pdfAdapter: () => ({ pdfDocument: { getPageData: async () => ({ chars: [] }) } }) }, stageLog: [], parsed: { items: [] },
+      async checkpoint(page, units) { await new Promise((r) => setTimeout(r, 1)); for (const u of units) if (u.translation) saved.set(key(u), { translation: u.translation, bridge: u.bridge }); },
+      async loadNeighbourPage(index) { return load(at(index)); } });
+    const request = async ({ messages }) => {
+      const text = messages[0].content, rows = JSON.parse(text.slice(text.indexOf("\n") + 1));
+      await new Promise((r) => setTimeout(r, rows.some((r) => String(r.id).startsWith("owner")) ? 12 : 3));
+      return { content: JSON.stringify({ translations: rows.map((r) => ({ id: r.id, translation: /random variable/.test(r.source_text) && /converges/.test(r.source_text)
+        ? "整句：随机变量的分布收敛于正态分布，这里给出它的完整说明和用途。" : "单独的一段译文，内容足够长，可以通过完整性检查，不会被拒绝。" })) }) };
+    };
+    const signal = new AbortController().signal;
+    await Promise.all([0, 1].map(async (index) => {
+      await new Promise((r) => setTimeout(r, delay[index]));
+      // Retranslating empties a page right before its turn, also of what the neighbour just wrote.
+      if (restart) for (const u of at(index).units) saved.delete(key(u));
+      await reader.translatePageText(restart ? at(index) : load(at(index)), signal, 4, [], null, request);
+    }));
+    return saved;
+  };
+  for (const pages of [FORWARD, BACKWARD]) for (const options of [{}, { delay: [0, 5] }, { delay: [5, 0] }, { delay: [0, 60] }, { delay: [60, 0] },
+    { restart: true }, { restart: true, delay: [0, 8] }, { restart: true, delay: [8, 0] }, { restart: true, delay: [0, 60] }, { restart: true, delay: [60, 0] }]) {
+    const saved = await scenario(pages, options), left = saved.get("0.1"), right = saved.get("1.0");
+    const joined = /^整句/.test(left.translation) || /^整句/.test(right.translation);
+    const pointer = [left, right].some((row) => row.bridge?.kind === "absorbed");
+    assert.ok(!pointer || joined, "half a sentence was lost: " + JSON.stringify({ options, left, right }));
+    assert.ok(joined && pointer && [left, right].some((row) => row.bridge?.kind === "owner"), "a half may only point to the other page when that page has the sentence: " + JSON.stringify({ options, left, right }));
+  }
+}
+
+// ---- Halves lost by earlier versions ----
+{
+  const row = (id, text, extra = {}) => ({ identity: id, contract: id, text, at: 1000, ...extra });
+  const link = (kind, peerPage, extra = {}) => ({ kind, dir: "prev", peerPage, label: "↑ 接上页", version: 1, ...extra });
+  const mend = (pages, options) => B.mend(new Map(Object.entries(pages).map(([k, v]) => [Number(k), v])), options);
+  const lone = [row("a", "上一页自己译的")];
+  assert.equal(mend({ 0: [row("a", "整句", { bridge: link("owner", 1) })], 1: [row("b", "↑ 接上页", { bridge: link("absorbed", 0) })] }).size, 0, "an intact pair stays");
+  let out = mend({ 0: lone, 1: [row("b", "↑ 接上页", { bridge: link("absorbed", 0) })] }).get(1)[0];
+  assert.ok(out.lost && out.at > 1000 && out.identity === "b");
+  const fresh = unit("b text long enough", [0, 0, 10, 10]);
+  const [record] = P.records([{ ...fresh, translation: "x" }]);
+  P.hydrate([fresh], [{ ...record, text: "↑ 接上页", bridge: link("absorbed", 0), lost: true }]);
+  assert.equal(fresh.translation, "", "a lost half counts as untranslated");
+  out = mend({ 0: lone, 1: [row("b", "其实已经译好的半句", { bridge: link("absorbed", 0), replaces: "↑ 接上页" })] }).get(1)[0];
+  assert.ok(out.text === "其实已经译好的半句" && !out.bridge && !out.lost && !out.replaces, "a translation hidden behind the pointer comes back");
+  out = mend({ 0: [row("a", "只有本页", { bridge: link("owner", 1), replaces: "拼好的整句" })], 1: [row("b", "↑ 接上页", { bridge: link("absorbed", 0) })] });
+  assert.ok(out.get(0)[0].text === "拼好的整句" && out.get(0)[0].bridge.version === 2 && !out.has(1));
+  assert.equal(mend({ 1: [row("b", "↑ 接上页", { bridge: link("absorbed", 0), at: 5000 })] }, { before: 4000 }).size, 0, "a page being translated right now is left alone");
+  assert.equal(mend({ 0: [row("a", "手改过", { manual: true })], 1: [row("b", "↑ 接上页", { bridge: link("absorbed", 0) })] }).size, 0);
+  assert.ok(mend({ 1: [row("b", "前半段", { bridge: link("suffix", 2) })] }).get(1)[0].lost);
+}
+console.log("parallelBridge: shared and lost halves ok");

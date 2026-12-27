@@ -31,6 +31,21 @@
    * Sends translation requests, at most `limit` at a time. `gate` belongs to a task in the task list:
    * it holds requests back while the queue is paused and knows what is still being waited for.
    */
+  /** The strips between the printed lines of one passage. Tips of letters reach into them. */
+  function lineGaps(rects, angle) {
+    if (angle !== 0 || rects.length < 2) return [];
+    const lines = [...rects].sort((a, b) => a.top - b.top), gaps = [];
+    for (const [i, below] of lines.entries()) {
+      const above = lines.slice(0, i).reverse().find((r) => r.left < below.left + below.width && r.left + r.width > below.left);
+      if (!above) continue;
+      const top = above.top + above.height, height = below.top - top;
+      if (height <= 0 || height > Math.min(above.height, below.height) * 0.8) continue;
+      const left = Math.min(above.left, below.left);
+      gaps.push({ left, top, width: Math.max(above.left + above.width, below.left + below.width) - left, height, of: rects.indexOf(below) });
+    }
+    return gaps;
+  }
+
   function translationTransport(limit, signal, gate = null) {
     let slots = limit;
     const config = DeepRead.prefs.llmConfig();
@@ -133,6 +148,7 @@
         const id = fingerprint ? await DeepRead.Papers.identify(this.session, fingerprint) : "";
         // Not awaited: the page shows at once and reloads if the cloud has something newer.
         void DeepRead.AutoSync?.opened(id);
+        if (fingerprint) await this.mendPaper(fingerprint, language).catch((error) => DeepRead.log("Joined sentences not checked", String(error)));
         const provider = DeepRead.RangeParser.layoutKey();
         const [entries, layouts] = fingerprint ? await Promise.all([
           DeepRead.Papers.translations(id, fingerprint, language, this.cacheSuffix || ""),
@@ -148,6 +164,23 @@
       const loaded = await promise;
       if (this.paper === paper) Object.assign(paper, loaded);
       return loaded;
+    }
+
+    /** Sentences lost between two pages by earlier versions: brought back, or shown as still to translate. */
+    async mendPaper(fingerprint, language) {
+      if (this.book || this.pageJob) return;
+      const suffix = this.cacheSuffix || "", { key } = this.session;
+      const pages = await DeepRead.Store.joinedPages(key, fingerprint, language + suffix);
+      if (!pages.size) return;
+      const rowsOf = (data) => (Array.isArray(data) ? data : data.translations || []);
+      const changed = PLAN.bridge.mend(new Map([...pages].map(([index, data]) => [index, rowsOf(data)])), { before: Date.now() - 600000 });
+      const lost = {};
+      for (const [index, rows] of changed) {
+        await DeepRead.Store.mergeComparisonTranslations(key, fingerprint, slotFor(index, language, suffix), rows, pages.get(index));
+        if (rows.some((row) => row.lost)) lost[index] = false;
+      }
+      if (Object.keys(lost).length && this.count) await DeepRead.Store.markPages(key, fingerprint, language, suffix, this.count, lost);
+      if (changed.size) DeepRead.log("Joined sentences checked", `${changed.size} page(s) corrected`);
     }
 
     /**
@@ -890,11 +923,10 @@
         this.session.pdfAdapter().pdfDocument.getPageData({ pageIndex: index }),
         annotationsTask,
         parseLoadTask,
-        DeepRead.Store.comparisonData(this.session.key, fingerprint, slot),
+        this.loadPaper(fingerprint, language).then(() => DeepRead.Store.comparisonData(this.session.key, fingerprint, slot)),
         DeepRead.Store.hasComparisonBackup(this.session.key, fingerprint, slot),
         DeepRead.PaperStyles.resolve(this.session),
         DeepRead.PaperType.ready(surface.doc, language),
-        this.loadPaper(fingerprint, language),
         enrichTask
       ]);
       if (token.signal.aborted) return;
@@ -1112,6 +1144,7 @@
           PLAN.hydrate(page.units, saved);
         }
       }
+      this.addPassages(page, saved);
       page.adopted = PLAN.adopt(page.units, this.paper?.library, {
         index: page.index, resetAt: page.saved?.resetAt, entries: Array.isArray(saved) ? saved : [] });
       if (page.styleProfile) {
@@ -1177,7 +1210,7 @@
           if (signal.aborted || !this.root || this.page !== page) return;
         }
         this.paint();
-      } else this.native?.accept(page);
+      } else this.native?.refresh(page);
     }
 
     async reviseTranslation(page, unit, value, undo = false) {
@@ -1386,6 +1419,22 @@
       }
     }
 
+    /** Text the parser left out, which the reader asked for with the right-click menu. */
+    addPassages(page, saved) {
+      const items = new Map([...(Array.isArray(saved) ? saved : []).map((row) => row.added), ...(page.added || [])].filter(Boolean).map((item) => [item.id, item]));
+      for (const item of items.values()) {
+        const hits = (a, b) => a && b && a[0] < b[2] - 1 && a[2] > b[0] + 1 && a[1] < b[3] - 1 && a[3] > b[1] + 1;
+        const units = PLAN.plan({ items: [item], chars: page.chars, view: page.view, language: page.language, paragraphs: [], nativeParser: true });
+        for (const unit of units) {
+          if (page.units.some((other) => (other.rects || [other.rect]).some((rect) => (unit.rects || [unit.rect]).some((own) => hits(own, rect))))) continue;
+          unit.added = item;
+          unit.recoveredProse = true;
+          page.units.push(unit);
+          PLAN.hydrate([unit], saved);
+        }
+      }
+    }
+
     async translateUnits(page, signal, concurrency, glossary, selection, request, partials = null) {
       if (page.bibliographyOnly) return;
       await this.preparePanelColors(page,signal);
@@ -1453,49 +1502,84 @@
       if (!BRIDGE || !DeepRead.LLM.isConfigured() || page.bibliographyOnly || !page.units?.length) return found;
       const height = (p) => p.height || p.view?.[3] || 0;
       const open = (unit) => unit && !unit.translation && !unit.bridge?.kind;
+      const single = (unit) => ({ ...unit, translation: "", bridge: null });
       // 1. Same-page cross-column broken sentences (e.g. foot of left column -> head of right column).
       for (const seam of BRIDGE.findCrossColumnSeams(page.units, { pageIndex: page.index, pageHeight: height(page) }))
-        if (!seam.left.translation || !seam.right.translation) found.push({ seam, peerPage: null, own: [seam.left, seam.right] });
+        if (!seam.left.translation || !seam.right.translation) found.push({ seam, peerPage: null, left: seam.left, right: seam.right, own: [seam.left, seam.right] });
       // 2. Current page tail -> next page head. 3. Previous page tail -> current page head
       // (also heals a previous page translated on its own).
       const lastBody = (units) => [...units].reverse().find(BRIDGE.isBody);
       for (const step of [1, -1]) {
         const index = page.index + step;
         const own = step > 0 ? lastBody(page.units) : page.units.find(BRIDGE.isBody);
-        if (!open(own) || index < 0 || index >= this.count || (selection && !selection.has(index))) continue;
+        if (!open(own) || index < 0 || index >= this.count) continue;
         const peerPage = await this.loadNeighbourPage(index, page, partials).catch(() => null);
         if (signal.aborted) return found;
         const peer = peerPage && (step > 0 ? peerPage.units.find(BRIDGE.isBody) : lastBody(peerPage.units));
-        if (!peer || peer.manual || peer.bridge?.kind) continue;
+        if (!peer || peer.manual) continue;
+        // The neighbour was joined with this passage before. Its half has to follow, also outside the chosen pages.
+        const tied = !!peer.bridge?.kind && peer.bridge.peerPage === page.index && /^(?:prev|next)$/u.test(peer.bridge.dir) && (peer.bridge.dir === "prev") === (step > 0);
+        if (!tied && (peer.bridge?.kind || (selection && !selection.has(index)))) continue;
         const [left, right] = step > 0 ? [page, peerPage] : [peerPage, page];
-        const seam = BRIDGE.findCrossPageSeam(left.units, right.units, {
+        const units = (p) => (p === peerPage ? p.units.map((unit) => (unit === peer ? single(unit) : unit)) : p.units);
+        const seam = BRIDGE.findCrossPageSeam(units(left), units(right), {
           leftPageIndex: left.index, rightPageIndex: right.index, leftHeight: height(left), rightHeight: height(right)
         });
-        if (seam) found.push({ seam, peerPage, own: [own] });
+        const needy = tied && ["absorbed", "prefix", "suffix"].includes(peer.bridge.kind);
+        if (seam || needy) found.push({ seam, peerPage, own: [own], needy, ...(step > 0 ? { left: own, right: peer } : { left: peer, right: own }) });
       }
       return found;
     }
 
-    async stitchPageSeams(page, seams, signal, request) {
-      this._stitchLocks ??= new Set();
-      for (const { seam, peerPage, own } of seams) {
+    /**
+     * Joins each broken sentence once per run. Pages are translated side by side, and both pages of a
+     * seam come here: the first one asks the model, the other one waits for that answer and uses it.
+     * A page that goes its own way instead would overwrite the sentence and lose half of it.
+     */
+    async stitchPageSeams(page, seams, signal, request, alone) {
+      const runs = (this._seams ??= new WeakMap());
+      if (!runs.has(request)) runs.set(request, new Map());
+      const jobs = runs.get(request);
+      const state = ({ translation, bridge }) => ({ translation, bridge, termBase: undefined, loose: false });
+      for (const { seam, peerPage, own, left, right, needy } of seams) {
         if (signal.aborted) return;
         // An earlier seam may have finished this passage already.
-        if (peerPage ? own[0].translation || own[0].bridge?.kind : seam.left.translation && seam.right.translation) continue;
-        const lockKey = `${page.fingerprint}:${seam.leftPageIndex}:${seam.rightPageIndex}:${seam.kind}:${seam.left.source.slice(-24)}:${seam.right.source.slice(0, 24)}`;
-        if (this._stitchLocks.has(lockKey)) continue;
-        this._stitchLocks.add(lockKey);
-        try {
-          const result = await DeepRead.ParallelBridge.stitch(seam, { language: page.language, request, signal });
+        if (own.every((unit) => unit.translation || unit.bridge?.kind)) continue;
+        const peer = peerPage && (own[0] === left ? right : left);
+        let done = null, first = false;
+        if (seam) {
+          const id = `${page.fingerprint}:${seam.leftPageIndex}:${seam.rightPageIndex}:${seam.kind}:${seam.left.source.slice(-24)}:${seam.right.source.slice(0, 24)}`;
+          if (!jobs.has(id)) {
+            first = true;
+            const job = (async () => {
+              const copy = { ...seam, left: { ...seam.left }, right: { ...seam.right } };
+              const result = await DeepRead.ParallelBridge.stitch(copy, { language: page.language, request, signal });
+              return result?.applied ? { left: state(copy.left), right: state(copy.right) } : null;
+            })();
+            job.catch(() => {});
+            jobs.set(id, job);
+          }
+          try { done = await jobs.get(id); }
+          catch (error) {
+            if (error?.name === "AbortError" || signal.aborted) throw error;
+            DeepRead.log("Cross-page bridge skipped; falling back to context", String(error));
+          }
           if (signal.aborted) return;
-          if (!result?.applied) continue;
+        }
+        if (done) {
+          Object.assign(left, done.left);
+          Object.assign(right, done.right);
           await this.checkpoint(page, own, signal);
-          if (peerPage) await this.checkpoint(peerPage, [peerPage.index > page.index ? seam.right : seam.left], signal);
-        } catch (error) {
-          if (error?.name === "AbortError" || signal.aborted) throw error;
-          DeepRead.log("Cross-page bridge skipped; falling back to context", String(error));
-        } finally {
-          this._stitchLocks.delete(lockKey);
+          // The other page saves its own half when it comes here. This is for pages that do not.
+          if (peer && first) await this.checkpoint(peerPage, [peer], signal)
+            .catch((error) => DeepRead.log("Other half of a sentence not saved", String(error)));
+        } else if (needy && alone) {
+          // No longer joined: the neighbour only holds a pointer to words this page will not repeat.
+          Object.assign(peer, { translation: "", bridge: null, termBase: undefined });
+          await alone(peerPage, peer).catch((error) => {
+            if (signal.aborted) throw error;
+            DeepRead.log("Other half of a sentence not translated", String(error));
+          });
         }
       }
     }
@@ -1573,7 +1657,8 @@
       const pass = (units, quiet) => this.translatePassages(page, units, { signal, concurrency, glossary, selection, request, context, totals, quiet });
       const body = page.units.filter((u) => !held.has(u));
       const seams = async () => {
-        await this.stitchPageSeams(page, found, signal, request);
+        await this.stitchPageSeams(page, found, signal, request, (other, unit) =>
+          this.translatePassages(other, [unit], { signal, concurrency: 1, glossary, selection, request, context: other.context, totals, quiet: true }));
         // Whatever could not be joined is translated on its own.
         if (!signal.aborted) await pass([...held], body.some((u) => !u.translation));
       };
@@ -1627,6 +1712,7 @@
         context,
         concurrency,
         request,
+        free: true,
         onStage: (ev) => {
           if (ev.step === "done") {
             totals.translated += ev.translated;
@@ -1649,6 +1735,7 @@
             if (!entry) return u;
             if (entry.restore) entry.unit.termBase ||= entry.unit.translation;
             entry.unit.translation = entry.restore ? entry.restore(u.translation) : u.translation;
+            if (u.loose || entry.unit.loose) entry.unit.loose = !!u.loose;
             return entry.unit;
           });
           return this.checkpoint(page, accepted, signal);
@@ -1975,7 +2062,6 @@
           if (selected.some(i => !partials.has(i))) throw Object.assign(new Error(tr("请先在设置中填写 PaddleOCR 的 AI Studio Token。", "Enter the PaddleOCR AI Studio token in settings.")), { setup: true });
         }
         if (restart) {
-          this._stitchLocks?.clear();
           if (!DeepRead.LLM.isConfigured()) throw Object.assign(new Error(DeepRead.t("error.noLLM")), { setup: true });
           this.status.textContent = tr("正在准备重新翻译所选页…", "Preparing to retranslate the selected pages…");
           // Only clear paper-level terms on full-document restart; per-page caches are
@@ -2364,6 +2450,15 @@
       const kx = canvas.width / page.width, ky = canvas.height / page.height;
       const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const notes = [], frames=[];
+      const eraseGaps = (rects, patches, colors, angle) => {
+        if (patches.some(Boolean)) return;
+        for (const gap of lineGaps(rects, angle)) {
+          const x = Math.floor(gap.left * kx), y = Math.floor(gap.top * ky);
+          ctx.fillStyle = `rgb(${colors[gap.of].join(",")})`;
+          ctx.fillRect(x, y, Math.ceil((gap.left + gap.width) * kx) - x, Math.ceil((gap.top + gap.height) * ky) - y);
+          page.dirtyRects.push(gap);
+        }
+      };
       for (const [sourceIndex, u] of page.units.entries()) {
         if (!u.translation) continue;
         // A fully protected native unit (for example a file tree) already
@@ -2422,6 +2517,7 @@
             ctx.fillStyle = `rgb(${colors[i].join(",")})`;
             ctx.fillRect(...masks[i]);
           }
+          eraseGaps(rects, patches, colors, angle);
           continue;
         }
         const originalFragment = hdoc.importNode(this.session.overlay._translationContent(u, u.translation, page.language), true);
@@ -2530,6 +2626,7 @@
           ctx.fillStyle = `rgb(${colors[i].join(",")})`;
           ctx.fillRect(...masks[i]);
         }
+        if (!artwork) eraseGaps(rects, patches, colors, angle);
         if (u.markerRect && !type) {
           const m=project(u.markerRect,page.transform), x=Math.max(0,Math.floor(m.left*kx)-1), y=Math.max(0,Math.floor(m.top*ky)-1);
           const w=Math.ceil((m.left+m.width)*kx)-x+1, ht=Math.ceil((m.top+m.height)*ky)-y+1;
@@ -2775,7 +2872,6 @@
           }
         }
         if (fresh) {
-          this._stitchLocks?.clear();
           await DeepRead.Store.saveComparisonData(this.session.key, fingerprint, "terms:v1:" + language + suffix, null);
           this.termCache = null;
         }

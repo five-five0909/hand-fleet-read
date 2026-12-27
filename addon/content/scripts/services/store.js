@@ -190,6 +190,21 @@ DeepRead.Store = {
     return !!(await this.db.valueQueryAsync("SELECT 1 FROM comparison_cache WHERE attachment_key=? LIMIT 1", [key]));
   },
 
+  /** Saved pages of one attachment that hold joined sentences: Map(page index → payload). */
+  async joinedPages(key, fingerprint, ending) {
+    const primary = this._primaryFingerprint(fingerprint), pages = new Map();
+    const rows = await this.db.queryAsync(
+      "SELECT slot, fingerprint, payload FROM comparison_cache WHERE attachment_key=? AND slot >= 'page:' AND slot < 'page;' AND instr(payload, '\"bridge\"') > 0", [key]);
+    for (const row of rows || []) {
+      const [, index, rest] = /^page:(\d+):(.+)$/u.exec(String(row.slot)) || [];
+      const stored = String(row.fingerprint);
+      if (rest !== ending || !(stored === fingerprint || (primary && this._primaryFingerprint(stored) === primary))) continue;
+      const data = this._parseJSON(row.payload, row.slot);
+      if (data) pages.set(Number(index), data);
+    }
+    return pages;
+  },
+
   async deleteComparisonData(key) {
     await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=?", [key]);
   },

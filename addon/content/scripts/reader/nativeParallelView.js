@@ -194,6 +194,14 @@
           this._pendingHover = null;
           this.clearHighlight();
         };
+        // Zotero builds its menu right after these events and does not say which page it is for.
+        // Zotero 7 does so when the button goes down; on Windows "contextmenu" only comes when it goes up.
+        const menu = (e) => { if (e.button === 2 || e.type === "contextmenu") this.menuTarget = { found: this.locate(side, e), at: Date.now() }; };
+        const menuWin = view.container.ownerDocument.defaultView;
+        for (const type of ["pointerdown", "contextmenu"]) {
+          menuWin.addEventListener(type, menu, true);
+          this.cleanup.push(() => menuWin.removeEventListener(type, menu, true));
+        }
         // Zotero's text and annotation layers can stop the bubbling event.
         view.container.addEventListener("pointermove", queueHighlight, true);
         view.container.addEventListener("click", activate, true);
@@ -586,6 +594,12 @@
       s.more.textContent = pending ? tr("查看待译/完整译文", "Pending / full passages") + " (" + count + ")"
         : tr("完整译文", "Full passages") + " (" + count + ")";
     }
+    /** Show what was just saved for this page, whichever copy of it was worked on. */
+    refresh(page) {
+      const surface = this.pages.get(page.index);
+      if (surface?.page === page) this.reader.paintSurface(surface);
+      else this.accept(page);
+    }
     accept(page) {
       const surface = this.pages.get(page.index);
       if (!surface || surface.page === page) return;
@@ -608,21 +622,15 @@
       this.marked = null;
       this.markedSentence = -1;
     }
-    highlight(side, event) {
-      if (this.mode !== "parallel") return;
+    /** The page and the painted passage under the pointer, in page coordinates. */
+    locate(side, event) {
       const node = event.target.closest?.(".page[data-page-number]");
       const index = Number(node?.dataset.pageNumber) - 1,
         s = this.pages.get(index);
-      if (!s?.page || !node.clientWidth || !node.clientHeight) {
-        this.clearHighlight();
-        return;
-      }
+      if (!s?.page || !node.clientWidth || !node.clientHeight) return null;
       const views = [this.left.pdfViewer,this.right.pdfViewer].map(v=>v.getPageView(index));
       const pages = views.map(view=>view?.div);
-      if (!pages.every(div => div?.clientWidth && div.clientHeight)) {
-        this.clearHighlight();
-        return;
-      }
+      if (!pages[1]) return null;
       const blocks = event.type === "click" || !s._blocks
         ? (s._blocks = [...s.target.stage.querySelectorAll(".dr-parallel-text[data-source-rect]")]) : s._blocks;
       const {width,height} = s.page;
@@ -654,8 +662,17 @@
         if (!block && hit && (!hit.dataset.paintRects || painted(hit).some(contains))) block = hit;
         if (!block) block = blocks.find(b => painted(b).some(contains));
       }
+      return { index, s, pages, blocks, width, height, ink, x, y, contains, source, targetRect, painted, block };
+    }
+    highlight(side, event) {
+      if (this.mode !== "parallel") return;
+      const found = this.locate(side, event);
+      if (!found?.block || !found.pages.every(div => div?.clientWidth && div.clientHeight)) {
+        this.clearHighlight();
+        return;
+      }
+      const { index, s, pages, blocks, width, height, ink, contains, source, targetRect, painted, block } = found;
       const activated = event.type === "click";
-      if (!block) { this.clearHighlight(); return; }
       const fragments = block.dataset.sourceUnit === undefined ? [block] :
         blocks.filter(b=>b.dataset.sourceUnit===block.dataset.sourceUnit);
       let sentence = -1;

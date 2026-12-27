@@ -5,6 +5,11 @@
   const value = (c) => String(c.u ?? c.c ?? "");
   const mathFont = (name) =>
     /CMMI|CMSY|CMEX|MS[AB]M|rsfs|txsy|wasy|stmary|math|symbol|StandardSym/i.test(name || "");
+  // TeX draws the big operators and tall delimiters of its extension fonts below their baseline, while some
+  // PDFs report them above it: the picture of the formula then holds the line above and is shrunk to fit.
+  const hanging = (c) => /(?:CM|MT|TX|PX|EU)EX|Math-?Extension/iu.test(c.fontName || "") && c.rect && !c.rotation && !c.diagonal &&
+    Number.isFinite(c.baseline) && c.fontSize > 0 && (c.rect[1] + c.rect[3]) / 2 > c.baseline;
+  const inkRect = (c) => (hanging(c) ? [c.rect[0], c.baseline - c.fontSize * 1.12, c.rect[2], c.baseline] : c.rect);
   const isHan = (lang) => /^zh(?:-|$)/i.test(lang);
   // Shift the decimal point without rounding exact counts or dropping the
   // written precision of a quantity such as “3.30 billion”.
@@ -281,11 +286,14 @@
       if (b - a > 1 && !roles[b - 1].seed && /^[aAI]$/.test(value(chars[b - 1])) && chars[b - 2].spaceAfter) b--;
       if (a < b && roles.slice(a, b).some((r) => r.seed)) {
         const run = chars.slice(a, b),
-          rect = DeepRead.Overlay.unionRect(run.map((c) => c.rect).filter(Boolean));
+          rect = DeepRead.Overlay.unionRect(run.map(inkRect).filter(Boolean));
         if (rect) {
           const body = run.filter((c,k) => !roles[a+k].script && Number.isFinite(c.baseline));
           const base =
             body[0]?.baseline ?? run.find((c) => Number.isFinite(c.baseline))?.baseline ?? rect[1] + size * 0.2;
+          // Only the picture stands on this line; the label above keeps naming the formula as it was saved.
+          const upright = body.find((c) => !hanging(c)) || run.find((c) => Number.isFinite(c.baseline) && !hanging(c));
+          const standing = !run.some(hanging) ? base : upright ? upright.baseline : base - size * 0.75;
           const clip = rect.slice();
           // Delimiters such as TeX's tall parentheses may be drawn by paths or lack
           // Unicode. Include the ink in the gap, stopping before neighbouring prose.
@@ -296,8 +304,15 @@
             next?.rect && !run.at(-1).lineBreakAfter ? next.rect[0] - size * 0.035 : rect[2] + size * 0.12;
           clip[0] = Math.min(rect[0], Math.max(rect[0] - size * 0.8, left));
           clip[2] = Math.max(rect[2], Math.min(rect[2] + size * 0.8, right));
-          clip[1] -= size * 0.1;
-          clip[3] += size * 0.1;
+          // The margin above and below ends short of the neighbouring lines.
+          let floor = rect[1] - size * 0.1, ceiling = rect[3] + size * 0.1;
+          for (const c of chars) {
+            if (!c.rect || c.rect[2] < clip[0] || c.rect[0] > clip[2]) continue;
+            if (c.rect[3] <= rect[1]) floor = Math.max(floor, c.rect[3] + size * 0.1);
+            else if (c.rect[1] >= rect[3]) ceiling = Math.min(ceiling, c.rect[1] - size * 0.1);
+          }
+          clip[1] = Math.min(rect[1], floor);
+          clip[3] = Math.max(rect[3], ceiling);
           let label = "",
             script = "";
           for (const [k,c] of run.entries()) {
@@ -322,7 +337,7 @@
             display: ocr?.get(chars[a])?.tex || label,
             rect,
             clip,
-            baseline: base
+            baseline: standing
           });
         }
       }
@@ -676,6 +691,14 @@
         break;
       }
     }
+    // A lone "=" that stands right before its value, left out together with the space between them.
+    for (const [at, token] of expected.entries()) {
+      const next = expected[at + 1];
+      if (actual.includes(token.id) || !next || token.kind !== "math" || /[\p{L}\d]/u.test(token.display || "")) continue;
+      if (!new RegExp(token.id + "\\s*" + next.id, "u").test(unit.modelText || "") || actual.filter((id) => id === next.id).length !== 1) continue;
+      text = text.replace(next.id, token.id + " " + next.id);
+      actual = text.match(pattern) || [];
+    }
     // Chinese may name a variable a second time where English says "it".
     for (const token of expected) {
       if (token.kind !== "math" || actual.filter((id) => id === token.id).length < 2) continue;
@@ -693,10 +716,16 @@
     return false;
   }
 
+  // A panel label "(a)", an index letter or a bare number reads the same in every language.
+  function untranslatable(unit) {
+    const words = String(unit.modelText || unit.source || "").replace(pattern, " ").match(/\p{L}+/gu) || [];
+    return words.length <= 3 && words.every((w) => /^[\p{Script=Latin}\p{Script=Greek}]$/u.test(w));
+  }
+
   // Match copied prose against this source. Method names, citations and formula
   // identifiers can legitimately remain Latin in the middle of a Chinese sentence.
   function copiedEnglish(unit, translation) {
-    if (!isHan(unit.language) || unit.verbatim) return false;
+    if (!isHan(unit.language) || unit.verbatim || untranslatable(unit)) return false;
     const clean = s => (s || "").replace(pattern, " ").replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+/giu, " ")
       .replace(/`[^`\n]+`/gu, " ").replace(/\*/gu, "");
     const source = clean(unit.modelText || unit.source);
@@ -803,6 +832,23 @@
   }
   const valid = (unit, text) => !issue(unit, text);
 
+  /** The passage with its formulas and numbers written out, for a model that keeps losing the placeholders. */
+  const writtenOut = (unit) => (unit.modelText || unit.styled || unit.source).replace(pattern, (id) => {
+    const token = (unit.tokens || []).find((t) => t.id === id);
+    if (!token) return "";
+    const tex = String(token.display || token.source).trim();
+    return token.kind === "math" && !/^\$|^\\\(/u.test(tex) ? "$" + tex + "$" : tex;
+  });
+  /** Is every number and formula of the passage in this translation, as a placeholder or written out? */
+  function keepsValues(unit, text) {
+    const tokens = unit.tokens || [], spelled = (s) => s.replace(pattern, (id) => " " + (tokens.find((t) => t.id === id)?.display || "") + " ");
+    const digits = (s) => s.normalize("NFKC").replace(/(?<=\d),(?=\d{3})/gu, "").match(/\d+(?:\.\d+)*/gu) || [];
+    const given = spelled(text), have = new Set(digits(given));
+    if (!digits(spelled(unit.modelText || unit.source || "")).every((n) => have.has(n))) return false;
+    return tokens.every((t) => t.kind !== "math" || text.includes(t.id) ||
+      (String(t.display).replace(/\\[a-z]+/giu, " ").match(/[\p{Script=Latin}\p{Script=Greek}]/gu) || []).every((letter) => given.includes(letter)));
+  }
+
   function fromLegacy(unit, translation) {
     if (!translation) return "";
     if (translation.match(pattern)?.length) return "";
@@ -836,5 +882,5 @@
       .replace(/[ˆˇ˘˙˚˜]/gu, "")
       .replace(/[^\p{L}\p{N}]/gu, "");
   }
-  DeepRead.ParallelInline = { describe, valid, issue, lostEmphasis, heal, fromLegacy, alignOCR, geometryText, numbers };
+  DeepRead.ParallelInline = { untranslatable, writtenOut, keepsValues, describe, valid, issue, lostEmphasis, heal, fromLegacy, alignOCR, geometryText, numbers };
 })();

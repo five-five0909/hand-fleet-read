@@ -1673,7 +1673,14 @@
           u.rect.every((v, i) => Math.abs(v - rect[i]) <= (i === 2 ? u.size * 1.15 : 0.75)));
         if (candidates.length === 1) cached = candidates[0].entry;
       }
-      if (!cached) continue;
+      if (!cached || cached.lost) continue;
+      if (cached.loose && typeof cached.text === "string" && cached.text.trim()) {
+        // Without placeholders the text stands for itself.
+        if (/⟦D+\d+⟧/u.test(cached.text) && cached.contract !== wantContract) continue;
+        u.translation = cached.text;
+        u.loose = true;
+        continue;
+      }
       if (cached.bridge?.kind === "absorbed" && typeof cached.text === "string" && cached.text.trim()) {
         u.translation = cached.text;
         u.bridge = cached.bridge;
@@ -1730,7 +1737,7 @@
     for (const item of entries || []) {
       const { entry } = item;
       // A stitched sentence also carries words of its neighbour. It only fits the same two frames.
-      if (entry.bridge || entry.retainedOriginal || entry.codeVerbatim || !entry.text.trim()) continue;
+      if (entry.bridge || entry.lost || entry.loose || entry.retainedOriginal || entry.codeVerbatim || !entry.text.trim()) continue;
       let parts;
       try { parts = JSON.parse(entry.contract); } catch { continue; }
       if (!Array.isArray(parts) || !Array.isArray(parts[1])) continue;
@@ -1794,6 +1801,8 @@
       ...(u.bridge ? {bridge:u.bridge} : {}),
       ...(u.codeVerbatim ? {codeVerbatim:true} : {}),
       ...(u.retainedOriginal ? {retainedOriginal:true} : {}),
+      ...(u.loose ? {loose:true} : {}),
+      ...(u.added ? {added:u.added} : {}),
       ...(u.manual ? {manual:true,revisions:u.revisions} : {}) }));
   }
 
@@ -1877,19 +1886,47 @@
   }
 
   function translationIssue(unit, text = unit.translation) {
-    if (unit.bridge?.kind === "absorbed" || unit.codeVerbatim || unit.retainedOriginal) return text?.trim() ? "" : "empty";
+    if (unit.bridge?.kind === "absorbed" || unit.codeVerbatim || unit.retainedOriginal || unit.loose) return text?.trim() ? "" : "empty";
+    // A joined sentence rightly carries the numbers of its other half.
+    if (unit.foreignNumbers && ["owner", "split"].includes(unit.bridge?.kind)) unit = { ...unit, foreignNumbers: undefined };
     return DeepRead.ParallelInline.issue(unit, text) || (coversProse(unit, text) ? "" : "coverage");
   }
 
-  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, onStage, preview=false, limits }) {
+  /**
+   * For a passage whose placeholders the model keeps losing: the same text with its formulas written out.
+   * What matches the source becomes a placeholder again and is shown as printed. Null when even that is not usable.
+   * `strict`: every number and formula has to be there, for passages nobody looks at while they are translated.
+   */
+  async function translateFreely(unit, { language, signal, request, strict = false }) {
+    const INLINE = DeepRead.ParallelInline;
+    const [reply] = await DeepRead.TranslationLayout.requestUnits(
+      [{ id: "p:u0", kind: unit.title ? "heading" : unit.role || "paragraph", source_text: INLINE.writtenOut(unit) }],
+      { request, targetLang: language, signal });
+    const known = new Set((unit.tokens || []).map((t) => t.id));
+    const text = String(INLINE.heal(unit, String(reply?.translation || "").replace(/⟦D+\d+⟧/gu, "")) || "").replace(/⟦D+\d+⟧/gu, (id) => (known.has(id) ? id : "")).trim();
+    if (!text) return null;
+    const issue = translationIssue(unit, text);
+    if (!issue) return { translation: text, loose: false };
+    if (/^zh/iu.test(language) && !/\p{Script=Han}/u.test(text)) return null;
+    if (strict && (!["placeholders", "placeholder_markup", "protected_value"].includes(issue) || !coversProse(unit, text) || !INLINE.keepsValues(unit, text))) return null;
+    return { translation: text, loose: true };
+  }
+
+  /** `free`: a passage whose placeholders keep getting lost may be translated with its formulas written out. */
+  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, onStage, preview=false, limits, free=false }) {
     setContext(units,context);
-    const localVerbatim = [];
+    const localVerbatim = [], labels = [];
     const copies = new Map(), pending = [];
     for (const u of units) {
       if (u.translation) continue;
       if (u.codeVerbatim) {
         u.translation = u.modelText || u.source;
         localVerbatim.push(u);
+        continue;
+      }
+      if (u.language && !u.tokens?.length && DeepRead.ParallelInline.untranslatable(u)) {
+        u.translation = u.modelText || u.source;
+        labels.push(u);
         continue;
       }
       const key = JSON.stringify([u.source,u.role,u.marker,contract(u),context?.get(normalized(u.source))]);
@@ -1900,6 +1937,7 @@
       onStage?.({ step: "code-skip", count: localVerbatim.length });
       if (onProgress) await onProgress(localVerbatim);
     }
+    if (labels.length && onProgress) await onProgress(labels);
     const matches = new Map([...copies.values()].map(group => [group[0],group]));
     const batches = [];
     let batch = [], cost = 0;
@@ -2000,6 +2038,21 @@
           for (const u of remaining) {
             const leadIn = /^\*\*[^*]+\*\*\s*\p{L}/u.test(u.modelText || "");
             const recovered = (plain.has(u) && !leadIn ? "" : await recoverParts(u)) || plain.get(u);
+            const written = !recovered && free && !u.bridge?.kind && !isCodeTolerantUnit(u) &&
+              await translateFreely(u, { language, signal, request, strict: true }).catch((error) => {
+                if (signal?.aborted || error?.status) throw error;
+                return null;
+              });
+            if (written) {
+              translatedCount++;
+              for (const copy of matches.get(u)) {
+                copy.loose = written.loose;
+                accepted.set(copy, written.translation);
+                if (onProgress) copy.translation = written.translation;
+              }
+              if (onProgress) await onProgress(matches.get(u));
+              continue;
+            }
             if (!recovered) {
               DeepRead.log?.("Translation of a passage was not accepted", repairIssues.get(u), (u.modelText || u.source).slice(0, 80));
               if (isCodeTolerantUnit(u)) {
@@ -2264,7 +2317,7 @@
     const ownerDir = ownerIsLeft ? nextDir : prevDir;
     const label = bridgeLabel(absorbedDir, language);
     ownerUnit.translation = ownerText;
-    ownerUnit.bridge = { kind: "owner", dir: ownerDir, peerPage: absorbedPage, ownedText, version: 1 };
+    ownerUnit.bridge = { kind: "owner", dir: ownerDir, peerPage: absorbedPage, ownedText, version: 2 };
     if (absorbedRest) {
       absorbedUnit.translation = restText;
       absorbedUnit.bridge = {
@@ -2273,7 +2326,7 @@
         label,
         peerPage: ownerPage,
         ownedText: absorbedRest,
-        version: 1
+        version: 2
       };
     } else {
       absorbedUnit.translation = label;
@@ -2282,7 +2335,7 @@
         dir: absorbedDir,
         label,
         peerPage: ownerPage,
-        version: 1
+        version: 2
       };
     }
     return { applied: true, left: seam.left, right: seam.right, mode: "absorb", owner };
@@ -2377,13 +2430,50 @@
     const nextDir = seam.kind === "page" ? "next" : "next-col";
     const prevDir = seam.kind === "page" ? "prev" : "prev-col";
     seam.left.translation = leftFull;
-    seam.left.bridge = { kind: "split", dir: nextDir, peerPage: seam.rightPageIndex, version: 1 };
+    seam.left.bridge = { kind: "split", dir: nextDir, peerPage: seam.rightPageIndex, version: 2 };
     seam.right.translation = rightFull;
-    seam.right.bridge = { kind: "split", dir: prevDir, peerPage: seam.leftPageIndex, version: 1 };
+    seam.right.bridge = { kind: "split", dir: prevDir, peerPage: seam.leftPageIndex, version: 2 };
     return { applied: true, left: seam.left, right: seam.right, mode: "split" };
   }
 
+  /**
+   * Half sentences that point to another page although that page does not have them. Up to 1.0.10 two
+   * neighbouring pages could overwrite each other's half. pages: Map(page index → saved rows).
+   * Returns Map(page index → changed rows): text that can be brought back is, the rest is marked `lost`
+   * and counts as untranslated. Rows younger than `before` may still be waiting for their other half.
+   */
+  function mendBridges(pages, { before = Infinity } = {}) {
+    const changed = new Map(), now = Date.now();
+    const change = (index, row, next) => {
+      if (!changed.has(index)) changed.set(index, []);
+      changed.get(index).push({ ...next, at: now });
+      return next;
+    };
+    const kindOf = (row) => row?.bridge?.kind;
+    for (const [index, rows] of pages) for (const row of rows) {
+      if (row.manual || row.lost || (row.at || 0) >= before || !(kindOf(row) in { absorbed: 1, prefix: 1, suffix: 1 })) continue;
+      const { peerPage, version } = row.bridge;
+      if (!Number.isInteger(peerPage)) continue;
+      const peers = pages.get(peerPage) || [];
+      if (peers.some((other) => other !== row && (other.at || 0) >= before)) continue;
+      // An edited passage no longer says what it was joined with.
+      if (peers.some((other) => other !== row && (kindOf(other) === "owner" ? other.bridge.peerPage === index : other.manual))) continue;
+      const { bridge, replaces, ...alone } = row;
+      // Before version 2 a second request for the right terms translated the whole frame.
+      const whole = version < 2 && replaces && row.text !== bridge.label;
+      change(index, row, whole ? alone : { ...row, lost: true });
+    }
+    for (const [index, rows] of pages) for (const row of rows) {
+      // The same second request left the other page's half out of the joined sentence.
+      if (row.manual || row.lost || (row.at || 0) >= before || kindOf(row) !== "owner" || !(row.bridge.version < 2) || !row.replaces) continue;
+      const { replaces, ...rest } = row;
+      change(index, row, { ...rest, text: replaces, bridge: { ...row.bridge, version: 2 } });
+    }
+    return changed;
+  }
+
   const ParallelBridge = {
+    mend: mendBridges,
     labelFor: bridgeLabel,
     isBody: isBridgeBody,
     splitBoundary: splitBridgeBoundary,
@@ -2395,5 +2485,5 @@
     stitch: stitchSeam
   };
   DeepRead.ParallelBridge = ParallelBridge;
-  DeepRead.ParallelPage = { fromPermille, charactersIn, restoreRunningTitle, plan, hydrate, library, adopt, records, translate, translationIssue, interruptedContext, setContext, bridge: ParallelBridge, isCodeExcerpt, codeDensity, stripCodeTokens, extractCommentFromLine };
+  DeepRead.ParallelPage = { fromPermille, charactersIn, restoreRunningTitle, plan, hydrate, library, adopt, records, translate, translateFreely, translationIssue, interruptedContext, setContext, bridge: ParallelBridge, isCodeExcerpt, codeDensity, stripCodeTokens, extractCommentFromLine };
 })();

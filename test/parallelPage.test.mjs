@@ -969,3 +969,61 @@ console.log("parallelPage: verified interval and dimensional-prose cache migrati
   assert.ok(!D.ParallelInline.valid(unit,"**User**: In what year was the singer who popularized ‘I’ll Keep the Lovelight Burning’ born?"));
   assert.ok(!D.ParallelInline.valid(unit,"**用户**：In what year was the singer who popularized《I’ll Keep the Lovelight Burning》出生？"));
 }
+{
+  // "calculate the sample mean ∑ᵢ₌₁ᵐ xᵢ." from a book whose operator font reports ∑ one line too high.
+  const g = (u, x0, y0, x1, y1, baseline, fontSize, fontName, more = {}) => ({ u, c: u, rect: [x0, y0, x1, y1], baseline, fontSize, fontName, rotation: 0, ...more });
+  const body = (text, x, y) => [...text].map((u, i) => g(u, x + i * 5, y, x + i * 5 + 5, y + 8.9, y + 2.2, 9.96, "TimesLTStd-Roman"));
+  const chars = [...body("denoted by", 325, 225.1), ...body("mean", 300, 212.2),
+    g("∑", 329.9, 219.4, 340.3, 229.3, 221.844, 9.96, "HADKJJ+MTEX"),
+    g("m", 340.3, 217.3, 346.2, 223.9, 218.8, 7.6, "HADINB+MTMI"),
+    g("i", 340.3, 209.9, 342.6, 216.5, 211.4, 7.6, "HADINB+MTMI"), g("=", 343, 209.6, 348.9, 217.2, 211.4, 7.6, "HADJAB+MTSY"), g("1", 348.9, 209.8, 352.7, 216.6, 211.4, 7.6, "TimesLTStd-Roman"),
+    g("x", 354.9, 212.3, 359.9, 221, 214.374, 9.96, "HADINB+MTMI", { italic: true }), g("i", 359.9, 211.3, 362.2, 217.9, 212.9, 7.6, "HADINB+MTMI"),
+    ...body("by the average", 310, 199.2)];
+  chars[9].spaceAfter = chars[13].spaceAfter = true;
+  const source = chars.map((c) => c.u + (c.spaceAfter ? " " : "")).join("");
+  const token = D.ParallelInline.describe(chars, source, source, 9.96, "zh").tokens.find((t) => t.display.includes("∑"));
+  assert.ok(token, "the sum is protected");
+  assert.ok(token.clip[3] < 225.1 && token.clip[1] > 208.1, "the picture holds neither the line above nor the one below: " + token.clip);
+  assert.ok(token.clip[3] >= 223.9 && token.clip[1] <= 210, "it holds the whole formula: " + token.clip);
+  assert.equal(token.baseline, 214.374, "it stands on the baseline of the text");
+}
+{
+  // Page 38 of a book said "1 passage still needs translation" forever.
+  const P = D.ParallelPage, I = D.ParallelInline, language = "zh", signal = new AbortController().signal;
+  const label = (source) => ({ source, styled: source, modelText: source, tokens: [], language, role: "text", translation: "" });
+  const labels = ["(a)", "(b)", "A", "2.3"].map(label);
+  const saved = [];
+  await P.translate(labels, { language, signal, request: async () => { throw Error("nothing to ask"); }, onProgress: (changed) => { saved.push(...changed); } });
+  assert.deepEqual(labels.map((u) => u.translation), ["(a)", "(b)", "A", "2.3"], "a panel label stays as it is, without a request");
+  assert.equal(saved.length, 4);
+  assert.ok(labels.every((u) => !P.translationIssue(u, u.translation)), "and is accepted when it is read back");
+  assert.equal(P.translationIssue(label("The results"), "The results"), "source_echo");
+
+  const token = (id, kind, source, display) => ({ id: `⟦D${id}⟧`, kind, source, display });
+  const caption = () => ({ ...label("Figure 2.3 Binomial distributions with probability of success (a) ps = 0.3 and (b) ps = 0.8, respectively, with m = 10. For these biased distributions, the graph has become asymmetrical."),
+    modelText: "Figure ⟦D0⟧ Binomial distributions with probability of success (a) ps ⟦D1⟧ and (b) ps ⟦D2⟧ ⟦D3⟧, respectively, with ⟦D4⟧. For these biased distributions, the graph has become asymmetrical.",
+    tokens: [token(0, "number", "2.3", "2.3"), token(1, "math", "= 0.3", "=0.3"), token(2, "math", "=", "="), token(3, "number", "0.8", "0.8"), token(4, "math", "m = 10", "m=10")] });
+  const lone = "图 ⟦D0⟧ 二项分布，成功概率分别为 (a) ps ⟦D1⟧ 和 (b) ps ⟦D3⟧，其中 ⟦D4⟧。对于这些有偏分布，图形变得不对称。";
+  assert.equal(P.translationIssue(caption(), I.heal(caption(), lone)), "", "a lost equals sign goes back before its value");
+
+  // A model that never returns the placeholders, and one that also changes a number.
+  const run = async (text, free = true) => {
+    const unit = caption(), asked = [];
+    const request = async (args) => {
+      const [row] = JSON.parse(args.messages[0].content.split("\n").slice(1).join("\n"));
+      asked.push(row.source_text);
+      return { content: JSON.stringify({ translations: [{ id: row.id, translation: row.source_text.includes("⟦") ? "成功概率不同的二项分布，图形不对称。" : /^Figure 2\.3/u.test(row.source_text) ? text : "" }] }) };
+    };
+    const error = await P.translate([unit], { language, signal, request, free }).then(() => null, (e) => e);
+    return { unit, asked, error };
+  };
+  const good = await run("图 2.3 二项分布，成功概率分别为 (a) $p_s = 0.3$ 和 (b) $p_s = 0.8$，其中 $m = 10$。对于这些有偏分布，图形变得不对称。");
+  assert.ok(!good.error && good.unit.loose && /p_s = 0\.3/.test(good.unit.translation), "the formulas are written out: " + good.unit.translation);
+  assert.ok(good.unit.translation.includes("⟦D4⟧"), "what matches the source is shown as printed");
+  assert.ok(good.asked.at(-1).includes("$m=10$"), good.asked.at(-1));
+  const [row] = P.records([{ ...good.unit, rect: [0, 0, 10, 10] }]);
+  assert.ok(row.loose && row.text === good.unit.translation);
+  const wrong = await run("图 2.3 二项分布，成功概率分别为 (a) $p_s = 0.3$ 和 (b) $p_s = 0.7$，其中 $m = 10$。对于这些有偏分布，图形变得不对称。");
+  assert.ok(wrong.error?.incomplete && !wrong.unit.translation, "a changed number is never taken");
+  assert.ok((await run("图 2.3", false)).error?.incomplete);
+}

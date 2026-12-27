@@ -49,6 +49,8 @@ E2E_SKIP_SERVICES=1 E2E_PDF="$PWD/test/fixtures/reading/parallel.pdf" DEEPREAD_E
 
 Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/bookPages.js` to check a book's contents page, formulas the model writes out as TeX, and the overlay at a display scaling of 125%. The test generates its own PDF. As root, set `USER` to another name: Zotero otherwise waits at a warning nobody can see.
 
+Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/passageMenu.js` to translate single passages with the right-click menu: pending, translated, refused by the checks, missed by the parser, and a pointer to the previous page. The test generates its own PDF.
+
 Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/outline.js` to make an AI outline in Zotero's sidebar with a stand-in model: failure, Stop, titles, jumps, reopening, and giving Zotero its own list back. Set `E2E_BOOK_DIR` and `E2E_BOOK` to run it on a real `<name>.pdf` with its parse in `<name>.items.json`.
 
 Run `E2E_SKIP_SERVICES=1 E2E_EXTRA_XPI=/path/jasminum.xpi E2E_EXTRA_ID=jasminum@linxzh.com scripts/e2e.sh test/e2e/outlineJasminum.js` (Zotero 10 or 11) to check it beside the released Jasminum plugin, which hides Zotero's outline tab.

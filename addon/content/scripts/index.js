@@ -55,6 +55,7 @@
     "reader/translationReview.js",
     "reader/nativeParallelView.js",
     "reader/parallelReader.js",
+    "reader/passageMenu.js",
     "reader/session.js",
     "reader/outlineView.js",
     "reader/toolbar.js",
@@ -87,6 +88,7 @@
 
     DeepRead.Toolbar.register(PLUGIN_ID);
     DeepRead.ContextMenu.register(PLUGIN_ID);
+    DeepRead.PassageMenu.register(PLUGIN_ID);
 
     for (const win of Zotero.getMainWindows()) {
       DeepRead.onMainWindowLoad(win);
