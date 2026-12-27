@@ -19,7 +19,7 @@
 (function () {
   const tr = (zh, en) => DeepRead.bilingual(zh, en);
   const FORMAT = 2;
-  const SLOTS = /^(?:page:|parse:|range-parse:|terms:|figure-labels:)/u;
+  const SLOTS = /^(?:page:|parse:|range-parse:|terms:|figure-labels:|outline:)/u;
 
   const aborted = () => Object.assign(new Error("Aborted"), { name: "AbortError" });
   const check = (signal) => { if (signal?.aborted) throw aborted(); };

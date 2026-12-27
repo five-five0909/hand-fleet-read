@@ -324,4 +324,34 @@ for (const [name, openPlace] of Object.entries(places)) {
   cloud.server.close();
   console.log("  automatic ok");
 }
+
+// An AI outline travels with the paper, by hand and automatically; the newer one wins.
+for (const [name, openPlace] of Object.entries(places)) {
+  const { server: cloud, settings: place } = await openPlace();
+  const outline = (t) => ({ v: 1, language: "zh", nodes: [{ t, n: "1", z: "引言", l: 1, p: 0, x: 1, y: 2 }] });
+  const first = await device(place), second = await device(place);
+  const read = async (d, key) => (await d.page(key, FP, "outline:zh"))?.nodes[0].t;
+  await first.D.Store.saveComparisonData("1_PDF1", FP, "outline:zh", outline("Introduction"));
+  const age = (d, seconds) => d.db.queryAsync("UPDATE comparison_cache SET updated_at=updated_at-? WHERE slot=?", [seconds, "outline:zh"]);
+  await age(first, 20);
+  assert.equal((await first.sync()).uploaded, 1);
+  await second.sync();
+  assert.equal(await read(second, "5_OTHER"), "Introduction");
+  assert.ok(second.prefs.get("cache.revision"), "an open sidebar is told to look again");
+  await second.D.Store.saveComparisonData("5_OTHER", FP, "outline:zh", outline("Second"));
+  await age(second, 10);
+  await second.sync();
+  await first.sync();
+  assert.equal(await read(first, "1_PDF1"), "Second");
+  // Saving one starts the automatic upload.
+  first.setPref("sync.mode", "auto");
+  first.D.AutoSync.TIMES.quiet = 10;
+  await first.D.Store.saveComparisonData("1_PDF1", FP, "outline:zh", { ...outline("Third"), native: true });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await second.sync();
+  assert.equal(await read(second, "5_OTHER"), "Third");
+  await first.D.AutoSync.stop();
+  cloud.server.close();
+  console.log(`  outline ${name} ok`);
+}
 console.log("PASS cacheSync (OSS and WebDAV): upload, other device, other PDF, merge, review, retranslation, races, damage, retry, joining papers");

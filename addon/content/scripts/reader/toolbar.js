@@ -77,6 +77,7 @@
     const unsubscribe = session.on(() => container.isConnected ? update() : unsubscribe());
     update();
     append(container);
+    DeepRead.OutlineView?.attach(session, doc);
   }
 
   DeepRead.Toolbar = {

@@ -551,10 +551,10 @@ DeepRead.Store = {
   async deletePaperCache(attachmentKey, { keepParse = false } = {}) {
     if (!this.db || !attachmentKey) return { removedRows: 0 };
     const where = keepParse
-      ? "attachment_key=? AND (slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?)"
+      ? "attachment_key=? AND (slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?)"
       : "attachment_key=?";
     const params = keepParse
-      ? [attachmentKey, "page:%", "backup:%", "terms:%", "status:%"]
+      ? [attachmentKey, "page:%", "backup:%", "terms:%", "status:%", "outline:%"]
       : [attachmentKey];
     const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache WHERE ${where}`, params)) || 0;
     await this.db.queryAsync(`DELETE FROM comparison_cache WHERE ${where}`, params);
@@ -631,8 +631,8 @@ DeepRead.Store = {
 
   async clearCache({ keepParse = false } = {}) {
     if (!this.db) return { removedRows: 0 };
-    const where = keepParse ? "WHERE slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?" : "";
-    const params = keepParse ? ["page:%", "backup:%", "terms:%", "status:%"] : [];
+    const where = keepParse ? "WHERE slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?" : "";
+    const params = keepParse ? ["page:%", "backup:%", "terms:%", "status:%", "outline:%"] : [];
     const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache ${where}`, params)) || 0;
     await this.db.queryAsync(`DELETE FROM comparison_cache ${where}`, params);
     if (removedRows > 0) {

@@ -2395,5 +2395,5 @@
     stitch: stitchSeam
   };
   DeepRead.ParallelBridge = ParallelBridge;
-  DeepRead.ParallelPage = { fromPermille, restoreRunningTitle, plan, hydrate, library, adopt, records, translate, translationIssue, interruptedContext, setContext, bridge: ParallelBridge, isCodeExcerpt, codeDensity, stripCodeTokens, extractCommentFromLine };
+  DeepRead.ParallelPage = { fromPermille, charactersIn, restoreRunningTitle, plan, hydrate, library, adopt, records, translate, translationIssue, interruptedContext, setContext, bridge: ParallelBridge, isCodeExcerpt, codeDensity, stripCodeTokens, extractCommentFromLine };
 })();

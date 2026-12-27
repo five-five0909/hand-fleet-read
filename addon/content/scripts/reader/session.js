@@ -250,6 +250,7 @@
       this.destroyed = true;
       this._leave();
       this.comparison?.close(false);
+      this.outlineView?.detach();
       this.overlay.detach();
       DeepRead.UI?.uninstall(this.reader._iframeWindow?.document);
       this._pageDataCache?.clear();
