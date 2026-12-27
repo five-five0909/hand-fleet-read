@@ -51,6 +51,8 @@ Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/bookPages.js` to check a book's
 
 Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/outline.js` to make an AI outline in Zotero's sidebar with a stand-in model: failure, Stop, titles, jumps, reopening, and giving Zotero its own list back. Set `E2E_BOOK_DIR` and `E2E_BOOK` to run it on a real `<name>.pdf` with its parse in `<name>.items.json`.
 
+Run `E2E_SKIP_SERVICES=1 E2E_EXTRA_XPI=/path/jasminum.xpi E2E_EXTRA_ID=jasminum@linxzh.com scripts/e2e.sh test/e2e/outlineJasminum.js` (Zotero 10 or 11) to check it beside the released Jasminum plugin, which hides Zotero's outline tab.
+
 Run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/nativeComparison.js` to exercise both native PDF scroll containers, zoomed math, MathML, incremental full-paper translation and existing split restoration. The test generates its own 13-page paper.
 
 For the packaged offline OCR worker, run `E2E_SKIP_SERVICES=1 scripts/e2e.sh test/e2e/rasterLabels.js`. The test draws a small raster chart, checks real OCR and the legend cache, compares its data pixels and reads the translated labels back from the exported PDF.

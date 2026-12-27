@@ -15,6 +15,7 @@
   const CSS = `
 .deepread-outline-bar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px;
   background: var(--material-sidepane, var(--dr-surface)); border-bottom: 1px solid var(--dr-border); color: var(--dr-muted); font: 12px/1.4 var(--dr-font); }
+.deepread-outline-bar[hidden] { display: none; }
 .deepread-outline-bar button, .deepread-outline-bar select { box-sizing: border-box; height: 24px; margin: 0; padding: 0 8px; border: 1px solid var(--dr-border); border-radius: var(--dr-control-radius);
   background: var(--dr-surface); color: var(--dr-text); font: inherit; }
 .deepread-outline-bar select { flex: 1 1 90px; min-width: 0; padding: 0 4px; }
@@ -23,7 +24,20 @@
 .deepread-outline-bar :is(button, select):focus-visible { outline: 2px solid var(--dr-accent); outline-offset: 1px; }
 .deepread-outline-bar .dr-outline-text { flex: 1 1 100px; min-width: 0; overflow-wrap: anywhere; }
 .deepread-outline-bar .dr-outline-error { flex-basis: 100%; color: var(--dr-danger); }
+/* Jasminum's own panel: its list gives up the height our bar takes. */
+.deepread-outline-guest:not(.hidden) { display: flex; flex-direction: column; }
+.deepread-outline-guest > :not(#j-outline-viewer) { flex: none; }
+.deepread-outline-guest > #j-outline-viewer { flex: 1 1 0; width: 100%; height: auto; min-height: 0; }
 `;
+  const element = (doc, tag, props = {}, ...children) => {
+    const node = doc.createElementNS(NS, tag);
+    for (const [name, value] of Object.entries(props)) {
+      if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+      else node.setAttribute(name, value);
+    }
+    node.append(...children);
+    return node;
+  };
   const aborted = () => Object.assign(new Error("Aborted"), { name: "AbortError" });
 
   class OutlineView {
@@ -53,29 +67,70 @@
     refresh() {
       if (this.detached) return;
       const list = this.doc.getElementById("outlineView"), wrapper = list?.parentNode;
-      if (!wrapper || wrapper.classList.contains("hidden")) return;
-      if (!this.bar?.isConnected || this.bar.nextSibling !== list) {
-        DeepRead.UI?.install(this.doc);
-        if (!this.doc.getElementById("deepread-outline-css")) {
-          const style = this.doc.createElementNS(NS, "style");
-          style.id = "deepread-outline-css";
-          style.textContent = CSS;
-          this.doc.head.append(style);
-        }
+      const shown = !!wrapper && !wrapper.classList.contains("hidden");
+      // The Jasminum plugin has an outline panel of its own and by default hides the tab of Zotero's.
+      const guest = this.doc.getElementById("j-outline-viewer")?.parentNode;
+      const guestShown = !!guest && !guest.classList.contains("hidden");
+      this.revealTab(shown);
+      if (!shown && !guestShown) return;
+      this.install();
+      if (shown && (!this.bar?.isConnected || this.bar.nextSibling !== list)) {
         wrapper.querySelectorAll(".deepread-outline-bar").forEach((node) => node.remove());
-        this.bar = this.doc.createElementNS(NS, "div");
-        this.bar.className = "deepread-outline-bar";
-        // Zotero's sidebar handles arrow keys and typing itself; the bar's own controls keep theirs.
-        for (const type of ["keydown", "pointerdown", "mousedown"]) this.bar.addEventListener(type, (event) => event.stopPropagation());
+        this.bar = this.newBar();
         wrapper.insertBefore(this.bar, list);
         this.drawn = "";
+      }
+      if (guestShown && this.guestBar?.parentNode !== guest) {
+        guest.querySelectorAll(".deepread-outline-bar").forEach((node) => node.remove());
+        this.guestBar = this.newBar();
+        this.guestBar.hidden = true;
+        guest.classList.add("deepread-outline-guest");
+        guest.prepend(this.guestBar);
+        this.guestDrawn = "";
       }
       const language = DeepRead.prefs.language();
       // "cache.revision" moves when a sync brought something from another computer.
       if (this.saved === undefined || this.language !== language || (this.saved === null && this.revision !== DeepRead.prefs.get("cache.revision"))) this.load(language);
-      this.apply();
+      if (shown) this.apply();
       this.draw();
     }
+
+    install() {
+      DeepRead.UI?.install(this.doc);
+      if (this.doc.getElementById("deepread-outline-css")) return;
+      const style = this.doc.createElementNS(NS, "style");
+      style.id = "deepread-outline-css";
+      style.textContent = CSS;
+      this.doc.head.append(style);
+    }
+
+    newBar() {
+      const bar = element(this.doc, "div", { class: "deepread-outline-bar" });
+      // Zotero's sidebar handles arrow keys and typing itself; the bar's own controls keep theirs.
+      for (const type of ["keydown", "pointerdown", "mousedown"]) bar.addEventListener(type, (event) => event.stopPropagation());
+      return bar;
+    }
+
+    /** Zotero's outline tab, hidden by Jasminum, comes back while it is open or has an AI outline to show. */
+    revealTab(shown) {
+      const tab = this.doc.getElementById("viewOutline"), model = this.doc.getElementById("viewThumbnail") || this.doc.getElementById("viewAnnotations");
+      if (!tab || !model) return;
+      const wanted = shown || !!this.saved || !!this.controller, { defaultView: win } = this.doc;
+      if (this.revealed !== tab) {
+        if (wanted && win.getComputedStyle(tab).display === "none") {
+          tab.style.display = win.getComputedStyle(model).display;
+          this.revealed = tab;
+        }
+      } else if (!wanted) this.hideTab();
+    }
+
+    hideTab() {
+      this.revealed?.style.removeProperty("display");
+      this.revealed = null;
+    }
+
+    /** From Jasminum's panel to Zotero's: the tab's own click tells both of them, also while it is hidden. */
+    open() { this.doc.getElementById("viewOutline")?.click(); }
 
     async load(language) {
       if (this.loading === language) return;
@@ -148,21 +203,14 @@
     }
 
     draw() {
+      this.drawGuest();
       if (!this.bar) return;
       const own = !!this.native?.length;
       const key = JSON.stringify([this.saved === undefined, !!this.saved, !!this.controller, this.text || "", this.error || "", own, this.mode, !!this.notice]);
       if (key === this.drawn) return;
       this.drawn = key;
       const focused = this.bar.contains(this.doc.activeElement);
-      const h = (tag, props = {}, ...children) => {
-        const node = this.doc.createElementNS(NS, tag);
-        for (const [name, value] of Object.entries(props)) {
-          if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
-          else node.setAttribute(name, value);
-        }
-        node.append(...children);
-        return node;
-      };
+      const h = (...args) => element(this.doc, ...args);
       const start = () => { this.generate(); };
       const nodes = [];
       if (this.controller) {
@@ -188,6 +236,23 @@
       this.bar.hidden = !nodes.length;
       this.bar.replaceChildren(...nodes);
       if (focused) this.bar.querySelector("button, select")?.focus();
+    }
+
+    /** Jasminum's panel only gets the way to our outline. */
+    drawGuest() {
+      if (!this.guestBar) return;
+      const label = this.controller ? tr("正在生成大纲，点此查看", "Building the outline, click to view") :
+        this.saved ? tr("打开译文大纲", "Open the translated outline") :
+        this.saved === null ? tr("AI 生成译文大纲", "Generate a translated outline") : "";
+      if (label === this.guestDrawn) return;
+      this.guestDrawn = label;
+      this.guestBar.hidden = !label;
+      this.guestBar.replaceChildren(...(label ? [element(this.doc, "button", { type: "button", class: "dr-primary dr-outline-open",
+        title: tr("由 hand-fleet-read 生成，用的是它里面设置的模型", "Made by hand-fleet-read with the model set there"),
+        onclick: () => {
+          this.open();
+          if (this.saved === null && !this.controller) this.generate();
+        } }, label)] : []));
     }
 
     async choose(mode) {
@@ -366,6 +431,9 @@
         this.observer.disconnect();
         if (this.internal?._state?.outline?.[0]?.deepread) this.show(this.native || Components.utils.cloneInto([], this.session.reader._iframeWindow));
         this.bar?.remove();
+        this.guestBar?.parentNode?.classList.remove("deepread-outline-guest");
+        this.guestBar?.remove();
+        this.hideTab();
         this.doc.getElementById("deepread-outline-css")?.remove();
       } catch { /* the tab is already gone */ }
     }

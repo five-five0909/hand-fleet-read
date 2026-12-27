@@ -32,6 +32,15 @@ else
 fi
 (cd "$REPO/test/dev-harness" && zip -r -X -q "$PROFILE/extensions/deepread-e2e@lsy-aia.github.io.xpi" .)
 
+# Another plugin to run beside ours, see test/e2e/outlineJasminum.js.
+if [ -n "${E2E_EXTRA_XPI:-}" ]; then
+  cp "$E2E_EXTRA_XPI" "$PROFILE/extensions/$E2E_EXTRA_ID.xpi"
+  # Jasminum does not start on a computer without a download folder.
+  mkdir -p "$BASE/config" "$BASE/downloads"
+  echo "XDG_DOWNLOAD_DIR=\"$BASE/downloads\"" > "$BASE/config/user-dirs.dirs"
+  export XDG_CONFIG_HOME="$BASE/config"
+fi
+
 cat > "$PROFILE/user.js" <<EOF
 user_pref("extensions.zotero.dataDir", "$DATA");
 user_pref("extensions.zotero.useDataDir", true);
