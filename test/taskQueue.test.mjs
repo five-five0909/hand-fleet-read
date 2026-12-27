@@ -18,7 +18,8 @@ function env({ open, book = async () => DONE, files = new Map(), infos = {} } = 
   const D = {
     version: "test", log() {}, bilingual: (zh) => zh, t: (k) => k,
     prefs: { get: (k) => prefs[k], language: () => "zh", parserConfig: () => ({ provider: "builtin" }), llmConfig: () => ({ model: "m", extraHeaders: {} }) },
-    Store: { comparisonProgress: async (key) => infos[key] || { translatedPages: 0, totalPages: 0, fingerprint: "" } },
+    Store: { latestFingerprint: async () => "" },
+    Editions: { progress: async ({ key }) => infos[key] || { translatedPages: 0, totalPages: 0, fingerprint: "" } },
     LLM: { isConfigured: () => env.configured !== false },
     Toast: { show: (_doc, text) => toasts.push(text) },
     TaskUI: {

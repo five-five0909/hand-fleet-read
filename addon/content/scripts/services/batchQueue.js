@@ -333,11 +333,9 @@
   async function inspectAttachment(attachment) {
     const key = itemKey(attachment);
     const language = DeepRead.prefs?.language?.() || "zh";
-    let suffix = "";
-    try {
-      suffix = (await DeepRead.ParallelReader?.computeCacheSuffix?.()) || "";
-    } catch {}
-    const prog = await DeepRead.Store.comparisonProgress(key, language, suffix);
+    // The edition on the page together with those it falls back to: half a retranslation of a finished
+    // paper leaves nothing in English, so it is still done. Going on with it is "retranslate".
+    const prog = await DeepRead.Editions.progress({ key, item: attachment }, await DeepRead.Store.latestFingerprint(key), language);
     const status = prog.complete ? "done" : prog.translatedPages > 0 ? "partial" : "new";
     return {
       item: attachment,

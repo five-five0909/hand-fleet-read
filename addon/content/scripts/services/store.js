@@ -187,7 +187,7 @@ DeepRead.Store = {
   },
 
   async hasComparisonData(key) {
-    return !!(await this.db.valueQueryAsync("SELECT 1 FROM comparison_cache WHERE attachment_key=? LIMIT 1", [key]));
+    return !!(await this.db.valueQueryAsync("SELECT 1 FROM comparison_cache WHERE attachment_key=? AND slot NOT LIKE ? LIMIT 1", [key, "edition:%"]));
   },
 
   /** Saved pages of one attachment that hold joined sentences: Map(page index → payload). */
@@ -343,61 +343,75 @@ DeepRead.Store = {
     return contents >= 5 || index >= 6;
   },
 
-  /**
-   * `complete`: every page is known to be fully translated. `checked`: that was looked at page by page
-   * (papers translated by older versions were not).
-   */
-  async comparisonProgress(key, language, suffix = "") {
-    if (!this.db || !key) return { fingerprint: "", translatedPages: 0, totalPages: 0, pageIndices: [], checked: false, complete: false };
-    const fp = String((await this.db.valueQueryAsync(
+  async latestFingerprint(key) {
+    return String((await this.db.valueQueryAsync(
       "SELECT fingerprint FROM comparison_cache WHERE attachment_key=? AND fingerprint<>'' ORDER BY updated_at DESC LIMIT 1",
       [key]
     )) || "");
+  },
+
+  /** SQL for the rows of this PDF, or of the attachment only if copies do not share. */
+  _rowsOfPDF(key, fp) {
     const primary = this._primaryFingerprint(fp);
-    const share = DeepRead.prefs?.get?.("cache.shareByFingerprint") !== false;
-    const prefix = "page:";
-    const ending = `:${language}${suffix}`;
-    let rows;
-    if (fp && share) {
-      const fpClause = primary ? "(fingerprint=? OR fingerprint=? OR fingerprint LIKE ?)" : "fingerprint=?";
-      const fpParams = primary ? [fp, primary, primary + "/%"] : [fp];
-      rows = await this.db.queryAsync(
-        `SELECT DISTINCT slot FROM comparison_cache WHERE ${fpClause} AND slot LIKE ?`,
-        [...fpParams, `${prefix}%${ending}`]
-      );
-    } else {
-      rows = await this.db.queryAsync(
-        "SELECT DISTINCT slot FROM comparison_cache WHERE attachment_key=? AND slot LIKE ?",
-        [key, `${prefix}%${ending}`]
-      );
-    }
-    const pageSet = new Set();
+    if (!fp || DeepRead.prefs?.get?.("cache.shareByFingerprint") === false) return { where: "attachment_key=?", params: [key] };
+    return primary ? { where: "(fingerprint=? OR fingerprint=? OR fingerprint LIKE ?)", params: [fp, primary, primary + "/%"] } : { where: "fingerprint=?", params: [fp] };
+  },
+
+  /** Indices of the pages that have a row in this edition. */
+  async _savedPages(key, fp, ending) {
+    const { where, params } = this._rowsOfPDF(key, fp);
+    const rows = await this.db.queryAsync(`SELECT DISTINCT slot FROM comparison_cache WHERE ${where} AND slot LIKE ?`, [...params, "page:%:" + ending]);
+    const pages = new Set();
     for (const row of rows || []) {
-      const slot = String(row.slot || "");
-      if (!slot.startsWith(prefix) || !slot.endsWith(ending)) continue;
-      const idx = Number(slot.slice(prefix.length, slot.length - ending.length));
-      if (Number.isInteger(idx) && idx >= 0) pageSet.add(idx);
+      const [, index, rest] = /^page:(\d+):(.+)$/u.exec(String(row.slot)) || [];
+      if (rest === ending) pages.add(Number(index));
     }
-    let mark = fp ? await this.comparisonData(key, fp, `status:${language}${suffix}`) : null;
-    if (Number(mark?.count) > 0) {
-      try { mark = await this._recheckLists(key, fp, language, suffix, mark); }
-      catch (error) { DeepRead.log?.("Could not recheck contents pages", String(error)); }
-      const known = mark.pages || {}, pageIndices = [];
+    return pages;
+  },
+
+  /** What markPages recorded for this edition, or null. */
+  async _checkedPages(key, fp, language, suffix) {
+    const mark = fp ? await this.comparisonData(key, fp, `status:${language}${suffix}`) : null;
+    if (!(Number(mark?.count) > 0)) return null;
+    try { return await this._recheckLists(key, fp, language, suffix, mark); }
+    catch (error) { DeepRead.log?.("Could not recheck contents pages", String(error)); return mark; }
+  },
+
+  /**
+   * `complete`: every page is known to be fully translated. `checked`: that was looked at page by page
+   * (papers translated by older versions were not). `bases`: editions shown where this one has nothing.
+   */
+  async comparisonProgress(key, language, suffix = "", { bases = [] } = {}) {
+    if (!this.db || !key) return { fingerprint: "", translatedPages: 0, totalPages: 0, pageIndices: [], checked: false, complete: false };
+    const fp = await this.latestFingerprint(key);
+    const editions = [];
+    for (const ending of [suffix, ...bases]) editions.push({ pages: await this._savedPages(key, fp, language + ending), mark: await this._checkedPages(key, fp, language, ending) });
+    const count = Math.max(0, ...editions.map(({ mark }) => Number(mark?.count) || 0));
+    if (count) {
+      const pageIndices = [];
       let checked = 0, complete = 0;
-      for (let index = 0; index < mark.count; index++) {
-        const units = known[index];
-        if (units !== undefined) checked++;
-        if (units === false || (units !== 0 && !pageSet.has(index))) continue;
-        pageIndices.push(index);
-        if (units !== undefined) complete++;
+      for (let index = 0; index < count; index++) {
+        let known = false, present = false, whole = false;
+        for (const { pages, mark } of editions) {
+          const units = mark?.pages?.[index];
+          if (units !== undefined) known = true;
+          if (units === false || (units !== 0 && !pages.has(index))) continue;
+          present = true;
+          if (units !== undefined) whole = true;
+        }
+        if (known) checked++;
+        if (present) pageIndices.push(index);
+        if (whole) complete++;
       }
-      return { fingerprint: fp, translatedPages: pageIndices.length, totalPages: mark.count, pageIndices, checked: checked === mark.count, complete: complete === mark.count };
+      return { fingerprint: fp, translatedPages: pageIndices.length, totalPages: count, pageIndices, checked: checked === count, complete: complete === count };
     }
+    const pageSet = new Set(editions.flatMap(({ pages }) => [...pages]));
     let totalPages = 0;
     if (fp) {
+      const { where, params } = this._rowsOfPDF(key, fp);
       const parseRows = await this.db.queryAsync(
-        "SELECT slot, payload FROM comparison_cache WHERE attachment_key=? AND (slot LIKE ? OR slot LIKE ?)",
-        [key, "parse:%", "range-parse:%"]
+        `SELECT slot, payload FROM comparison_cache WHERE ${where} AND (slot LIKE ? OR slot LIKE ?)`,
+        [...params, "parse:%", "range-parse:%"]
       );
       let maxIdx = -1;
       for (const row of parseRows || []) {
@@ -566,10 +580,10 @@ DeepRead.Store = {
   async deletePaperCache(attachmentKey, { keepParse = false } = {}) {
     if (!this.db || !attachmentKey) return { removedRows: 0 };
     const where = keepParse
-      ? "attachment_key=? AND (slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?)"
+      ? "attachment_key=? AND (slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?)"
       : "attachment_key=?";
     const params = keepParse
-      ? [attachmentKey, "page:%", "backup:%", "terms:%", "status:%", "outline:%"]
+      ? [attachmentKey, "page:%", "backup:%", "terms:%", "status:%", "outline:%", "edition:%"]
       : [attachmentKey];
     const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache WHERE ${where}`, params)) || 0;
     await this.db.queryAsync(`DELETE FROM comparison_cache WHERE ${where}`, params);
@@ -584,7 +598,9 @@ DeepRead.Store = {
   /**
    * Merge two saved versions of one page passage by passage (see DeepRead.Papers.prefer:
    * a reviewed passage beats a machine one, otherwise the newer wins). A retranslation
-   * discards everything saved before it, so an old copy cannot bring old text back.
+   * discards every machine translation saved before it, so an old copy cannot bring old text back.
+   * What was corrected by hand stays until the correction itself is taken back (`undone`). The machine
+   * translation goes along with it (`under`), so that the result does not depend on which devices met first.
    */
   mergePagePayloads(localData, remoteData, localUpdatedAt = 0, remoteUpdatedAt = 0) {
     const { prefer, rowsOf } = DeepRead.Papers;
@@ -592,31 +608,75 @@ DeepRead.Store = {
     const read = (data, updatedAt) => new Map(rowsOf(data).filter((row) => row?.identity)
       .map((row) => [row.identity, { ...row, at: row.at || (Number(updatedAt) || 0) * 1000 }]));
     const local = read(localData, localUpdatedAt), remote = read(remoteData, remoteUpdatedAt);
+    const undone = this._undoneAt({ undone: localData?.undone, translations: [...local.values()] }, { undone: remoteData?.undone, translations: [...remote.values()] });
+    // Decided for each row first: one that no longer counts must not take the other one with it.
+    const manualOf = (row) => (row?.manual && row.at >= (undone.get(row.identity) || 0) ? row : undefined);
+    const machineOf = (row) => {
+      const machine = row?.manual ? row.under && { identity: row.identity, ...row.under } : row;
+      return machine?.at >= resetAt ? machine : undefined;
+    };
     const merged = new Map();
     let conflictsKeptManual = 0;
     for (const id of new Set([...local.keys(), ...remote.keys()])) {
-      const l = local.get(id), r = remote.get(id), kept = prefer(l, r);
-      if (kept.at < resetAt) continue;
-      if (l && r && l.manual && !r.manual && kept === l && l.text !== r.text) conflictsKeptManual++;
-      merged.set(id, kept);
+      const l = local.get(id), r = remote.get(id);
+      const manual = prefer(manualOf(l), manualOf(r)), machine = prefer(machineOf(l), machineOf(r));
+      if (l && r && manual === l && !r.manual && l.text !== r.text) conflictsKeptManual++;
+      if (manual) {
+        const { under, ...row } = manual, { identity, ...text } = machine || {};
+        merged.set(id, identity ? { ...row, under: text } : row);
+      } else if (machine) merged.set(id, machine);
     }
-    const differs = (map, data) => (Number(data?.resetAt) || 0) !== resetAt || map.size !== merged.size ||
+    const taken = this._undoneLeft(undone, merged.values());
+    const differs = (map, data) => (Number(data?.resetAt) || 0) !== resetAt || JSON.stringify(data?.undone) !== JSON.stringify(taken) || map.size !== merged.size ||
       [...merged].some(([id, row]) => !map.has(id) || (map.get(id) !== row && JSON.stringify(map.get(id)) !== JSON.stringify(row)));
     const translations = [...merged.values()];
     // An open reader keeps working on its own generation of the page.
     const generation = localData ? localData.generation : remoteData?.generation;
     const layout = (Number(remoteData?.resetAt) || 0) > (Number(localData?.resetAt) || 0) ? remoteData.layout : localData?.layout || remoteData?.layout;
     return {
-      value: this._pagePayload({ generation, resetAt, layout }, translations),
+      value: this._pagePayload({ generation, resetAt, layout, undone: taken }, translations),
       changed: differs(local, localData),
       remoteChanged: differs(remote, remoteData),
       conflictsKeptManual,
     };
   },
 
-  _pagePayload({ generation, resetAt, layout } = {}, translations) {
-    if (!generation && !resetAt && !layout) return translations;
-    return { ...(generation ? { generation } : {}), ...(resetAt ? { resetAt } : {}), ...(layout ? { layout } : {}), translations };
+  /**
+   * Which edition the user chose (services/editions.js): the later choice counts. What each edition stands
+   * on is kept from both. The same answer on every device.
+   */
+  mergeEditionChoice(a, b) {
+    if (!a?.at || !b?.at) return a?.at ? a : b?.at ? b : null;
+    const later = (x, y) => ((x.at || 0) !== (y.at || 0) ? (x.at || 0) > (y.at || 0) : JSON.stringify(x) >= JSON.stringify(y)) ? x : y;
+    const bases = {};
+    for (const suffix of [...new Set([...Object.keys(a.bases || {}), ...Object.keys(b.bases || {})])].sort()) {
+      const x = a.bases?.[suffix], y = b.bases?.[suffix];
+      bases[suffix] = x && y ? later(x, y) : x || y;
+    }
+    const { current, at } = later({ current: a.current, at: a.at }, { current: b.current, at: b.at });
+    return { current, at, bases };
+  },
+
+  _pagePayload({ generation, resetAt, layout, undone } = {}, translations) {
+    if (!generation && !resetAt && !layout && !undone) return translations;
+    return { ...(generation ? { generation } : {}), ...(resetAt ? { resetAt } : {}), ...(layout ? { layout } : {}), ...(undone ? { undone } : {}), translations };
+  },
+
+  /** When corrections on a page were taken back: Map(identity → ms). Any older correction of that passage no longer counts. */
+  _undoneAt(...pages) {
+    const times = new Map(), note = (id, at) => { if (at > (times.get(id) || 0)) times.set(id, at); };
+    for (const page of pages) {
+      for (const [id, at] of Object.entries(page?.undone || {})) note(id, Number(at) || 0);
+      for (const row of DeepRead.Papers.rowsOf(page)) if (row?.undone) note(row.identity, row.at || 0);
+    }
+    return times;
+  },
+
+  /** The part of it that has to be saved with the page, because the passage was translated anew since. */
+  _undoneLeft(times, rows) {
+    const said = new Set([...rows].filter((row) => row.undone && row.at >= times.get(row.identity)).map((row) => row.identity));
+    const left = [...times].filter(([id]) => !said.has(id)).sort(([a], [b]) => (a < b ? -1 : 1));
+    return left.length ? Object.fromEntries(left) : undefined;
   },
 
   async pruneOrphanCache() {
@@ -646,8 +706,8 @@ DeepRead.Store = {
 
   async clearCache({ keepParse = false } = {}) {
     if (!this.db) return { removedRows: 0 };
-    const where = keepParse ? "WHERE slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?" : "";
-    const params = keepParse ? ["page:%", "backup:%", "terms:%", "status:%", "outline:%"] : [];
+    const where = keepParse ? "WHERE slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ? OR slot LIKE ?" : "";
+    const params = keepParse ? ["page:%", "backup:%", "terms:%", "status:%", "outline:%", "edition:%"] : [];
     const removedRows = Number(await this.db.valueQueryAsync(`SELECT COUNT(*) FROM comparison_cache ${where}`, params)) || 0;
     await this.db.queryAsync(`DELETE FROM comparison_cache ${where}`, params);
     if (removedRows > 0) {
@@ -738,6 +798,12 @@ DeepRead.Store = {
           } else {
             skippedRows++;
           }
+        } else if (r.slot.startsWith("edition:")) {
+          const merged = JSON.stringify(this.mergeEditionChoice(this._parseJSON(existing.payload, "local:" + r.slot), remoteParsed));
+          if (merged === existing.payload || merged === "null") { skippedRows++; continue; }
+          await this.db.queryAsync("UPDATE comparison_cache SET payload=?, updated_at=? WHERE attachment_key=? AND slot=?",
+            [merged, Math.max(localUpdatedAt, remoteUpdatedAt), r.attachment_key, r.slot]);
+          mergedRows++;
         } else if (remoteUpdatedAt > localUpdatedAt && existing.payload !== r.payload) {
           await this.db.queryAsync(
             "UPDATE comparison_cache SET fingerprint=?, payload=?, updated_at=? WHERE attachment_key=? AND slot=?",
@@ -981,20 +1047,28 @@ DeepRead.Store = {
     return this.comparisonData(key, fingerprint, slot, { shared: false });
   },
 
-  async restartComparisonTranslations(key, fingerprint, language, indices, suffix = "", backup = false, { clearTerms = true, layout = "", since = 0 } = {}) {
+  /** `finished`: the page has all its text. Otherwise its backup fills the gaps on the screen and stays part of the next one. */
+  async restartComparisonTranslations(key, fingerprint, language, indices, suffix = "", backup = false, { clearTerms = true, layout = "", since = 0, finished = false } = {}) {
     // `layout`: the parser this page is being redone with. It stays with the page when settings change later.
-    const state = { generation: crypto.randomUUID(), resetAt: Date.now(), ...(layout ? { layout } : {}), translations: [] };
+    const { rowsOf } = DeepRead.Papers, fresh = { generation: crypto.randomUUID(), resetAt: Date.now(), layout };
+    let state = this._pagePayload(fresh, []);
     const backedUp = [];
     if (fingerprint) await this.db.executeTransaction(async () => {
       for (const index of indices) {
         const slot = `page:${index}:${language}${suffix}`;
+        const old = await this.comparisonData(key, fingerprint, slot), rows = rowsOf(old), known = new Set(rows.map((row) => row.identity));
+        const spare = old?.resetAt ? await this.comparisonData(key, fingerprint, "backup:" + slot, { shared: false }) : null;
+        const rest = rowsOf(spare).filter((row) => !known.has(row.identity)), undone = this._undoneAt(old);
+        // Corrections stay on the page, written together with the reset.
+        const manual = [...rows, ...rest].filter((row) => row.manual && !(row.at < undone.get(row.identity)));
+        state = this._pagePayload({ ...fresh, undone: this._undoneLeft(undone, manual) }, manual);
         if (backup) {
-          const old = await this.comparisonData(key, fingerprint, slot);
           // This run was interrupted on this very page. Its backup is the text from before; the half
-          // finished page must not replace it.
-          if (since && Number(old?.resetAt) >= since && (await this.hasComparisonBackup(key, fingerprint, slot))) backedUp.push(index);
-          else if ((old?.translations ?? old ?? []).length) {
-            await this.saveComparisonData(key, fingerprint, "backup:" + slot, old);
+          // finished page must not replace it. Neither may a page that got no new text at all.
+          if (spare && ((since && Number(old.resetAt) >= since) || !rows.some((row) => !row.manual))) backedUp.push(index);
+          else if (rows.length) {
+            await this.saveComparisonData(key, fingerprint, "backup:" + slot,
+              finished || !rest.length ? old : { ...old, translations: [...rows, ...rest] });
             backedUp.push(index);
           }
         }
@@ -1013,30 +1087,35 @@ DeepRead.Store = {
    * With `expectedGeneration`: only if that run is still the page's latest and left it empty. `fill` also
    * takes a half finished page, for runs nobody is watching: it keeps the new passages and puts the old
    * text back for the others. In the reader those stay open, to be completed by the new model.
+   * What was corrected by hand since the backup goes along in any case.
    */
   async restoreComparisonBackup(key, fingerprint, slot, expectedGeneration, { fill = false } = {}) {
-    let restored = null, fresh = [];
+    let restored = null;
+    const { rowsOf } = DeepRead.Papers;
     await this.db.executeTransaction(async () => {
+      const current = await this.comparisonData(key, fingerprint, slot, { shared: false });
+      const fresh = rowsOf(current), begun = fresh.some((row) => !row.manual);
       if (expectedGeneration !== undefined) {
-        const current = await this.comparisonData(key, fingerprint, slot, { shared: false });
         if (!current || current.generation !== expectedGeneration) return;
-        fresh = current.translations ?? [];
-        if (fresh.length && !fill) return;
+        if (begun && !fill) return;
       }
+      const keepFresh = expectedGeneration !== undefined && begun;
       const backup = await this.comparisonData(key, fingerprint, "backup:" + slot, { shared: false });
       if (!backup) return;
       // A new generation rejects late results from any in-flight reader.
       // It is the user's current choice, so it is newer than whatever the abandoned run left elsewhere.
-      restored = {generation:crypto.randomUUID(), ...(backup.layout ? {layout:backup.layout} : {}),
-        translations:(backup.translations ?? backup).map(row => ({...row, at:Date.now()}))};
-      if (fresh.length) {
-        // The backup stays, because it is now the only complete old version.
-        const done = new Set(fresh.map(row => row.identity));
-        restored.translations = [...fresh, ...restored.translations.filter(row => !done.has(row.identity))];
-        await this.saveComparisonData(key, fingerprint, slot, restored);
-        return;
+      // A correction keeps its time, so that a newer one from another device still wins over it.
+      const undone = this._undoneAt(current), now = Date.now();
+      const rows = new Map(rowsOf(backup).map(row => [row.identity, row.manual && !(row.at < undone.get(row.identity)) ? row : {...row, at:now}]));
+      for (const row of fresh) {
+        const old = rows.get(row.identity);
+        if (!old || (row.manual ? !old.manual || (row.at || 0) >= (old.at || 0) : keepFresh && !row.lost && (!old.manual || row.undone))) rows.set(row.identity, row);
       }
+      const translations = [...rows.values()];
+      restored = this._pagePayload({ generation:crypto.randomUUID(), layout:backup.layout, undone:this._undoneLeft(undone, translations) }, translations);
       await this.saveComparisonData(key, fingerprint, slot, restored);
+      // The backup stays, because it is now the only complete old version.
+      if (keepFresh) return;
       await this.db.queryAsync("DELETE FROM comparison_cache WHERE attachment_key=? AND slot=?", [key, "backup:" + slot]);
     });
     return restored;
@@ -1050,18 +1129,26 @@ DeepRead.Store = {
       const generation = previous?.generation;
       // A late reply in another reader must not repopulate a restarted page.
       if (existing?.generation !== generation) return;
-      const byFrame = new Map((existing?.translations ?? existing ?? []).map(row => [row.identity, row]));
+      const byFrame = new Map((existing?.translations ?? existing ?? []).map(row => [row.identity, row])), writers = new Map();
       const now = Date.now();
       if (review) {
         const displayed = new Map((previous?.translations ?? previous ?? []).map(row => [row.identity,row]));
-        if (accepted.some(row => JSON.stringify(byFrame.get(row.identity)) !== JSON.stringify(displayed.get(row.identity)))) return;
+        const content = (row) => row && DeepRead.Papers.content(row);
+        if (accepted.some(row => content(byFrame.get(row.identity)) !== content(displayed.get(row.identity)))) return;
       }
       for (const row of accepted) {
-        if (review || !byFrame.get(row.identity)?.manual) byFrame.set(row.identity, row);
+        const before = byFrame.get(row.identity);
+        if (before?.manual && !review) continue;
+        byFrame.set(row.identity, row);
+        if (before?.by && !row.by && before.text === row.text) writers.set(row, before.by);
       }
       // Each passage remembers when it was translated, so that devices can be merged passage by passage.
-      const translations = [...byFrame.values()].map(row => row.at ? row : {...row, at:accepted.includes(row) ? now : stored?.at || now});
-      merged = this._pagePayload(existing || previous || {}, translations);
+      const translations = [...byFrame.values()].map(row => {
+        const by = writers.get(row), saved = row.at ? row : {...row, at:accepted.includes(row) ? now : stored?.at || now};
+        return by ? {...saved, by} : saved;
+      });
+      const undone = this._undoneLeft(this._undoneAt(existing || previous, { translations: translations.filter(row => row.undone) }), translations);
+      merged = this._pagePayload({ ...(Array.isArray(existing || previous) ? {} : existing || previous), undone }, translations);
       await this.saveComparisonData(key, fingerprint, slot, merged);
     };
     if (fingerprint) await this.db.executeTransaction(write);

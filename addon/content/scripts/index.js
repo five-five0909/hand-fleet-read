@@ -15,6 +15,7 @@
     "ui.js",
     "services/store.js",
     "services/paperCache.js",
+    "services/editions.js",
     "services/cloudStorage.js",
     "services/sync.js",
     "services/autoSync.js",

@@ -11,8 +11,7 @@
     if (!Object.hasOwn(presets, key) || key === "standard") return "";
     return DeepRead.prefs.get("translation.prompt." + key) || presets[key];
   }
-  function render(items, targetLang, sourceText) {
-    const text = template(DeepRead.prefs.get("translation.promptPreset"));
+  function render(items, targetLang, sourceText, text = template(DeepRead.prefs.get("translation.promptPreset"))) {
     if (!text.trim()) return "";
     const code = DeepRead.detectLanguage(items.map(item => item.source_text).join(" "));
     const locale = DeepRead.FRANC_TO_SOURCE_LOCALE[code];

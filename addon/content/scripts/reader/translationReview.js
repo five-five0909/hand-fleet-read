@@ -6,7 +6,8 @@
     const page=reader.page, doc=reader.doc;
     if (!page?.units || page.busy || reader.book || reader.exportJob || reader.reviewDialog) return;
     const el = (tag,props,...children) => DeepRead.util.h(doc,tag,props,...children);
-    const units = page.units.filter(unit => unit.translation && !unit.verbatim && page.fingerprint);
+    const { shown } = DeepRead.ParallelReader; // also what an older edition says where this one has nothing
+    const units = page.units.filter(unit => shown(unit).translation && !unit.verbatim && page.fingerprint);
     const title = tr(`校译第 ${page.index+1} 页`, `Review page ${page.index+1}`);
     const dialog = reader.reviewDialog = el("dialog",{class:"dr-translation-options dr-translation-review","aria-label":title});
     const heading = el("h2",{},title);
@@ -39,16 +40,20 @@
       const unit = units[Number(picker.value)];
       if (!unit) return;
       source.textContent = unit.source;
-      draft.value = unit.translation;
-      undo.disabled = !unit.revisions?.length;
+      draft.value = shown(unit).translation;
+      undo.disabled = !shown(unit).revisions?.length;
       tokens.hidden = !unit.tokens?.length;
       tokens.textContent = unit.tokens?.length ? tr("请保留下列标记。", "Keep these protected markers. ") +
         unit.tokens.map(token => `${token.id} ${token.display}`).join(" · ") : "";
-      save.disabled = true;
+      // Still right although the source reads differently now: saving it as it is settles that.
+      const changed = shown(unit).review === "changed";
+      save.disabled = !changed;
+      if (changed) status.textContent = DeepRead.ParallelInline.reasonText("changed") + tr("。没有问题就直接保存。", ". Save it as it is if it still fits.");
     }
     picker.addEventListener("change",populatePassage);
     draft.addEventListener("input",() => {
-      const dirty = !!draft.value.trim() && draft.value.trim() !== units[Number(picker.value)]?.translation;
+      const unit = units[Number(picker.value)];
+      const dirty = !!draft.value.trim() && (draft.value.trim() !== (unit && shown(unit).translation) || shown(unit).review === "changed");
       save.disabled = !dirty;
       if (dirty) status.textContent = tr("有未保存的修改（Ctrl+Enter 可直接保存）", "Unsaved edits (Ctrl+Enter to save)");
     });

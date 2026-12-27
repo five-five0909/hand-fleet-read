@@ -5,6 +5,8 @@
     return cfg.provider === "paddleocr" ? "paddleocr:" + encodeURIComponent(cfg.paddleModel) : cfg.provider;
   }
   const prefix = (provider) => "range-parse:" + provider + ":";
+  const save = (key, fingerprint, provider, index, page) =>
+    DeepRead.Store.saveComparisonData(key, fingerprint, prefix(provider) + index, page);
   async function load(key, fingerprint, provider) {
     if (!fingerprint) return new Map();
     const start = prefix(provider);
@@ -25,7 +27,8 @@
         : (() => { try { return JSON.parse(row.payload); } catch { return null; } })();
       if (!page) continue;
       if (provider.startsWith("paddleocr:") && page?.fallback) continue;
-      if (Number.isInteger(index) && Array.isArray(page?.items)) pages.set(index, page);
+      if (!Number.isInteger(index) || !Array.isArray(page?.items)) continue;
+      pages.set(index, provider.startsWith("paddleocr:") && DeepRead.PaddleOCR ? { ...page, items: DeepRead.PaddleOCR.reread(page.items) } : page);
     }
     return pages;
   }
@@ -54,7 +57,11 @@
     }
   }
 
-  async function fill(reader, page, indices, cache, signal, force = false) {
+  /**
+   * Parses the pages that `cache` lacks and saves them. `again`: pages that have a layout are parsed anew. They
+   * are only put into `cache`: the caller saves them once all of them are there, and never the text layer instead.
+   */
+  async function fill(reader, page, indices, cache, signal, force = false, again = false) {
     const session = reader.session,
       cfg = DeepRead.prefs.parserConfig();
     const missing = indices.filter((i) => force || !cache.has(i));
@@ -105,8 +112,8 @@
           if (cfg.provider === "paddleocr") throw new Error(tr(
             "无法提取选定页面，未上传 PDF。请检查文件权限或选择内置解析。",
             "Could not extract selected pages. No PDF uploaded. Check permissions or select built-in parsing."));
-          parsed = { ...(await DeepRead.TextLayerParser.parse({ pdfApp: local, signal })), fallback: true };
-          if (!parsed.contentList.length)
+          parsed = again ? { fallback: true } : { ...(await DeepRead.TextLayerParser.parse({ pdfApp: local, signal })), fallback: true };
+          if (!again && !parsed.contentList.length)
             throw new Error(
               tr(
                 "无法从所选页面读取文字或提取可供解析的 PDF。",
@@ -115,25 +122,22 @@
             );
         }
         if (signal.aborted) return;
+        if (again && parsed.fallback) throw new Error(tr("解析服务没有返回结果，仍使用原来的版面。", "The parsing service returned nothing. The saved layout is still used."));
         const origin = parsed.origin;
         const physical =
           origin?.count && origin.first >= 0 && origin.first + origin.count <= reader.count
             ? Array.from({ length: origin.count }, (_, i) => origin.first + i)
             : run;
-        const items = DeepRead.PageRange.remap(parsed.contentList, physical);
+        const items = DeepRead.PageRange.remap(parsed.contentList, physical), rest = DeepRead.PageRange.remap(parsed.rest || [], physical);
         for (const index of run) {
           if (signal.aborted) return;
           const result = {
             items: DeepRead.ParallelVisual.pageItems(items, index),
+            ...(rest.length ? { rest: rest.filter((item) => item.page_idx === index) } : {}),
             fallback: !!parsed.fallback,
             downloadJob: parsed.downloadJob
           };
-          await DeepRead.Store.saveComparisonData(
-            session.key,
-            page.fingerprint,
-            prefix(layoutKey(cfg)) + index,
-            result
-          );
+          if (!again) await save(session.key, page.fingerprint, layoutKey(cfg), index, result);
           cache.set(index, result);
         }
         session.hasComparisonCache = !!page.fingerprint;
@@ -143,5 +147,5 @@
       }
     }
   }
-  DeepRead.RangeParser = { layoutKey, load, fill, parse };
+  DeepRead.RangeParser = { layoutKey, load, save, fill, parse };
 })();

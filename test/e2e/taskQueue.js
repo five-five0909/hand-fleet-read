@@ -149,8 +149,9 @@ E2E.run = async function () {
     await until(() => mode() === "stopped", "stop", 2000);
     check("stop works while the model hangs", Date.now() - at < 2000 && task(E).state === "stopped", { ms: Date.now() - at });
 
-    // 8. The model leaves out passages: what arrived is kept, a retry only asks for the rest.
-    await set("partial");
+    // 8. The model leaves out most passages: what arrived is kept, a retry only asks for the rest.
+    // (With only a few left out the page is finished: test/e2e/passageReview.js.)
+    await set("few");
     await add([E]);
     await settled();
     const some = await rowsOf(E);

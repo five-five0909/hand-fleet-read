@@ -60,6 +60,7 @@ DeepRead.Parser = {
     return {
       resultDir,
       contentList: contentList.map((item, index) => ({ id: index, ...item })),
+      rest: result.rest,
       markdown: result.markdown || "",
     };
   },

@@ -302,7 +302,8 @@
   function draw(box, unit, fragment, sourceSize, type = null, continuationInset = null) {
     const doc = box.ownerDocument,
       api = engine(),
-      original = type?.size || Math.max(1, sourceSize);
+      full = type?.size || Math.max(1, sourceSize);
+    let original = full;
     const scale=unit.size>0 ? sourceSize/unit.size : 1;
     let width=parseFloat(box.style.width);
     if (type && unit.justified && Number.isFinite(unit.columnRight))
@@ -330,7 +331,7 @@
         }
       }
     }
-    const ascent = type ? .84 * original + .24 * (type.step - original) : 0;
+    let ascent = type ? .84 * original + .24 * (type.step - original) : 0;
     if (type) {
       DeepRead.PaperStyles.apply(box,type);
       if (continuationInset === null) inlineMath(box, fragment, type, ascent);
@@ -367,13 +368,13 @@
       box.append(marker);
     }
     box.append(content);
-    const markerInset = marker ? (unit.markerIndent ?? (unit.hanging || 1.2)) * original : 0;
-    const nextInset = unit.marker && !unit.outsideMarker
+    let markerInset = marker ? (unit.markerIndent ?? (unit.hanging || 1.2)) * original : 0;
+    let nextInset = unit.marker && !unit.outsideMarker
       ? (unit.hanging || unit.markerIndent || 1.2) * original
       : unit.role === "ref_text"
         ? unit.hanging * original
         : 0;
-    const firstInset = continuationInset ?? (unit.marker ? markerInset : type?.role==="body" && unit.matched && unit.direction[0]>.99
+    let firstInset = continuationInset ?? (unit.marker ? markerInset : type?.role==="body" && unit.matched && unit.direction[0]>.99
       ? Math.max(0,unit.rects[0][0]-unit.rect[0])*scale : (unit.indent || 0)*original);
     const sourceLines = unit.rects?.length || 1;
     let headingSize = original;
@@ -457,7 +458,7 @@
     // redistributes leftover height across an individual paragraph.
     const compactStep = Math.min(standardStep, original * Math.max(1.14, sourcePitch));
 
-    let dimensions;
+    let dimensions, respace;
     function paint(size, requestedStep) {
       box.style.fontSize = size + "px";
       box.style.lineHeight = requestedStep + "px";
@@ -573,10 +574,13 @@
         for (let i = 0; i < rows.length - 1; i++) rows[i].style.height = newStep + "px";
         box.style.lineHeight = newStep + "px";
       };
-      dimensions={height:rows.length*step,inkHeight:occupied,firstBaseline:first,wide:excess>1,excess,step,setLeading,
+      const measured = (step) => ({height:rows.length*step,inkHeight:first+Math.max(0,rows.length-1)*step+last,
+        firstBaseline:first,wide:excess>1,excess,step,setLeading,
         lines:rows.map((_,i)=>({left:i===0 && marker ? 0 : rowLefts[i],
           top:i*step+first-extents[i].above,width:rowWidths[i]+(i===0 && marker ? firstInset : 0),
-          height:extents[i].above+extents[i].below}))};
+          height:extents[i].above+extents[i].below}))});
+      dimensions=measured(step);
+      respace = (newStep) => { setLeading(newStep); dimensions=measured(newStep); };
       return !dimensions.wide && occupied<=height+.4;
     }
     if (type) {
@@ -598,7 +602,7 @@
             fragment.append(...ink.childNodes);
             if (!start && marker) fragment.prepend(doc.createTextNode(marker.textContent+" "));
             const template={...unit,marker:"",after:null,context:[],columnRight:undefined};
-            const metrics=draw(block,template,fragment,sourceSize,{...type,step},inset);
+            const metrics=draw(block,template,fragment,sourceSize,{...type,size:original,step},inset);
             return {block,metrics};
           } catch (error) {
             block.remove();
@@ -609,9 +613,25 @@
       const naturalWidth = sourceLines === 1 && material && ["heading", "subheading"].includes(type.role)
         ? api.TextLinebreak.layout(material.prepared,type.size,Infinity,{indent:firstInset}).lines[0]?.width
         : undefined;
-      const rewrap=(newWidth, step=type.step)=>{
+      const insets = [markerInset, nextInset, firstInset];
+      const measured = continuationInset !== null || (!unit.marker && type.role==="body" && unit.matched && unit.direction[0]>.99);
+      let natural=type.step;
+      const rewrap=(newWidth, step=natural, size=original)=>{
+        if (respace && newWidth === width && size === original) {
+          respace(step);
+          return {...dimensions,rewrap,prose,naturalWidth};
+        }
         width=newWidth;box.style.width=width+"px";
-        paint(type.size,step);
+        if (size !== original) {
+          // Everything measured in ems follows the type; an indent taken from
+          // the printed line stays where it is.
+          const k = size/full;
+          original=size; natural=step;
+          ascent=.84*size+.24*(step-size);
+          markerInset=insets[0]*k; nextInset=insets[1]*k;
+          if (!measured) firstInset=insets[2]*k;
+        }
+        paint(size,step);
         return {...dimensions,rewrap,prose,naturalWidth};
       };
       return rewrap(width);

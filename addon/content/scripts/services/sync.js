@@ -19,7 +19,7 @@
 (function () {
   const tr = (zh, en) => DeepRead.bilingual(zh, en);
   const FORMAT = 2;
-  const SLOTS = /^(?:page:|parse:|range-parse:|terms:|figure-labels:|outline:)/u;
+  const SLOTS = /^(?:page:|parse:|range-parse:|terms:|figure-labels:|outline:|edition:)/u;
 
   const aborted = () => Object.assign(new Error("Aborted"), { name: "AbortError" });
   const check = (signal) => { if (signal?.aborted) throw aborted(); };
@@ -56,8 +56,9 @@
   // ---- One paper as a document ----------------------------------------------
   const byName = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const isPage = (slot) => slot.startsWith("page:");
+  const isChoice = (slot) => slot.startsWith("edition:");
 
-  /** Merges one slot: { at, data }. Pages merge by passage, everything else keeps the newer. */
+  /** Merges one slot: { at, data }. Pages merge by passage, choices of an edition by edition, everything else keeps the newer. */
   function mergeSlot(slot, a, b) {
     if (isPage(slot)) {
       // `generation` only guards readers open on one device.
@@ -71,6 +72,7 @@
       };
     }
     if (!a || !b) return { slot: a || b, kept: 0 };
+    if (isChoice(slot)) return { slot: { at: Math.max(a.at, b.at), data: DeepRead.Store.mergeEditionChoice(a.data, b.data) || a.data }, kept: 0 };
     if (a.at !== b.at) return { slot: a.at > b.at ? a : b, kept: 0 };
     return { slot: JSON.stringify(a.data) >= JSON.stringify(b.data) ? a : b, kept: 0 };
   }
@@ -191,6 +193,7 @@
           const current = Number(row.updated_at) || 0;
           const data = isPage(slot)
             ? Store.mergePagePayloads(Store._parseJSON(row.payload, slot), saved.data, current, seconds).value
+            : isChoice(slot) ? Store.mergeEditionChoice(Store._parseJSON(row.payload, slot), saved.data)
             : current * 1000 > saved.at ? null : saved.data;
           if (data) await Store.db.queryAsync(
             "UPDATE comparison_cache SET payload=?, updated_at=? WHERE attachment_key=? AND slot=?",

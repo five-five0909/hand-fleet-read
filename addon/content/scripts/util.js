@@ -149,7 +149,9 @@ DeepRead.util = {
     if (error?.kind === "stalled") return make("stalled", tr("长时间没有任何进展，已自动结束这一篇。", "Nothing happened for a long time, so this paper was ended."),
       tr("已译好的页都保存了，重试会接着翻。", "Finished pages are saved; a retry continues from there."));
     if (error?.setup) return make("setup", msg, "", settings);
-    if (error?.incomplete) return make("incomplete", tr("模型的回复缺少部分段落。", "The model left out some passages."),
+    if (error?.futile && !error.incomplete) return make("futile", tr("模型在连续几页上一段也没有译成，已停止，避免白白消耗额度。", "The model did not translate a single passage on several pages in a row, so the run was stopped to save your quota."),
+      tr("请换一个模型后再翻译；已译好的页都保留。", "Choose another model and go on; finished pages are kept."));
+    if (error?.incomplete) return make("incomplete", tr("模型的回复缺少部分段落。", "The model left out some passages. ") + (error.passages?.length ? msg : ""),
       tr("重试只补翻缺的段落；反复出现时，换一个模型通常能解决。", "A retry only translates what is missing. If it keeps happening, try another model."));
     if (!parser) {
       if (code === 402 || ([400, 403, 429].includes(code) && /insufficient[ _-]?(?:user[ _-]?)?(?:quota|balance)|exceeded your current quota|余额不足|欠费|arrear/i.test(body)))

@@ -368,10 +368,12 @@ async function runTests() {
     bilingual: (zh) => zh,
     log() {},
     PARSE_LANGUAGES: { zh: true, en: true },
+    PaperStyles: { textScale: () => 1 },
     RangeParser: { layoutKey: () => "paddleocr:" + prefs.api.get("deepread.parser.paddleModel") },
     ParallelExport: { digest: async (s) => "sig_" + s.length },
     ParallelInk: { project: (r) => r, orientation: () => 0, materialize: (d, f) => f },
     ParallelPage: {},
+    ParallelInline: { geometryText: String },
   };
 
   const sandbox = {
@@ -402,6 +404,7 @@ async function runTests() {
   vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/services/translationPrompts.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/services/store.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/services/paperCache.js"), "utf8"), sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/services/editions.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "addon/content/scripts/services/llm.js"), "utf8"), sandbox);
   await DeepRead.Store.init();
 
@@ -535,7 +538,7 @@ async function runTests() {
   reader.modelPick = readerDoc.createElementNS("http://www.w3.org/1999/xhtml", "select");
   reader.effortPick = readerDoc.createElementNS("http://www.w3.org/1999/xhtml", "select");
   reader.cacheMode = false;
-  await reader.readSignature();
+  await reader.readEdition();
   reader.fillModelPicks();
   assert.equal(reader.modelPick.value, "vendor/gpt-5.4");
   assert.equal(reader.effortPick.value, "high");

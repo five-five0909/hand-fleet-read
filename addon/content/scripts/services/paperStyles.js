@@ -13,7 +13,14 @@
     return DeepRead.prefs?.get?.("reading.googleTypography") === true ? "google" : "academic";
   }
 
-  function make(base = 10, proseStep, language = "zh", style = "academic") {
+  /** The reader's own choice of type size, relative to the default. */
+  const SCALES = { least:.8, most:1.3, step:.1 };
+  function textScale() {
+    const percent = Number(DeepRead.prefs?.get?.("reading.textScale")) || 100;
+    return Math.min(SCALES.most, Math.max(SCALES.least, Math.round(percent) / 100));
+  }
+
+  function make(base = 10, proseStep, language = "zh", style = "academic", scale = 1) {
     const simplified = /^(?:zh|zh-CN|zh-Hans)$/iu.test(language);
     const google = style === "google";
     const bodySize = google ? (simplified ? .94 : 1.0) : (simplified ? .955 : 1.025);
@@ -52,12 +59,20 @@
       metadata: [0.86, 1.08, 0.22, 0.22, "serif", bodyWeight],
       contents: [0.9, 1.15, 0.25, 0.25, "serif", bodyWeight]
     };
+    // Chinese needs about a fifth less room than the English it replaces, and
+    // prose uses part of that for larger type. At 1.1, 96% of the paragraphs in
+    // 12 papers held their size; at 1.15 it was 94%. Headings stand out as they are.
+    const prose = simplified ? 1.1 : 1;
     const roles = {};
     for (const [role, [size, step, before, after, family = "serif", weight = 400]] of Object.entries(rows)) {
+      const k = scale * (/heading|title/iu.test(role) ? 1 : prose);
       roles[role] = {
         role,
-        size: quarter(base * size),
-        step: quarter(base * step),
+        size: quarter(base * size * k),
+        // Larger prose first uses the leading it already has.
+        step: quarter(base * scale * Math.max(step, k / scale * size * Math.min(step / size, 1.28))),
+        // A passage short of room may shrink to this size, never below it.
+        least: quarter(base * size * Math.min(1, scale)),
         before: quarter(base * before),
         after: quarter(base * after),
         family,
@@ -68,10 +83,10 @@
     if (proseStep) {
       // Keep the document rhythm and enough leading for Chinese punctuation and math.
       const minFloor = google ? quarter(base * 1.025) * 1.34 : quarter(base * 1.025) * 1.23;
-      const step = Math.max(proseStep * (google ? 1.06 : 1), minFloor);
+      const step = Math.max(proseStep * (google ? 1.06 : 1), minFloor, roles.body.size * (google ? 1.38 : 1.28));
       roles.body.step=roles.list.step=quarter(step);
     }
-    return { base, style, roles };
+    return { base, style, scale, roles };
   }
   const fallback = make();
 
@@ -127,17 +142,17 @@
 
   function resolve(session) {
     const doc = session.overlay?.app?.pdfDocument;
-    const style = typographyMode();
-    if (!doc || !session.pdfAdapter) return Promise.resolve(make(10, null, "zh", style));
+    const style = typographyMode(), scale = textScale();
+    if (!doc || !session.pdfAdapter) return Promise.resolve(make(10, null, "zh", style, scale));
     const language = DeepRead.prefs?.language?.() || session.data?.language || "zh";
     const old = sessions.get(session);
-    if (old?.doc === doc && old.language === language && old.style === style) return old.promise;
-    const state = { doc, language, style, profile: null };
-    // Reuse sampled PDF base size & pitch when only the typography preset switched.
+    if (old?.doc === doc && old.language === language && old.style === style && old.scale === scale) return old.promise;
+    const state = { doc, language, style, scale, profile: null };
+    // Reuse sampled PDF base size & pitch when only the preset or text size changed.
     if (old?.doc === doc && old.sampled) {
       state.sampled = old.sampled;
       state.cover = old.cover;
-      state.promise = Promise.resolve((state.profile = make(old.sampled.size, old.sampled.pitch, language, style)));
+      state.promise = Promise.resolve((state.profile = make(old.sampled.size, old.sampled.pitch, language, style, scale)));
       sessions.set(session, state);
       return state.promise;
     }
@@ -175,7 +190,7 @@
       const pitch = [...(leading.get(size) || [])].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
       const measuredPitch = pitch?.[1] >= 4 ? pitch[0] : null;
       state.sampled = { size, pitch: measuredPitch };
-      return (state.profile = make(size, measuredPitch, language, style));
+      return (state.profile = make(size, measuredPitch, language, style, scale));
     })();
     sessions.set(session, state);
     return state.promise;
@@ -368,6 +383,7 @@
     const base = profile.base / userUnit;
     for (const u of units) {
       u.typeRole = role(u, { base }, refs);
+      if (u.matched && u.size > 0) u.printedSize = quarter(u.size * userUnit);
       if (u.typeRole === "documentTitle" && u.matched && u.size >= base)
         u.printedTitleSize = quarter(u.size * userUnit);
       if (
@@ -520,21 +536,29 @@
     if (style?.role === "runningTitle" && unit.boldTitle) return {...style,weight:700};
     if ((unit.typewriterBody || unit.typewriterHeading) && unit.size > 0 && profile?.roles.body) {
       const prose = unit.typewriterBody && unit.role !== "code_comment";
-      const size = quarter(unit.size * (prose ? 1.07 : 1));
-      return {...(style || profile.roles.body), size, step:quarter(size * (prose ? 1.26 : unit.pitch || 1.2)),
+      const k = profile.scale || 1, printed = unit.size * (prose ? 1.07 : 1), size = quarter(printed * k);
+      return {...(style || profile.roles.body), size, least:quarter(printed * Math.min(1, k)),
+        step:quarter(size * (prose ? 1.26 : unit.pitch || 1.2)),
         before:0, after:0, family:"sans", weight:unit.typewriterHeading ? 700 : 400};
     }
     if (!style) return style;
     const heading = ["documentTitle", "heading", "subheading"].includes(style.role);
+    // A passage printed clearly larger than the body, such as an abstract,
+    // keeps that difference in the translation.
+    const larger = !heading && style.role !== "runningTitle" && unit.printedSize / profile.base;
+    if (larger >= 1.1) {
+      const k = Math.min(1.6, larger);
+      return {...style, size:quarter(style.size * k), step:quarter(style.step * k)};
+    }
     if (!heading && !style.role.endsWith("Caption")) return style;
     // Keep the unified role family instead of letting mixed source PDF fonts
     // turn captions into bold sans or headings into mixed serif/sans.
     const family = style.family;
     const italic = false;
-    const size = style.role === "documentTitle" && unit.printedTitleSize < style.size * .93
-      ? unit.printedTitleSize : style.size;
+    const printed = unit.printedTitleSize * (profile.scale || 1);
+    const size = style.role === "documentTitle" && printed < style.size * .93 ? quarter(printed) : style.size;
     if (size === style.size) return style;
-    return { ...style, size, step:quarter(style.step * size / style.size), family, italic };
+    return { ...style, size, step:quarter(style.step * size / style.size), least:Math.min(style.least,unit.printedTitleSize), family, italic };
   }
 
   // Standardized academic faces for graphics and tables:
@@ -580,6 +604,8 @@
     node.classList.toggle("dr-paper-google", style.preset === "google");
   }
   DeepRead.PaperStyles = {styleFor,labelFace,applyLabelFace,sourceFamily,typographyMode,referenceHeading: text => bibliographyHeading.test(text.trim()),
+    SCALES,
+    textScale,
     make,
     resolve,
     peek: (session) => sessions.get(session)?.profile || fallback,

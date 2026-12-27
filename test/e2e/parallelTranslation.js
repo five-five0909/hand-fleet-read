@@ -222,8 +222,10 @@ E2E.run = async function () {
     const originalBodySize=body.style.fontSize, originalBodyStep=body.style.lineHeight;
     const cap=actions.find(el=>el.dataset.typeRole==="figureCaption");
     check("body and caption use their document sizes even with different source frames",
-      !!body && !!cap && parseFloat(body.style.fontSize)===paperStyle.body.size &&
-      parseFloat(cap.style.fontSize)===paperStyle.figureCaption.size && parseFloat(body.style.lineHeight)===paperStyle.body.step);
+      !!body && !!cap && [[body,paperStyle.body],[cap,paperStyle.figureCaption]].every(([el,style])=>
+        parseFloat(el.style.fontSize)<=style.size && parseFloat(el.style.fontSize)>=style.least) &&
+      actions.filter(el=>el.dataset.typeRole==="body").every(el=>Math.abs(parseFloat(el.style.fontSize)-parseFloat(body.style.fontSize))<=.5),
+      [body?.style.fontSize,body?.style.lineHeight,cap?.style.fontSize,paperStyle.body,paperStyle.figureCaption]);
     const baseProbes=list.map(el=>[...el.querySelectorAll(".dr-parallel-baseline")].map(p=>p.getBoxQuads({relativeTo:c.target.stage})[0].p1.y));
     const listUnits=c.page.units.filter(u=>u.marker==="•");
     check("the first baseline of each translated list item stays on its own original line", listUnits.length===2 &&
@@ -446,7 +448,9 @@ E2E.run = async function () {
       replyModes.has("tool") && replyModes.has("json"));
     const rotated=c.target.stage.querySelector('[data-type-role="body"]');
     check("navigating to a rotated page keeps the same physical body size and line spacing",
-      rotated && rotated.style.fontSize===originalBodySize && rotated.style.lineHeight===originalBodyStep);
+      rotated && c.page.styleProfile.roles.body.size===paperStyle.body.size && c.page.styleProfile.roles.body.step===paperStyle.body.step &&
+      parseFloat(rotated.style.fontSize)<=paperStyle.body.size && parseFloat(rotated.style.fontSize)>=paperStyle.body.least,
+      [originalBodySize,originalBodyStep,rotated?.style.fontSize,rotated?.style.lineHeight]);
     check('translated text rotates with its source', [...c.target.stage.querySelectorAll('.dr-parallel-text')].some((b) => b.style.transform === 'rotate(90deg)'));
     await c.showPage(2);
     await until(() => c.target.stage.textContent.includes('扫描页正文'));

@@ -676,8 +676,10 @@
     };
     for (const token of expected) {
       if (actual.includes(token.id)) continue;
-      const math = token.kind === "math";
-      const keys = new Set((math ? [token.display, token.source].map(formulaKey) : [String(token.display || "").replace(/\s+/gu, "")])
+      const math = /^(?:math|tex)$/u.test(token.kind);
+      // A model also copies the TeX without its dollar signs.
+      const bare = math && /\\[a-z]|[\u{1D400}-\u{1D7FF}]/iu.test(token.display || "") ? token.display.replace(/^\s*\$+|\$+\s*$|\s+/gu, "") : "";
+      const keys = new Set((math ? [...[token.display, token.source].map(formulaKey), bare] : [String(token.display || "").replace(/\s+/gu, "")])
         .filter(Boolean));
       for (const key of keys) {
         const found = occurrences(text, key, math);
@@ -726,6 +728,8 @@
   // identifiers can legitimately remain Latin in the middle of a Chinese sentence.
   function copiedEnglish(unit, translation) {
     if (!isHan(unit.language) || unit.verbatim || untranslatable(unit)) return false;
+    // "© The Author(s) 2024"
+    if (/^\W*©[^.;]{0,60}$/u.test(unit.modelText || unit.source || "")) return false;
     const clean = s => (s || "").replace(pattern, " ").replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+/giu, " ")
       .replace(/`[^`\n]+`/gu, " ").replace(/\*/gu, "");
     const source = clean(unit.modelText || unit.source);
@@ -839,14 +843,349 @@
     const tex = String(token.display || token.source).trim();
     return token.kind === "math" && !/^\$|^\\\(/u.test(tex) ? "$" + tex + "$" : tex;
   });
+  // ---- Numbers in two languages: "2D" is 二维, "1st" is 第一, "two hundred" is 200, "75%" is 四分之三. ----
+  const HAN_DIGIT = Object.fromEntries([..."〇零一二三四五六七八九"].map((c, i) => [c, Math.max(0, i - 1)]).concat([["两", 2], ["兩", 2]]));
+  const HAN_STEP = { 十: 10, 百: 100, 千: 1000 }, HAN_SCALE = { 万: 1e4, 萬: 1e4, 亿: 1e8, 億: 1e8 };
+  const SCALE = { hundred: 100, thousand: 1e3, million: 1e6, billion: 1e9, trillion: 1e12, dozen: 12, k: 1e3, m: 1e6, mn: 1e6, b: 1e9, bn: 1e9, tn: 1e12 };
+  const WORDS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ");
+  const TENS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+  const ORDINALS = "zeroth first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth".split(" ");
+  const TENTHS = { twentieth: 20, thirtieth: 30, fortieth: 40, fiftieth: 50, sixtieth: 60, seventieth: 70, eightieth: 80, ninetieth: 90, hundredth: 100, thousandth: 1e3, millionth: 1e6 };
+  const PARTS = { half: 2, halve: 2, third: 3, quarter: 4, fourth: 4, fifth: 5, sixth: 6, seventh: 7, eighth: 8, ninth: 9, tenth: 10, hundredth: 100, thousandth: 1e3 };
+  // Words in which these characters are no numbers.
+  const HAN_IDIOM = /[这這那哪每某任另]一|(?<![〇零一二三四五六七八九十百千第])(?:一(?:些|样|樣|致|般|定|旦|直|起|边|邊|方面|系列|体|體|律|向|切|并|同|会|會|贯|貫)|(?:进|進)一步|唯一|(?:统|統)一|(?:单|單)一|(?<!分)之一|万一|萬一|不一|逐一|同一|任一|十分(?!之)|三角|四周|四[处處]|四肢|百科|千[万萬](?!\p{Script=Han}*[个個])|两者|兩者|两侧|兩側|第三方|三元组|三元組|四元数|四元數|两两|兩兩|倒[数數]第[一二三]|(?:周|星期)[一二三四五六]|一分为二)/gu;
+  // Some hundreds, dozens: no value to compare.
+  const HAN_VAGUE = /(?:[几幾]|(?<![参參系函指个個位总總常倍份人次分点點])[数數]|(?<![以向之])上)[十百千万萬亿億]+/gu;
+  const LABEL = /(?:\b(?:table|fig(?:ure|s|\.)?|eqs?\.?|equation|section|sec\.|chapter|step|algorithm|appendix|theorem|lemma|part|stage|phase)\s*\(?|[图圖表式节節章步第])\s*$/iu;
+  // Units: [dimension, size]. Only two units of one kind can contradict each other.
+  const PREFIX = { n: 1e-9, "μ": 1e-6, u: 1e-6, m: 1e-3, c: 1e-2, k: 1e3, M: 1e6, G: 1e9, T: 1e12 };
+  const NAMED = Object.assign(Object.create(null), {
+    minute: ["time", 60], min: ["time", 60], hour: ["time", 3600], h: ["time", 3600], day: ["time", 86400], week: ["time", 604800],
+    month: ["calendar", 1], year: ["calendar", 12], decade: ["calendar", 120], century: ["calendar", 1200], centurie: ["calendar", 1200],
+    分钟: ["time", 60], 分鐘: ["time", 60], 小时: ["time", 3600], 小時: ["time", 3600], 天: ["time", 86400], 周: ["time", 604800], 个星期: ["time", 604800],
+    个月: ["calendar", 1], 個月: ["calendar", 1], 年: ["calendar", 12], 个世纪: ["calendar", 1200], 個世紀: ["calendar", 1200],
+    公里: ["m", 1e3], 公斤: ["g", 1e3], 赫: ["Hz", 1], 兆赫: ["Hz", 1e6], 吉赫: ["Hz", 1e9]
+  });
+  const BASES = { meter: "m", metre: "m", gram: "g", second: "s", volt: "V", watt: "W", hertz: "Hz", pascal: "Pa", liter: "L", litre: "L", l: "L", 米: "m", 克: "g", 秒: "s", 伏: "V", 瓦: "W", 赫兹: "Hz", 赫茲: "Hz", 帕: "Pa", 升: "L" };
+  const SPOKEN = { nano: 1e-9, micro: 1e-6, milli: 1e-3, centi: 1e-2, kilo: 1e3, mega: 1e6, giga: 1e9, 纳: 1e-9, 奈: 1e-9, 微: 1e-6, 毫: 1e-3, 厘: 1e-2, 千: 1e3, 兆: 1e6, 吉: 1e9 };
+  const NAMED_UNIT = /^\s*-?((?:minute|hour|day|week|month|year|decade|centurie)s?|century|min|h|分钟|分鐘|小时|小時|天|周|个星期|个月|個月|年(?![代级級龄齡])|个世纪|個世紀|公里|公斤|兆赫|吉赫)(?![\p{Script=Latin}\d])/u;
+  const BASE_UNIT = /^\s*-?(?:([nμumckMGT])?(eV|Hz|Pa|mol|m|g|s|W|V|L|l)|(nano|micro|milli|centi|kilo|mega|giga)?(meter|metre|gram|second|volt|watt|hertz|pascal|liter|litre)s?|([纳奈微毫厘千兆吉])?(米|克|秒|伏|瓦|赫兹|赫茲|帕|升))(?![\p{Script=Latin}\d])/u;
+  function unitAfter(rest) {
+    let m = /^\s*([KkMGT])i?[Bb](?![\p{Script=Latin}\d])/u.exec(rest);
+    if (m) return ["B", m[1] === "K" ? 1e3 : PREFIX[m[1]]];
+    m = NAMED_UNIT.exec(rest);
+    if (m) return NAMED[m[1]] || NAMED[m[1].replace(/s$/u, "")];
+    m = BASE_UNIT.exec(rest);
+    if (!m) return null;
+    const base = m[2] || m[4] || m[6];
+    return [BASES[base] || base, m[1] ? PREFIX[m[1]] : m[3] || m[5] ? SPOKEN[m[3] || m[5]] : 1];
+  }
+
+  const plain = (n) => String(Math.round(n * 1e6) / 1e6);
+  function hanNumber(text) {
+    if (/^[〇零一二三四五六七八九]{2,}$/u.test(text)) return Number([...text].map((c) => HAN_DIGIT[c]).join(""));
+    const [whole, fraction] = text.split("点");
+    let total = 0, section = 0, digit = null;
+    for (const c of whole) {
+      if (c in HAN_DIGIT) digit = HAN_DIGIT[c];
+      else if (c in HAN_STEP) { section += (digit ?? 1) * HAN_STEP[c]; digit = null; }
+      else { total = (total + section + (digit ?? 0)) * HAN_SCALE[c]; section = 0; digit = null; }
+    }
+    const n = total + section + (digit ?? 0);
+    return fraction ? Number(n + "." + [...fraction].map((c) => HAN_DIGIT[c]).join("")) : n;
+  }
+  /** English number words, "two hundred and fifty" as one: [{ at, end, n, ordinal, text }]. */
+  function wordRuns(text) {
+    const runs = [];
+    let run = null;
+    for (const m of text.matchAll(/[A-Za-z]+/gu)) {
+      const w = m[0].toLowerCase(), gap = run ? text.slice(run.end, m.index) : "", joined = run && !run.ordinal && /^(?:\s+|-)$/u.test(gap);
+      const ordinal = ORDINALS.indexOf(w) >= 0 ? ORDINALS.indexOf(w) : TENTHS[w] ?? -1;
+      const unit = WORDS.indexOf(w) >= 0 ? WORDS.indexOf(w) : ordinal >= 0 && ordinal < 20 ? ordinal : -1;
+      const tens = TENS[w] ?? (ordinal >= 20 && ordinal < 100 ? ordinal : 0), scale = /^(?:hundred|thousand|million|billion|trillion|dozen)$/u.test(w) ? SCALE[w] : ordinal >= 100 ? ordinal : 0;
+      if (joined && w === "and" && run.last >= 100) { run.end = m.index + w.length; run.and = true; continue; }
+      if (scale && joined && !run.and && run.last < scale) {
+        run.n = scale === 100 || scale === 12 ? run.n - run.part + run.part * scale : (run.n - run.part) + run.part * scale;
+        run.part = scale === 100 ? run.part * 100 : 0;
+      } else if (joined && ((tens && (run.last >= 100)) || (unit > 0 && (run.last >= 100 || (run.last >= 20 && unit < 10))))) {
+        run.n += tens || unit;
+        run.part += tens || unit;
+      } else if (tens || unit >= 0 || (scale && /\b(?:a|an)\s+$/iu.test(text.slice(Math.max(0, m.index - 4), m.index)))) {
+        run = { at: m.index, n: scale || tens || unit, part: scale === 100 ? 100 : scale ? 0 : tens || unit };
+        runs.push(run);
+      } else { run = null; continue; }
+      Object.assign(run, { end: m.index + w.length, last: scale || tens || (unit < 10 ? 1 : 10), and: false, ordinal: ordinal >= 0 });
+    }
+    return runs.map((r) => ({ ...r, text: text.slice(r.at, r.end).replace(/\s+and$/iu, "") }));
+  }
+
+  // The number is a share when the next of the same list is one: "5 to 10%", "3, 5 and 7 million".
+  const FOLLOWED = /^\s*(?:(?:[-−–—~～,，、和与與及到至或]|and\b|or\b|to\b|vs\b\.?|versus\b)\s*)+[-−]?\d+(?:\.\d+)?/u;
+  /**
+   * Every number in a text: { values: [[kind, value]], raw, … }. Kinds: n number, r share of one, x times, d decade.
+   * arabic: written in digits. words: written in English words. han, loose (一个), label (Table 1), neg, unit, suffix (7B).
+   */
+  function readNumbers(text) {
+    const found = [], add = (values, more) => { found.push({ values, raw: "", ...more }); return " "; };
+    const share = "\\s*\\$?\\s*(?:%|percent\\b|per cent\\b|percentage points?\\b|pp\\b|个百分点|個百分點|百分点|成(?![为為功立员員本份长長分果交对對])|‰)";
+    // Superscripts first, or 10⁻³ would become 10−3. Then what TeX puts between a number and its unit.
+    text = text.replace(/[⁰¹²³⁴-⁹⁺⁻]+/gu, (s) => "^{" + s.normalize("NFKC") + "}").replace(/，/gu, "， ").normalize("NFKC")
+      .replace(/\\(?:text|mathrm|textrm|rm|mathbf|unit)\s*\{([^{}]*)\}/gu, " $1").replace(/\\(?:[,;:! ]|quad\b)|~/gu, " ").replace(/\\%/gu, "%").replace(/\\times\b/gu, "×").replace(/\\(?:mu\b|micro\b)|µ/gu, "μ")
+      .replace(/\^\s*\{?\s*[-−]\s*(?=\d)/gu, "^").replace(/(?<=\d),(?=\d{3}(?!\d))/gu, "").replace(HAN_IDIOM, " ").replace(HAN_VAGUE, " ");
+    // Decades: "the 1980s" is 20世纪80年代 and 1980年代 and, in context, 80年代.
+    const tens = (s) => /^\d/u.test(s) ? Number(s) : hanNumber(s);
+    text = text.replace(/(?<!\d)(1[5-9]|20)(\d0)(?:\s?['’])?s\b/gu, (raw, c, t) => add([["d", Number(c + t)]], { raw: c + t, arabic: true }))
+      .replace(/(?:(\d{1,2}|[一二十]+[一二三四五六七八九]?)\s*世[纪紀]\s*|上世[纪紀]\s*)?(?<!\d)((?:1[5-9]|20)?\d0|[一二三四五六七八九]十)\s*年代/gu, (raw, c, t) => {
+        const n = tens(t);
+        return add([["d", c ? (tens(c) - 1) * 100 + n : n]], { arabic: true });
+      });
+    // Shares: 三分之一, 百分之三十, 3/4 and one third.
+    const HAN = "[〇零一二三四五六七八九两兩十百千万萬亿億]+(?:点[〇零一二三四五六七八九]+)?";
+    text = text.replace(new RegExp(`(${HAN}|\\d+)分之(${HAN}|\\d+(?:\\.\\d+)?)`, "gu"), (raw, whole, part) => add([["r", tens(part) / tens(whole)]], { han: true, raw: String(tens(part)) }))
+      .replace(new RegExp(`(${HAN})[个個]百分[点點]|(?<![第〇零一二三四五六七八九十百千变變])([一二三四五六七八九])成(?![为為功立员員本份长長分果交对對不])`, "gu"), (raw, points, tenths) => add([["r", points ? hanNumber(points) / 100 : hanNumber(tenths) / 10]], { han: true }))
+      .replace(/(?<![\d./]\s*)(\d{1,4})\s*\/\s*(\d{1,4})(?!\s*[\d/]|\.\d)/gu, (raw, a, b) => add([["r", a / b]], { arabic: true, raw: a + "/" + b }))
+      .replace(/\b(an?|one|two|three|four|five|six|seven|eight|nine)[\s-]+(half|halve|third|quarter|fourth|fifth|sixth|seventh|eighth|ninth|tenth|hundredth|thousandth)(s?)\b/giu, (raw, a, b, many) => {
+        const n = Math.max(1, WORDS.indexOf(a.toLowerCase())), of = PARTS[b.toLowerCase()];
+        if ((n > 1) !== !!many) return raw;
+        return add(/^an?$/iu.test(a) ? [["r", n / of], ["n", of]] : [["r", n / of]], { words: raw, share: true });
+      })
+      .replace(/(?<![\p{L}-])half\b(?!-)/giu, (raw) => add([["r", 0.5]], { words: raw, vague: true }))
+      .replace(/一半|半[数數]/gu, () => add([["r", 0.5]], { han: true, vague: true }))
+      .replace(/翻(?:了)?(?:一番|倍)|加倍/gu, () => add([["x", 2]], { han: true, vague: true }));
+    // Written in digits, with whatever follows.
+    const scales = `(\\s*(?:[Tt]housand|[Mm]illion|[Bb]illion|[Tt]rillion|[Dd]ozen|bn)(?![\\p{L}])|[KkB](?![\\p{Script=Latin}\\d])|\\s?M(?![\\p{Script=Latin}\\d])|(?<=[$£€]\\s?\\d+(?:\\.\\d+)?)m(?:n)?\\b)?(\\s*[十百千]?(?:[万萬亿億]+|千(?![\\p{Script=Han}]*[米克瓦帕赫伏])|百(?!分)))?`;
+    text = text.replace(new RegExp(`(\\d+(?:\\.\\d+)*)${scales}`, "gu"), (raw, digits, suffix, han, at) => {
+      const before = text.slice(Math.max(0, at - 14), at), rest = text.slice(at + raw.length), label = LABEL.test(before);
+      const scale = (w) => (w ? SCALE[w.trim().toLowerCase()] || [...w.trim()].reduce((n, c) => n * (HAN_STEP[c] || HAN_SCALE[c] || 1), 1) : 1);
+      const dotted = /\..*\./u.test(digits);
+      // "p < .05": the zero is often left out. Behind a name the dot can be something else, so 5 is kept as well.
+      const bare = /(?<![\p{Script=Latin}\d.])\.$/u.test(before) && !digits.includes("."), n = dotted ? digits : Number(bare ? "0." + digits : digits) * scale(suffix) * scale(han), values = [], list = FOLLOWED.exec(rest);
+      let after = rest;
+      for (let m = list, k = 0; m && k < 4; k++, m = FOLLOWED.exec(after)) after = after.slice(m[0].length);
+      const soft = (re) => list && re.test(after);
+      const isShare = new RegExp("^" + share, "u").exec(rest);
+      if (isShare) values.push(["r", n / (/‰/u.test(isShare[0]) ? 1e3 : /成/u.test(isShare[0]) ? 10 : 100)]);
+      else values.push(["n", n]);
+      if (/^\s*points?\b/u.test(rest) || soft(/^\s*points?\b/u)) values.push(["r", n / 100]);
+      if (soft(new RegExp("^" + share, "u"))) values.push(["r", n / 100]);
+      if (!suffix && !han && list) {
+        const next = new RegExp("^" + scales, "u").exec(after), by = next && scale(next[1]) * scale(next[2]);
+        if (by > 1) values.push(["n", n * by]);
+      }
+      if (bare) values.push([values[0][0], Number(digits)]);
+      // "Fig. 3B" is 图 3(b).
+      if (suffix && label) values.push(["n", Number(digits)]);
+      const times = /^\s*(?:倍|[- ]?fold\b|×(?!\s*(?:[\d\\]|\$\s*\d))|[xX](?![\p{L}\d]|\s*\d)|times\b)/u.exec(rest);
+      if (times) {
+        if (!/倍|×|x/iu.test(times[0])) values.push(["x", n]);
+        else values.splice(0, values.length, ["x", n]);
+        // 增加两倍 is a threefold rise.
+        if (/(?:增加|增长|增長|提高|提升|高出|多)了?约?\s*$/u.test(before)) values.push(["x", n + 1]);
+      } else if (/\bfactors?\s+of\s*(?:about\s*|~\s*)?$/iu.test(before)) values.push(["x", n]);
+      if (/^\s*世[纪紀]/u.test(rest)) values.push(["d", (n - 1) * 100]);
+      const neg = !dotted && /(?:^|[\s=<>≤≥≈~(,，:|{[$\p{Script=Han}])[-−﹣]\$?$/u.test(before) || /(?:负|負|零下|\b(?:minus|negative))\s*$/iu.test(before);
+      return add(values, { raw: digits, suffix: suffix?.trim() || "", arabic: true, label, neg, down: /(?:[降减減低少跌负負]|\b(?:decreas|drop|declin|reduc|fall|fell|lower|loss|los[et])\w*)[^\d。.]{0,16}$/iu.test(text.slice(Math.max(0, at - 24), at)),
+        unit: times || isShare ? null : unitAfter(rest) });
+    });
+    // Written in English words.
+    let from = 0, rest = "";
+    for (const run of wordRuns(text)) {
+      const before = text.slice(Math.max(0, run.at - 14), run.at), after = text.slice(run.end);
+      const only = run.n !== 1 || run.ordinal ? "" : /\b(?:only|just|exactly|a|single)\s+$/iu.test(before) || /^\s+single\b/iu.test(after);
+      const share = /^\s*(?:percent|per cent)/iu.test(after);
+      add([share ? ["r", run.n / 100] : ["n", run.n], ...(/^(?:[- ]?fold\b|\s+times\b)/iu.test(after) || /factors?\s+of\s*$/iu.test(before) ? [["x", run.n]] : [])],
+        { words: run.text, ordinal: run.ordinal, only: !!only, unit: run.ordinal ? null : unitAfter(after) });
+      rest += text.slice(from, run.at) + " ";
+      from = run.end;
+    }
+    text = rest + text.slice(from);
+    text.replace(/[〇零一二三四五六七八九两兩十百千][〇零一二三四五六七八九两兩十百千万萬亿億]*(?:点[〇零一二三四五六七八九]+)?/gu, (raw, at) => {
+      const before = text[at - 1] || "", after = text.slice(at + raw.length);
+      if (/^[百千]$/u.test(raw) && !/^倍/u.test(after)) return;
+      const n = hanNumber(raw), times = /^倍/u.test(after);
+      const strong = raw.length > 1 || /[第图圖表式节節章]/u.test(before) || /^(?:[维維]|倍|阶|階|月|年|日|[号號])/u.test(after);
+      const values = times ? [["x", n], ...(/(?:增加|增长|增長|提高|提升|高出|多)了?$/u.test(text.slice(Math.max(0, at - 4), at)) ? [["x", n + 1]] : [])] : [["n", n]];
+      if (/^世[纪紀]/u.test(after)) values.push(["d", (n - 1) * 100]);
+      add(values, { han: true, loose: !strong, unit: unitAfter(after) });
+    });
+    return found;
+  }
+  /** Numbers a source text hints at with other words. They explain a number that is only in the translation. */
+  function hintedNumbers(text) {
+    const found = new Set();
+    if (/\b(?:both|pairs?|couple|twice|doubl\w*|dual|either|halves|binary|bi\w+|second(?:ly|ary)?|latter|former|other|another|respectively|between|two\w*)\b/iu.test(text)) found.add(2);
+    if (/\b(?:tripl\w*|triad|thrice|third\w*|three\w*|cubic|ternary)\b/iu.test(text)) found.add(3);
+    if (/\b(?:quarter\w*|quadrup\w*|quadr\w*|four\w*)\b/iu.test(text)) found.add(4);
+    if (/\b(?:hal(?:f|ves|ve[ds]?)|semi\w*)\b/iu.test(text)) { found.add(0.5); found.add(2); }
+    if (/\bdozens?\b/iu.test(text)) found.add(12);
+    if (/\bdecades?\b/iu.test(text)) found.add(10);
+    if (/\bcentur(?:y|ies)\b/iu.test(text)) found.add(100);
+    const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    for (const [w] of text.matchAll(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b/gu)) found.add(months.indexOf(w.slice(0, 3).toLowerCase()) + 1);
+    for (const [w] of text.matchAll(/\b(?:I{1,3}|IV|VI{0,3}|IX|X)\b/gu)) found.add({ I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 }[w]);
+    return found;
+  }
+  // A formula that states a value ("m = 10"), unlike one whose digits only tell variables apart ("x_1").
+  const statesValue = (s) => /[=<>≤≥≈~∼±×]\s*[-−+]?\.?\d|\d\s*[=<>≤≥≈~∼±×]/u.test(s) || !/[\p{L}]/u.test(s);
+  const equal = (a, b, slack = 0) => a === b || (typeof a === "number" && typeof b === "number" && Math.abs(a - b) <= Math.max(1e-9 * Math.abs(a), slack));
+
+  /** How two numbers relate: "same", "near" (same digits, but another scale, sign, unit or kind) or "". */
+  function relation(a, b) {
+    let same = false;
+    for (const [ka, va] of a.values) for (const [kb, vb] of b.values) {
+      if (ka === "d" || kb === "d") same ||= ka === kb ? va === vb || ((va < 100 || vb < 100) && va % 100 === vb % 100) : va === vb;
+      else if (ka === kb) same ||= equal(va, vb, ka === "r" && (a.han || b.han || a.words || b.words) ? 0.0051 : 0);
+      // 0.75 of them is 75%; a rise of 200% is 两倍.
+      // "Four times smaller" is 四分之一.
+      else if (ka === "r" || kb === "r") same ||= equal(va, vb) || (ka !== "r" && (ka === "x" || !!a.words) && equal(1 / va, vb, 0.0051));
+    }
+    const units = a.unit && b.unit;
+    if (same && units && a.unit[0] !== b.unit[0]) return "near";
+    if (units && a.unit[0] === b.unit[0] && a.values[0][0] === "n" && b.values[0][0] === "n") {
+      const x = a.values[0][1] * a.unit[1], y = b.values[0][1] * b.unit[1];
+      if (equal(x, y, Math.abs(x) * 1e-6)) return "same";
+      if (same) return a.unit[1] === b.unit[1] ? "same" : "near";
+    }
+    if (same) return !!a.neg !== !!b.neg && !a.label && !(a.neg ? b.down : a.down) ? "near" : "same";
+    return a.raw && a.raw === b.raw && a.arabic && b.arabic ? "near" : "";
+  }
+
+  // What a number belongs to: a name that stays as it is, or one of these.
+  const OWNERS = [[/\b(?:our|ours|proposed)\b/iu, /我们|所提|本文/u], [/\bbaselines?\b/iu, /基线|基準|基准/u], [/\btrain(?:ing)?\b/iu, /训练|訓練/u], [/\btest(?:ing)?\b/iu, /测试|測試/u],
+    [/\bvalidation\b/iu, /验证|驗證/u], [/\bclassification\b/iu, /分类|分類/u], [/\bregres\S*\s?s?ion\b/iu, /回归|迴歸/u], [/\bprecision\b/iu, /精确率|精確率|查准率/u], [/\brecall\b/iu, /召回率|查全率/u],
+    [/\baccuracy\b/iu, /准确率|準確率|正确率/u], [/\b(?:lowest|weakest|worst|min(?:imum)?)\b/iu, /最低|最小|最弱|最差/u], [/\b(?:highest|strongest|best|max(?:imum)?)\b/iu, /最高|最大|最强|最強|最佳|最好/u],
+    [/\bcontrol\b/iu, /对照|對照/u], [/\btreat(?:ment|ed)\b/iu, /治疗组|處理組|处理组|治療組/u], [/\b(?<!fe)males?\b|\bmen\b/iu, /男/u], [/\bfemales?\b|\bwomen\b/iu, /女/u]];
+  /** "A reaches 90% and B 80%" translated as A 80%, B 90%: the first owner, or "". Only clauses with one number count.
+   *  Also a change "from 80 to 60" that became one from 60 to 80. */
+  function swapped(source, given) {
+    [source, given] = [source, given].map((s) => s.replace(/(?<=\d)[,，](?=\d{3}(?!\d))/gu, ""));
+    const N = "([-−]?\\d+(?:\\.\\d+)?)[^\\d。.;；,，]{0,12}";
+    const changes = [...source.matchAll(new RegExp("\\bfrom\\s+" + N + "\\bto\\s+" + N, "giu"))];
+    for (const [, x, y] of given.matchAll(new RegExp("[从從由]\\s*" + N + "[到至为為]\\s*" + N, "gu")))
+      if (x !== y && changes.some((c) => c[1] === y && c[2] === x) && !changes.some((c) => c[1] === x && c[2] === y)) return y;
+    const name = /(?<![\p{L}\d])(?=[\w.-]*[A-Z])[A-Za-z][\w-]*\w(?![\p{Script=Latin}\d])/gu;
+    const names = new Set((given.match(name) || []).filter((n) => source.includes(n)));
+    const read = (text, side) => {
+      const owned = new Map();
+      for (const part of text.replace(/[(（]([^()（）]*)[)）]/gu, (raw, inner) => (/\d/u.test(inner) ? " " + inner + " " : " ")).split(/[;；。,，、]|\.\s|\b(?:and|while|whereas|but|versus|vs|than|compared)\b|[而与和但比及]/u)) {
+        const owners = [...new Set(part.match(name) || [])].filter((n) => names.has(n)), rest = part.replace(name, (n) => (names.has(n) ? " " : n));
+        OWNERS.forEach((o, i) => { if (o[side].test(rest)) owners.push(i); });
+        const figures = rest.match(/(?<![\w.$^{_])\d+(?:\.\d+)?(?:\s*[%％])?(?![\w}])/gu) || [];
+        if (figures.length !== 1) continue;
+        const n = figures[0].normalize("NFKC").replace(/\s/gu, "");
+        for (const owner of owners) owned.set(owner, owned.has(owner) && owned.get(owner) !== n ? null : n);
+      }
+      return owned;
+    };
+    const a = read(source, 0), b = read(given, 1);
+    for (const [one, x] of a) for (const [two, y] of a)
+      if (x && y && x !== y && b.get(one) === y && b.get(two) === x) return typeof one === "string" ? one + " " + x : x;
+    return "";
+  }
+
+  /**
+   * Compares the numbers and formulas of a passage with a translation.
+   * changed: a number that became another one. doubt: one that seems to, but the source gives it in words or without
+   * its unit. missing: one left out. extra: one the source does not have (stray: in digits). lost: a formula left out or altered.
+   * sparse: most numbers are gone, as in a summary.
+   */
+  function compareValues(unit, text) {
+    const tokens = unit.tokens || [], byId = new Map(tokens.map((t) => [t.id, t])), explained = new Set(), modelText = unit.modelText || unit.source || "";
+    const shown = (t) => String(t.display ?? t.source ?? "");
+    const figures = (t) => { for (const n of String(t.display ?? t.source ?? "").match(/\d+(?:\.\d+)*/gu) || []) explained.add(Number(n));
+      for (const q of readNumbers(shown(t))) for (const [, v] of q.values) explained.add(v);
+      return " ";
+    };
+    // What stands in both as a placeholder is the same in both. A number is still read, for what is written next to it.
+    const fixed = (t) => !/^(?:number|scaled_count|date|relation)$/u.test(t.kind), apart = (s) => s.replace(/⟧(?=⟦)/gu, "⟧ ");
+    const given = apart(text).replace(pattern, (id) => { const t = byId.get(id); return !t ? " " : fixed(t) && modelText.includes(id) ? figures(t) : shown(t); });
+    const source = apart(modelText).replace(pattern, (id) => {
+      const t = byId.get(id);
+      return !t ? " " : fixed(t) && (text.includes(id) || (t.kind === "math" && !statesValue(String(t.display)))) ? figures(t) : shown(t);
+    });
+    const have = readNumbers(given), portions = have.filter((h) => h.values[0][0] === "r").map((h) => h.values[0][1]);
+    // "2 in 3 respondents" is 三分之二, or 每三名中有两名. It is a share if the translation says so.
+    const wanted = readNumbers(source.replace(/(?<![\d.])(\d{1,4})\s+(?:in|out\s+of)\s+(\d{1,4})(?![\d.]*\d)/giu, (raw, a, b) =>
+      (portions.some((n) => Math.abs(n - a / b) < 0.0051) ? a + "/" + b : raw))), hinted = hintedNumbers(source);
+    const same = (a, b) => relation(a, b) === "same", name = (n) => n.words || n.raw || plain(n.values[0][1]);
+    const known = (h) => wanted.some((w) => same(w, h)) || h.values.some(([, v]) => hinted.has(v) || explained.has(v));
+    const extra = have.filter((h) => !known(h) && !h.vague && !(h.han && h.values[0][0] !== "r" && Number(h.values[0][1]) < (h.loose ? 3 : 2)));
+    let changed = "", doubt = "", missing = "", gone = 0;
+    const count = (list, m) => list.filter((h) => same(m, h)).length;
+    for (const n of wanted) {
+      const hits = have.filter((h) => same(n, h));
+      if (n.words) {
+        if (n.vague && !hits.length && !/半/u.test(given) && extra.some((h) => h.values[0][0] === "r")) doubt ||= name(n);
+        if (hits.length || n.vague || n.ordinal && n.values[0][1] < 3) continue;
+        const value = n.values[0][1];
+        // 只有两名 for "only one": small numbers in Chinese are part of so many words that only this is compared.
+        if (value === 1 && n.values[0][0] === "n") {
+          if (n.only && !/[一单單唯独獨首某1]/u.test(given) && have.some((h) => h.values[0][1] >= 2 && h.han && !hinted.has(h.values[0][1]))) doubt ||= name(n);
+        } else if (value === 2 ? extra.length && !/[两兩二双雙对對]/u.test(given) : extra.some((h) => !n.share || h.values[0][0] === "r")) doubt ||= name(n);
+        continue;
+      }
+      if (hits.some((h) => h.arabic)) {
+        // One mention too few here and one too many there: a number took the place of another.
+        if (count(have, n) < count(wanted, n) && wanted.some((m) => !same(m, n) && m.arabic && count(have.filter((h) => h.arabic), m) > count(wanted, m))) changed ||= name(n);
+        continue;
+      }
+      if (hits.some((h) => !n.label || !h.loose)) continue;
+      const near = have.find((h) => relation(n, h) === "near" && !wanted.some((w) => same(w, h)));
+      if (near) {
+        const kinds = [n, near].map((q) => q.values[0][0]);
+        // A percent sign that is only left out may stand in the text around it.
+        if (kinds[0] === "r" && kinds[1] === "n") doubt ||= name(n) + "%";
+        else changed ||= name(n) + n.suffix;
+      } else { missing ||= name(n); gone++; }
+    }
+    doubt ||= swapped(source, given);
+    // Something else stands where a number is gone.
+    if (!changed && missing && extra.length) changed = missing;
+    // A formula that is gone, or written out with something else in it.
+    const symbols = (s) => s.replace(/\\([a-z]+)/giu, (_, word) => greek[word.toLowerCase()] || " ").normalize("NFKC").match(/[\p{Script=Latin}\p{Script=Greek}]+/gu) || [];
+    const written = new Set(symbols(given)), all = formulaKey(modelText.replace(pattern, (id) => (byId.has(id) ? shown(byId.get(id)) : " ")));
+    const lost = tokens.find((t) => /^(?:math|tex)$/u.test(t.kind) && !text.includes(t.id) && !symbols(shown(t)).every((run) => written.has(run)))?.display ||
+      (given.match(texPattern) || []).find((span) => !/\p{Script=Han}/u.test(span) && !all.includes(formulaKey(span)));
+    return { changed, doubt, missing, sparse: gone > 1 && gone * 2 > wanted.filter((n) => !n.words).length, extra: extra.length ? extra[0].raw || plain(extra[0].values[0][1]) : "", stray: extra.find((h) => h.arabic)?.raw || "",
+      lost: lost ? String(lost).replace(/^\$+\s*|\s*\$+$/gu, "") : "" };
+  }
   /** Is every number and formula of the passage in this translation, as a placeholder or written out? */
   function keepsValues(unit, text) {
-    const tokens = unit.tokens || [], spelled = (s) => s.replace(pattern, (id) => " " + (tokens.find((t) => t.id === id)?.display || "") + " ");
-    const digits = (s) => s.normalize("NFKC").replace(/(?<=\d),(?=\d{3})/gu, "").match(/\d+(?:\.\d+)*/gu) || [];
-    const given = spelled(text), have = new Set(digits(given));
-    if (!digits(spelled(unit.modelText || unit.source || "")).every((n) => have.has(n))) return false;
-    return tokens.every((t) => t.kind !== "math" || text.includes(t.id) ||
-      (String(t.display).replace(/\\[a-z]+/giu, " ").match(/[\p{Script=Latin}\p{Script=Greek}]/gu) || []).every((letter) => given.includes(letter)));
+    return !Object.values(compareValues(unit, text)).some(Boolean);
+  }
+  /** An answer as it can be shown although its placeholders are not in order: known ones once, outside other formulas. */
+  function presentable(unit, text) {
+    const tokens = unit.tokens || [], seen = new Set();
+    const label = (id) => { const t = tokens.find((x) => x.id === id); return t ? String(t.display ?? t.source).replace(/^\s*\$+\s*|\s*\$+\s*$/gu, "") : ""; };
+    return String(text || "").replace(markup, (part) => part.replace(pattern, label))
+      .replace(pattern, (id) => seen.has(id) || !tokens.some((t) => t.id === id) ? label(id) : (seen.add(id), id)).trim();
+  }
+
+  /** The first words of a passage, to name it in a message. */
+  function excerpt(unit) {
+    const text = String(unit.modelText || unit.source || "").replace(pattern, (id) => (unit.tokens || []).find((t) => t.id === id)?.source || "")
+      .replace(/\*+/gu, "").replace(/\s+/gu, " ").trim();
+    return text.length > 42 ? text.slice(0, 40).trimEnd() + "…" : text;
+  }
+  /** Why an answer was refused or has to be checked. `review`: "code" or "code:detail", as saved. */
+  function reasonText(review) {
+    const [, code, detail] = /^([a-z_]+)(?::(.*))?$/su.exec(String(review || "")) || [], tr = DeepRead.bilingual;
+    const named = detail ? `（${detail}）` : "", short = detail ? ` (${detail})` : "";
+    return {
+      missing: tr("模型没有返回这一段的译文", "the model returned no translation of it"),
+      source_echo: tr("模型把英文原样还了回来", "the model returned the source text"),
+      number_doubt: tr(`译文里的数字可能与原文不一致${named}`, `a number may differ from the source${short}`),
+      protected_value: tr("译文里的数字有重复，或单位不对", "a number is repeated or has another unit"),
+      numbers: tr(`译文里的数字与原文对不上${named}`, `a number differs from the source${short}`),
+      extra_number: tr(`译文里多出原文没有的数字${named}`, `a number is not in the source${short}`),
+      number_lost: tr(`译文漏了数字${named}`, `a number is missing${short}`),
+      formula: tr(`译文漏了公式${named}`, `a formula is missing${short}`),
+      coverage: tr("译文偏短，可能漏译", "the translation is short and may leave something out"),
+      reversed_range: tr("译文把变化的起点和终点写反了", "the start and end of a change were swapped"),
+      changed: tr("重新解析后这里的原文有变化，仍是你改过的译文", "the source reads differently since the PDF was parsed again; this is still your corrected text"),
+      older: tr("新的回答没有通过检查，这里仍是旧译文", "the new answer did not pass the checks; this is still the older translation"),
+      partly_echo: tr("译文里还夹着成句的英文", "whole phrases are still in English")
+    }[code] || tr("译文没有通过自动检查", "the translation did not pass the checks");
   }
 
   function fromLegacy(unit, translation) {
@@ -882,5 +1221,5 @@
       .replace(/[ˆˇ˘˙˚˜]/gu, "")
       .replace(/[^\p{L}\p{N}]/gu, "");
   }
-  DeepRead.ParallelInline = { untranslatable, writtenOut, keepsValues, describe, valid, issue, lostEmphasis, heal, fromLegacy, alignOCR, geometryText, numbers };
+  DeepRead.ParallelInline = { untranslatable, writtenOut, keepsValues, compareValues, presentable, excerpt, reasonText, describe, valid, issue, lostEmphasis, heal, fromLegacy, alignOCR, geometryText, numbers };
 })();

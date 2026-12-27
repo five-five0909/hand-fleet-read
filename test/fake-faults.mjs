@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake chat endpoint that fails on request and counts what reaches it.
-//   GET /__set?mode=ok|faithful|401|402|429|500|400|hang|reset|partial&delay=MS   GET /__count
+//   GET /__set?mode=ok|faithful|401|402|429|500|400|hang|reset|partial|few&delay=MS   GET /__count
 import http from "node:http";
 const port = Number(process.argv[process.argv.indexOf("--port") + 1]) || 18866;
 let mode = "ok", delay = 0, count = 0;
@@ -25,7 +25,7 @@ http.createServer((req, res) => {
     let rows = [];
     try { rows = JSON.parse(content.slice(at)); } catch {}
     const list = rows.filter((r) => r && typeof r.source_text === "string");
-    const out = list.length ? { translations: (now === "partial" ? list.slice(1) : list).map((r) => ({ id: r.id, translation: now === "faithful" ? faithful(r.source_text) : zh(r.source_text) })) } : { terms: [] };
+    const out = list.length ? { translations: (now === "partial" ? list.slice(1) : now === "few" ? list.filter((r) => /^Part [AB]\b/.test(r.source_text)) : list).map((r) => ({ id: r.id, translation: now === "faithful" ? faithful(r.source_text) : zh(r.source_text) })) } : { terms: [] };
     json(200, { choices: [{ message: { role: "assistant", content: JSON.stringify(out) } }] });
   });
 }).listen(port, "127.0.0.1");

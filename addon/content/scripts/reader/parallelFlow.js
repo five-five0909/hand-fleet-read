@@ -2,7 +2,8 @@
  * License: AGPL-3.0-or-later */
 (function () {
   const right = (r) => r.left + r.width,
-    bottom = (r) => r.top + r.height;
+    bottom = (r) => r.top + r.height,
+    quarter = (n) => Math.round(n * 4) / 4;
   function turn(r, q, w, h) {
     if (q === 1) return { left: r.top, top: w - right(r), width: r.height, height: r.width };
     if (q === 2) return { left: w - right(r), top: h - bottom(r), width: r.width, height: r.height };
@@ -694,6 +695,9 @@
       placed.push(e);
     }
     alignParagraphs(entries,page,hasInk);
+  }
+
+  function joinColumns(entries, page, hasInk) {
     const crossing=alignedColumns(entries,page);
     if (crossing) {
       const saved=entries.filter(e=>e.metrics?.setLeading).map(e=>[e,{
@@ -708,10 +712,133 @@
     }
   }
 
+  // Larger type is welcome only where it fits. Lay the page out, make the
+  // passages short of room smaller, and start again from the same state.
+  function settle(entries, page, hasInk) {
+    const start = new Map(entries.map(e => [e, {rect:e.rect, width:parseFloat(e.block?.style.width), wanted:e.style,
+      style:e.style, metrics:e.metrics, was:{...e.metrics}}]));
+    const flexible = entries.filter(e => e.style?.least < e.style?.size && e.metrics?.rewrap);
+    const resize = (e, size) => {
+      const {wanted} = start.get(e);
+      e.style = {...wanted, size, step:quarter(wanted.step * size / wanted.size)};
+    };
+    const restore = () => {
+      for (const [e, s] of start) {
+        Object.assign(e, {rect:s.rect, overflow:false, equationLead:false});
+        if (!s.metrics) continue;
+        if (e.metrics !== s.metrics || e.style !== s.style) {
+          e.metrics = s.metrics = e.metrics.rewrap(s.width, e.style.step, e.style.size);
+          s.was = {...e.metrics};
+          s.style = e.style;
+        } else {
+          if (e.metrics.step !== s.was.step) e.metrics.setLeading?.(s.was.step);
+          Object.assign(e.metrics, s.was);
+        }
+      }
+    };
+
+    /** What was printed on one line and fits on one stays on one. */
+    function keepOneLine(e) {
+      if (e.oneLine !== undefined || e.unit.rects?.length !== 1 || !(e.metrics.lines?.length > 1)) return false;
+      const {size, step, least} = e.style;
+      const fits = n => {
+        e.metrics = e.metrics.rewrap(e.frame.width, step * n / size, n);
+        return e.metrics.lines.length === 1;
+      };
+      e.oneLine = fits(least);
+      if (!e.oneLine) return true;
+      let best = least;
+      while (best + .25 < size && fits(best + .25)) best += .25;
+      resize(e, best);
+      return true;
+    }
+
+    /** Larger type may use the space below a passage, but not all of it. */
+    function crowded(e) {
+      if (e.angle) return false;
+      const end = bottom(e.occupied), printed = bottom(e.sourceRect || e.frame), air = e.style.size * .4;
+      return entries.some(o => o !== e && !o.angle && o.occupied.top >= end - .5 && o.occupied.top - end < air &&
+        Math.min(right(o.occupied), right(e.occupied)) - Math.max(o.occupied.left, e.occupied.left) > 1 &&
+        (o.sourceRect || o.rect).top - printed > air);
+    }
+
+    function shrink(e) {
+      if (e.style.size <= e.style.least || !(e.overflow || crowded(e))) return false;
+      const {metrics:m, style:{size, least}, frame} = e;
+      const room = Math.min(m.wide ? frame.width / (frame.width + m.excess) : 1, Math.sqrt(e.height / m.inkHeight));
+      resize(e, Math.max(least, Math.min(size - .25, Math.floor(size * Math.max(.95, room) * 4) / 4)));
+      return true;
+    }
+
+    // A passage at its smallest can still be short of the space its larger
+    // neighbours took. The column gives back half of its growth, then all of
+    // it, and gets it again if the passage has no room at any size.
+    let loan = null;
+    function lend() {
+      if (loan) {
+        const {e, lent} = loan;
+        if (e.overflow && loan.half) {
+          for (const [o, style] of lent) resize(o, style.least);
+          loan.half = false;
+          return true;
+        }
+        loan = null;
+        if (e.overflow) {
+          e.settled = true;
+          for (const [o, style] of lent) o.style = style;
+          return true;
+        }
+      }
+      for (const e of entries) {
+        if (!e.overflow || !e.style || e.settled) continue;
+        const lent = flexible.filter(o => o !== e && o.style.size > o.style.least && o.angle === e.angle &&
+          Math.min(right(o.frame), right(e.frame)) - Math.max(o.frame.left, e.frame.left) > 1 &&
+          Math.abs(o.frame.top - e.frame.top) < page.height * .5).map(o => [o, o.style]);
+        e.settled = !lent.length;
+        if (e.settled) continue;
+        for (const [o, style] of lent) resize(o, Math.floor((style.size + style.least) * 2) / 4);
+        loan = {e, lent, half:true};
+        return true;
+      }
+      return false;
+    }
+
+    // One page, one text size: passages printed alike follow the size that
+    // three quarters of them can hold, so that enlarged pages don't look ragged.
+    let level = false;
+    function even() {
+      if (level) return false;
+      level = true;
+      const wanted = e => start.get(e).wanted.size, groups = new Map();
+      for (const e of flexible) if (["body","list"].includes(e.style.role) && e.unit.rects?.length > 1)
+        groups.set(wanted(e), [...(groups.get(wanted(e)) || []), e]);
+      let changed = false;
+      for (const [full, group] of groups) {
+        const area = e => e.frame.width * e.frame.height;
+        let left = group.reduce((sum, e) => sum + area(e), 0) / 4;
+        const typical = group.sort((a, b) => a.style.size - b.style.size).find(e => (left -= area(e)) < 0)?.style.size ?? full;
+        if (typical < full) for (const e of flexible) if (wanted(e) === full && e.style.size > typical) {
+          resize(e, Math.max(e.style.least, typical));
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    for (let pass = 0; ; pass++) {
+      arrange(entries, page, hasInk);
+      const some = act => flexible.filter(act).length > 0;
+      if (pass === 20 || !(some(keepOneLine) || some(shrink) || lend() || even())) break;
+      restore();
+    }
+    page.shrunk = flexible.filter(e => e.style.size < start.get(e).wanted.size - .25).length;
+    joinColumns(entries, page, hasInk);
+  }
+
   function render(entries, page, canvas) {
     if (!entries.some((e) => e.style)) return;
     page.folios ??= folios(page);
-    arrange(entries, page, backdrop(canvas, page));
+    settle(entries, page, backdrop(canvas, page));
     page.typeAnchors = [];
     for (const e of entries) {
       if (!e.style) continue;

@@ -533,13 +533,15 @@
   // and formula boxes are not stretched).
   const CJK_JUSTIFIABLE = /[　-〿㐀-鿿豈-﫿＀-￯]/;
   function justifiableGaps(p, start, end) {
-    const e = trimmedEnd(p, start, end);
-    let gaps = 0;
-    for (let i = start; i < e - 1; i++) {
-      const c = p.text[i];
-      if (isSpace(c) || CJK_JUSTIFIABLE.test(c)) gaps += 1;
+    if (!p.gapSums) { // counted once per paragraph; balancing asks for every line
+      p.gapSums = new Uint32Array(p.text.length + 1);
+      for (let i = 0; i < p.text.length; i++) {
+        const c = p.text[i];
+        p.gapSums[i + 1] = p.gapSums[i] + (isSpace(c) || CJK_JUSTIFIABLE.test(c) ? 1 : 0);
+      }
     }
-    return gaps;
+    const e = trimmedEnd(p, start, end) - 1;
+    return e > start ? p.gapSums[e] - p.gapSums[start] : 0;
   }
 
   // How much a line may stretch and shrink when justified, and how many of its
@@ -740,17 +742,29 @@
         // best[m][j]: least cost to end line m (0-based) at points[j].
         const best = Array.from({ length: count }, () => new Array(n).fill(Infinity));
         const back = Array.from({ length: count }, () => new Array(n).fill(-1));
+        // reach[j]: widths of the lines ending at points[j], nearest start
+        // first, up to the last one that fits. Only the first line and the
+        // final break differ, so every other line shares one table.
+        const reachOf = (first, j, mandatory) => {
+          const widths = [];
+          for (let i = j - 1; i >= 0; i--) {
+            const width = lineWidth(points[i], points[j], first, mandatory);
+            if (width > available(first) + EPS) break; // wider for every smaller i
+            widths.push(width);
+          }
+          return widths;
+        };
+        const shared = [];
         for (let m = 0; m < count; m++) {
           const first = segmentStart + m === 0;
           const lastLine = m === count - 1;
           for (let j = 1; j < n; j++) {
             if (lastLine !== (j === n - 1)) continue;
-            for (let i = j - 1; i >= 0; i--) {
+            const widths = first || lastLine ? reachOf(first, j, lastLine && endMandatory) : shared[j] ??= reachOf(false, j, false);
+            for (let k = 0; k < widths.length; k++) {
+              const i = j - 1 - k, width = widths[k];
               const prev = m === 0 ? (i === 0 ? 0 : Infinity) : best[m - 1][i];
               if (!Number.isFinite(prev)) continue;
-              const mandatory = lastLine && endMandatory;
-              const width = lineWidth(points[i], points[j], first, mandatory);
-              if (width > available(first) + EPS) break; // wider for every smaller i
               const s = lastLine ? 0 : stretchEm(points[i], points[j], width, first);
               const cost = prev + (Number.isFinite(s) ? s * s : 1e6);
               if (cost < best[m][j]) { best[m][j] = cost; back[m][j] = i; }

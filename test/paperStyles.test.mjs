@@ -373,8 +373,26 @@ const pitches = new Map(),
   );
 S.countPage(sample, 1, new Map(), pitches);
 assert.equal(pitches.get(10).get(12), 5);
-assert.equal(S.make(10, 12).roles.body.step, 12.5);
-assert.equal(S.make(10, 12).roles.body.size, 9.5);
+assert.equal(S.make(10, 12).roles.body.step, 13.5);
+assert.equal(S.make(10, 12).roles.body.size, 10.5, "Chinese prose is a little larger than the English print");
+assert.equal(S.make(10, 12).roles.body.least, 9.5, "and may shrink to the former size where room is short");
+assert.equal(S.make(10, 12).roles.heading.size, S.make(10, 12, "en").roles.heading.size, "headings are not enlarged");
+for (const scale of [.8, 1.2, 1.3]) {
+  const plain = S.make(10, 12), sized = S.make(10, 12, "zh", "academic", scale);
+  assert.equal(sized.base, plain.base, "the page geometry doesn't depend on the text size");
+  for (const [name, r] of Object.entries(sized.roles)) {
+    assert.ok(Math.abs(r.size - plain.roles[name].size * scale) <= .25, name + " follows the chosen size");
+    assert.ok(r.step >= r.size * 1.1, name + " keeps room between its lines");
+    assert.ok(r.least <= r.size && r.least <= plain.roles[name].least, name + " can shrink");
+  }
+}
+// An abstract printed clearly larger than the body stays larger; a rounding difference doesn't count.
+const pageType = S.make(8.25, 10), abstract = {role:"text",source:"We present a model that helps.",matched:true,size:10,rects:[[],[]],rect:[0,0,300,100]};
+const slightly = {...abstract,size:8.75};
+S.classify([abstract,slightly],pageType,structure,[0,0,612,792]);
+assert.equal(S.styleFor(abstract,pageType).size, 10.5);
+assert.equal(S.styleFor(slightly,pageType).size, pageType.roles.body.size);
+assert.equal(S.styleFor(abstract,pageType).least, pageType.roles.body.least);
 assert.equal(S.make(10, 12).roles.body.weight, 500);
 assert.equal(S.make(10, 12, "en").roles.body.size, 10.25);
 assert.equal(S.make(10, 12, "en").roles.body.weight, 400);

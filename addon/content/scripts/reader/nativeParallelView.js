@@ -127,6 +127,7 @@
           this.driver = side;
           this._syncingContainer = null;
           this.revealedPassage = null;
+          this._jumped = false;
         };
         for (const type of ["wheel", "pointerdown", "keydown", "touchstart"]) {
           view.container.addEventListener(type, input, true);
@@ -143,7 +144,7 @@
             return;
           }
           this._lastScrollAt = this.outer.defaultView.performance.now();
-          this.clearHighlight();
+          if (!this._jumped) this.clearHighlight();
           this.schedule();
         };
         view.container.addEventListener("scroll", onScroll, { passive: true });
@@ -455,6 +456,28 @@
       align(apps[1 - this.driver].pdfViewer, position(viewer));
       this.active = index;
     }
+    /** Scroll to this place of a page (PDF coordinates) and outline it until the reader scrolls on. */
+    reveal(index, rect) {
+      if (!this.ready || this.closed || !rect) return;
+      this.navigate(index);
+      const views = [this.left.pdfViewer, this.right.pdfViewer], view = views[this.driver].getPageView(index);
+      if (!view?.viewport) return;
+      const box = DeepRead.ParallelInk.project(rect, view.viewport.transform), { width, height } = view.viewport;
+      align(views[this.driver], { index, x: position(views[this.driver])?.x ?? 0, y: box.top / height - 0.15 });
+      this.clearHighlight();
+      // The scroll events of this jump are still to come. Only the reader's own scrolling removes the outline.
+      this._jumped = true;
+      this.outlines = views.map((viewer) => viewer.getPageView(index)?.div).filter(Boolean).map((div) => {
+        const outline = element(div.ownerDocument, "div", "dr-native-outline");
+        outline.setAttribute("aria-hidden", "true");
+        Object.assign(outline.style, { position: "absolute", pointerEvents: "none", zIndex: "5", borderRadius: "3px",
+          background: "rgba(56, 122, 178, 0.12)", outline: "2px solid rgba(56, 122, 178, 0.7)",
+          left: box.left / width * 100 + "%", top: box.top / height * 100 + "%", width: box.width / width * 100 + "%", height: box.height / height * 100 + "%" });
+        div.append(outline);
+        return outline;
+      });
+      this.schedule();
+    }
     async fill() {
       if (this.filling) return;
       this.filling = true;
@@ -552,7 +575,7 @@
       this.mount(s);
       s.host.toggleAttribute(
         "data-translated",
-        s.page.units.some((u) => u.placed && u.translation)
+        s.page.units.some((u) => u.placed && (u.translation || u.earlier))
       );
       if (!s.more) {
         s.more = element(s.doc, "button", "dr-native-more");
@@ -588,7 +611,7 @@
           "Read the entire passage in Full passages on this page"
         );
       }
-      const pending = s.page.units.filter(u => !u.translation).length;
+      const pending = s.page.units.filter(u => !u.translation && !u.earlier).length;
       const count = s.page.supplements.length + pending;
       s.more.hidden = !count;
       s.more.textContent = pending ? tr("查看待译/完整译文", "Pending / full passages") + " (" + count + ")"
@@ -606,6 +629,8 @@
       const apply = () => {
         if (!surface.page?.units || surface.controller.signal.aborted) return;
         surface.page.saved = page.saved;
+        // What stands behind it belongs to the same edition.
+        for (const key of ["suffix", "older", "backup"]) if (page[key] !== undefined) surface.page[key] = page[key];
         if (page.hasBackup !== undefined) surface.page.hasBackup = page.hasBackup;
         surface.page.partial = page.partial || surface.page.partial;
         if (page.rasterLabels) surface.page.rasterLabels = page.rasterLabels;

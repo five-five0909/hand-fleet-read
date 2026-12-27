@@ -24,6 +24,7 @@
 }
 .dr-parallel-status { flex:1 1 auto; min-width:0; font-variant-numeric:tabular-nums; color:var(--dr-muted);
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.dr-parallel-status[data-jump] { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
 .dr-parallel-status[data-tone="error"] { color:var(--dr-danger, #b4233b); font-weight:500; }
 .dr-parallel-status[data-tone="ok"] { color:var(--dr-success, #14664c); }
 .dr-parallel-status[data-tone="busy"] { color:var(--dr-accent, #2459a9); }
@@ -46,6 +47,12 @@
   background: color-mix(in srgb, var(--dr-accent, #2459a9) 18%, var(--dr-surface));
 }
 .dr-parallel-bar .dr-parallel-auto[aria-pressed="true"],
+.dr-parallel-size { display:inline-flex; }
+.dr-parallel-size button { border-radius:0; margin-inline-start:-1px; padding-inline:7px; }
+.dr-parallel-size button:first-child { border-start-start-radius:5px; border-end-start-radius:5px; margin-inline-start:0; }
+.dr-parallel-size button:last-child { border-start-end-radius:5px; border-end-end-radius:5px; }
+.dr-parallel-size .dr-size-reset { min-width:48px; font-variant-numeric:tabular-nums; }
+.dr-parallel-size .dr-size-reset:disabled { opacity:.8; }
 .dr-parallel-bar .dr-parallel-google[aria-pressed="true"] {
   background: var(--dr-accent, #2459a9); color: var(--dr-on-accent, white); border-color: transparent;
 }
@@ -53,6 +60,11 @@
 .dr-parallel-bar .dr-parallel-google[aria-pressed="true"]:enabled:hover { background: var(--dr-accent, #2459a9); }
 .dr-parallel-bar .dr-parallel-model { max-width: 14.5em; text-overflow: ellipsis; }
 .dr-parallel-bar .dr-parallel-effort { max-width: 9.5em; }
+.dr-parallel-edition { display: inline-flex; align-items: center; gap: 5px; color: var(--dr-muted); white-space: nowrap; }
+.dr-parallel-edition[hidden] { display: none; }
+.dr-parallel-edition select { max-width: 15em; text-overflow: ellipsis; }
+.dr-job-note { flex: 0 1 auto; min-width: 0; color: var(--dr-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dr-job-note[hidden] { display: none; }
 .dr-translation-progress { width: clamp(68px, 10vw, 150px); height: 7px; flex-shrink: 0; accent-color: var(--dr-accent, #2459a9); }
 .dr-progress-text { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--dr-muted); flex-shrink: 0; }
 .dr-translation-options .dr-translation-progress { display: block; width: 100%; margin-top: 1em; }
@@ -109,6 +121,9 @@
 .dr-bridge-absorbed { display: flex; width: 100%; height: 100%; align-items: center; justify-content: flex-start; box-sizing: border-box; font-family: "PingFang SC", "DeepRead Hei", -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Microsoft YaHei", sans-serif; }
 .dr-bridge-absorbed[data-dir="next"], .dr-bridge-absorbed[data-dir="next-col"] { justify-content: flex-end; align-items: flex-end; }
 .dr-bridge-absorbed[data-dir="prev"], .dr-bridge-absorbed[data-dir="prev-col"] { justify-content: flex-start; align-items: flex-start; }
+/* A passage whose translation has to be checked: a small word and a thin line in the margin. */
+.dr-review-mark { position: absolute; box-sizing: border-box; width: 9px; writing-mode: vertical-rl; border-right: 1px dotted rgba(168, 116, 24, 0.75);
+  color: rgba(168, 116, 24, 0.9); font: 6.5px/8px var(--dr-font, sans-serif); white-space: nowrap; user-select: none; -moz-user-select: none; pointer-events: auto; }
 .dr-parallel-text p { margin: 0; }
 .dr-parallel-text[data-type-role] .dr-parallel-copy > p + p { margin-block-start: var(--dr-paragraph-gap); }
 .deepread-parallel :is(button,input,summary,[tabindex]):focus-visible { outline: 2px solid var(--dr-accent); outline-offset: -2px; }
@@ -136,6 +151,7 @@
 .dr-native-passages[open] { width: min(34rem, 94vw); }
 .dr-native-passages h3 { margin: 1em 0 .45em; font-size: 1em; color: var(--dr-muted); }
 .dr-native-passages p { line-height: 1.65; margin: .4em 0; }
+.dr-native-passages .dr-passage-why { color: var(--dr-muted); }
 .dr-native-passages.dr-google-mode {
   font-family: "PingFang SC", "DeepRead Hei", -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Microsoft YaHei", sans-serif;
 }

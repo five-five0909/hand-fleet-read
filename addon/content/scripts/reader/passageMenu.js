@@ -11,7 +11,7 @@
   const NS = "http://www.w3.org/1999/xhtml";
   const inside = (x, y, r, pad = 0) => r && x >= r[0] - pad && x <= r[2] + pad && y >= r[1] - pad && y <= r[3] + pad;
   const area = (r) => (r[2] - r[0]) * (r[3] - r[1]);
-  const slotFor = (page, suffix) => `page:${page.index}:${page.language}${suffix || ""}`;
+  const shown = (unit) => DeepRead.ParallelReader.shown(unit);
 
   /** Page coordinates (top left, as painted) → PDF coordinates. */
   function toPDF([a, b, c, d, e, f], x, y) {
@@ -37,7 +37,7 @@
     const { found } = native?.menuTarget || {};
     const surface = found?.s, page = surface?.page;
     if (!page?.units || !page.fingerprint) return null;
-    const usable = (unit) => (unit && !unit.verbatim && !unit.manual && unit.role !== "ref_text" ? { surface, unit } : null);
+    const usable = (unit) => (unit && !unit.verbatim && !shown(unit).manual && unit.role !== "ref_text" ? { surface, unit } : null);
     const painted = found.block && page.units[Number(found.block.dataset.sourceUnit)];
     if (painted) return usable(painted);
     const [x, y] = toPDF(page.transform, found.x, found.y);
@@ -68,27 +68,27 @@
     return () => nodes.forEach((node) => { try { node.remove(); } catch { /* the tab is gone */ } });
   }
 
-  /** One passage, on its own. Resolves to { translation, bridge, loose }. */
-  async function request(reader, page, unit, signal) {
+  /** One passage, on its own. Resolves to { translation, bridge, loose, review }. */
+  async function request(reader, page, unit, signal, send) {
     const PLAN = DeepRead.ParallelPage, { language } = page;
-    const send = (options) => DeepRead.LLM.complete(options);
     const joined = unit.bridge?.kind === "owner" ? unit.bridge : null;
-    const work = { ...unit, translation: "", termBase: undefined, codeVerbatim: false, retainedOriginal: false, loose: false, bridge: joined,
+    const work = { ...unit, translation: "", termBase: undefined, codeVerbatim: false, retainedOriginal: false, loose: false, review: undefined, bridge: joined,
       ...(joined ? { modelText: joined.ownedText, context: undefined, before: undefined, after: undefined, foreignNumbers: undefined } : {}) };
     const bound = DeepRead.ParallelTerms.constrain(work, await reader.paperTerms(page, signal, false, send));
     if (bound?.ready) return { translation: bound.ready, bridge: joined };
     const item = bound?.work || work;
     try {
       await PLAN.translate([item], { language, signal, context: joined ? undefined : page.context, concurrency: 1, request: send });
-      return { translation: bound?.restore ? bound.restore(item.translation) : item.translation, bridge: joined };
+      return { translation: bound?.restore ? bound.restore(item.translation) : item.translation, bridge: joined, loose: !!item.loose, review: item.review };
     } catch (error) {
       if (!error?.incomplete || signal.aborted) throw error;
     }
     // Every answer failed a check, mostly a formula the model rewrote. The reader asked for this passage,
     // so take a translation with the formulas written out instead of leaving it in the original.
     const alone = joined?.ownedText && !unit.tokens?.length ? { ...unit, bridge: null, modelText: joined.ownedText } : { ...unit, bridge: null };
-    const free = await PLAN.translateFreely({ ...alone, translation: "", loose: false }, { language, signal, request: send });
-    if (!free) throw new Error(tr("模型没有给出可用的译文，请再试一次或换一个模型。", "The model gave no usable translation. Try again or use another model."));
+    let why = "";
+    const free = await PLAN.translateFreely({ ...alone, translation: "", loose: false, retainedOriginal: false }, { language, signal, request: send, any: true, heard: (found) => { why = found.refused; } });
+    if (!free) throw new Error(tr(`${DeepRead.ParallelInline.reasonText(why)}。请再试一次或换一个模型。`, `${DeepRead.ParallelInline.reasonText(why)}. Try again or use another model.`));
     return { ...free, bridge: null };
   }
 
@@ -97,6 +97,9 @@
     if (signal.aborted || !reader.root || surface.page !== page) return;
     if (!DeepRead.LLM.isConfigured()) throw new Error(DeepRead.t("error.noLLM"));
     if (reader.settingsChanged(page)) return;
+    await reader.beginJob(page);
+    if (signal.aborted || !reader.root || surface.page !== page) return;
+    const send = DeepRead.ParallelReader.transport(1, signal);
     const identity = unit && unit.source + JSON.stringify(unit.rect);
     const find = () => page.units.find((u) => (item ? u.added?.id === item.id : u === unit || u.source + JSON.stringify(u.rect) === identity));
     if (item && !find()) {
@@ -113,13 +116,13 @@
     if (!current) { undo(); throw new Error(tr("这一处没有可以单独翻译的文字。", "There is no text here that can be translated by itself.")); }
     const clear = badge(reader, page, current.rect);
     try {
-      const answer = await request(reader, page, current, signal);
+      const answer = await request(reader, page, shown(current), signal, send);
       if (signal.aborted) return;
       // The page may have been laid out again meanwhile.
       const now = find();
       if (!now) return;
-      Object.assign(now, { termBase: undefined, codeVerbatim: false, retainedOriginal: false, loose: false }, answer);
-      const saved = await DeepRead.Store.mergeComparisonTranslations(reader.session.key, page.fingerprint, slotFor(page, reader.cacheSuffix), PLAN.records([now]), page.saved);
+      Object.assign(now, { termBase: undefined, codeVerbatim: false, retainedOriginal: false, loose: false, review: undefined }, answer, { by: send.config.model });
+      const saved = await DeepRead.Store.mergeComparisonTranslations(reader.session.key, page.fingerprint, reader.slotOf(page), PLAN.records([now]), page.saved);
       if (!saved) throw new Error(tr("这一页刚在别处重新翻译过，请重新打开对照。", "This page was just translated again elsewhere. Reopen the comparison."));
       page.saved = saved;
       done = true;
@@ -138,10 +141,18 @@
   /** Several passages can be asked for one after the other; they are translated in turn. */
   function translate(reader, wanted) {
     const queue = reader.passageQueue || Promise.resolve();
+    const count = (by) => {
+      reader.passages = (reader.passages || 0) + by;
+      if (reader.root) reader.refreshExport();
+    };
+    count(1);
     const job = queue.then(() => run(reader, wanted)).catch((error) => {
       if (error?.name === "AbortError" || wanted.surface.controller.signal.aborted || !reader.root) return;
       DeepRead.log("Passage not translated", error?.stack || String(error));
       reader.setStatus(tr("这一段没有译成：", "Passage not translated: ") + DeepRead.util.formatError(error), "error");
+    }).finally(() => {
+      count(-1);
+      if (reader.root) void reader.fillEditions();
     });
     reader.passageQueue = job;
     return job;
@@ -152,7 +163,7 @@
     if (!native?.ready || Date.now() - (native.menuTarget?.at || 0) > 2000) return;
     const wanted = target(native);
     if (!wanted) return;
-    const { unit } = wanted, page = wanted.surface.page;
+    const unit = wanted.unit && shown(wanted.unit), page = wanted.surface.page;
     const again = unit?.translation && unit.bridge?.kind !== "absorbed" && !unit.retainedOriginal;
     append({
       label: again ? tr("重新翻译这一段", "Translate this passage again") : tr("翻译这一段", "Translate this passage"),

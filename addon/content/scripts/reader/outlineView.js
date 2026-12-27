@@ -154,7 +154,22 @@
 
     async stored(language) {
       const saved = await DeepRead.Store.comparisonData(this.session.key, this.fingerprint, DeepRead.Outline.slot(language));
-      return saved?.v === DeepRead.Outline.VERSION && saved.nodes?.length ? saved : null;
+      return saved?.v === DeepRead.Outline.VERSION && saved.nodes?.length ? this.retitled(saved, language) : null;
+    }
+
+    /** Headings that are translated in the edition on the page read the same in the outline. */
+    async retitled(saved, language) {
+      let known = new Map();
+      try {
+        const { suffix, bases } = await DeepRead.Editions.shown(this.session, this.fingerprint, language);
+        known = await this.knownTitles(this.fingerprint, language, [suffix, ...bases]);
+      } catch (error) { DeepRead.log("Outline titles not refreshed", String(error)); }
+      return { ...saved, nodes: saved.nodes.map((node) => ({ ...node, z: known.get(DeepRead.Outline.key(node.t)) || node.z })) };
+    }
+
+    /** Another edition was chosen. */
+    follow() {
+      if (this.saved && !this.controller && !this.detached) this.load(this.language);
     }
 
     setSaved(saved) {
@@ -310,8 +325,6 @@
       const { session } = this, check = () => { if (signal.aborted) throw aborted(); };
       await session.init();
       const language = DeepRead.prefs.language(), fingerprint = this.fingerprint, pdf = session.pdfAdapter().pdfDocument, count = pdf.numPages;
-      const suffix = await DeepRead.ParallelReader.computeCacheSuffix();
-      check();
       // Made on another computer already? Then it is not paid for twice.
       if (!this.saved && DeepRead.AutoSync?.enabled()) {
         status(tr("正在查看云端是否已有大纲…", "Looking for an outline in the cloud…"));
@@ -321,6 +334,7 @@
         if (found) return { language, ...found };
       }
       const pages = await this.parsedPages(fingerprint);
+      const { suffix, bases } = await DeepRead.Editions.shown(session, fingerprint, language), editions = [suffix, ...bases];
       check();
       const items = [...pages.values()].flat();
       const open = Array.from({ length: count }, (_, index) => index).filter((index) => !pages.has(index));
@@ -344,8 +358,8 @@
       await this.measure(list, pdf, signal, status);
       const nodes = await DeepRead.Outline.generate({
         list, entries, language, signal, onStatus: status,
-        known: await this.knownTitles(fingerprint, language, suffix),
-        terms: await this.terms(fingerprint, language, suffix),
+        known: await this.knownTitles(fingerprint, language, editions),
+        terms: await this.terms(fingerprint, language, editions),
         request: (options) => DeepRead.LLM.complete(options),
         concurrency: Math.max(1, Number(DeepRead.prefs.get("llm.concurrency")) || 4)
       });
@@ -399,25 +413,30 @@
       }
     }
 
-    async knownTitles(fingerprint, language, suffix) {
+    /** `editions`: the one on the page first, then those shown where it has nothing. */
+    async knownTitles(fingerprint, language, editions) {
       const known = new Map();
       try {
-        for (const { entry } of await DeepRead.Papers.translations(this.session.key, fingerprint, language, suffix)) {
+        const [id = ""] = await DeepRead.Papers.known(this.session, fingerprint);
+        for (const suffix of editions) for (const { entry } of await DeepRead.Papers.translations(id, fingerprint, language, suffix)) {
           if (entry.text.length > 300) continue;
           let source = "";
           try { source = JSON.parse(entry.identity)[0]; } catch { continue; }
           if (typeof source !== "string" || source.length > 240) continue;
-          const text = DeepRead.Outline.plainTranslation(entry), id = DeepRead.Outline.titleKey(source);
-          if (id && text && !known.has(id)) known.set(id, text);
+          const text = DeepRead.Outline.plainTranslation(entry), key = DeepRead.Outline.titleKey(source), before = known.get(key);
+          if (key && text && (!before || (entry.manual && !before.manual))) known.set(key, { text, manual: !!entry.manual });
         }
       } catch (error) { DeepRead.log("Translated headings unavailable", String(error)); }
-      return known;
+      return new Map([...known].map(([key, { text }]) => [key, text]));
     }
 
-    async terms(fingerprint, language, suffix) {
+    async terms(fingerprint, language, editions) {
       const own = DeepRead.ParallelTerms.userTerms(language);
-      const paper = await DeepRead.Store.comparisonData(this.session.key, fingerprint, `terms:v1:${language}${suffix}`).catch(() => null);
-      return [...own, ...(Array.isArray(paper) ? paper : [])];
+      for (const suffix of editions) {
+        const paper = await DeepRead.Store.comparisonData(this.session.key, fingerprint, `terms:v1:${language}${suffix}`).catch(() => null);
+        if (Array.isArray(paper)) return [...own, ...paper];
+      }
+      return own;
     }
 
     /** The plugin leaves this reader: put Zotero's own outline back. */

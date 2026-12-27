@@ -57,6 +57,53 @@
     return (2 * common) / (printed.length + needle.length - 6) >= 0.86 ? chars : [];
   }
 
+  const TEX = /\$\$[\s\S]*?\$\$|\$[^$\n]*\$|\\\([\s\S]*?\\\)/gu;
+
+  const grams = (text) => { const list = []; for (let i = 0; i + 4 <= text.length; i++) list.push(text.slice(i, i + 4)); return list; };
+  const share = (list, text) => list.filter((gram) => text.includes(gram)).length / Math.max(1, list.length);
+  /** Letters and digits as printed: formulas count with their letters, not with the names of their commands. */
+  const spelled = (source) => normalized(source.replace(/\\(?:[a-zA-Z]+|.)/gu, " "));
+
+  /** Do these printed characters carry this text? The parser read it in this frame, so the question is only
+   *  whether the frame holds something else as well, or just the first part of the text. */
+  function carries(chars, source) {
+    const printed = normalized(chars.map(glyphText).join("")), whole = spelled(source), prose = source.replace(TEX, " ");
+    const words = (text) => (text.replace(/[-‐]\n/gu, "").normalize("NFKC").match(/\p{L}{4,}/gu) || []).map(normalized);
+    const strange = words(glyphStream(chars).text), known = strange.filter((word) => whole.includes(word)).length;
+    if (strange.length && known / strange.length < 0.72) return false;
+    const letters = normalized(prose);
+    if (letters.length < 12) return printed.length >= 3 && printed.length <= whole.length * 1.5 + 6 && words(prose).every((word) => printed.includes(word));
+    // Nearly all that is printed belongs to the text, but much of the text is not printed here: it goes on elsewhere.
+    return share(grams(letters), printed) >= (share(grams(printed), whole) >= 0.85 && printed.length < letters.length * 0.8 ? 0.72 : 0.5);
+  }
+
+  /** Lines of a frame shared out among the passages read from it, each from the line that opens most like it.
+   *  A passage whose lines say something else gets none. */
+  function linesFor(chars, texts) {
+    const lines = [];
+    let line = [];
+    for (const c of chars) {
+      line.push(c);
+      if (c.lineBreakAfter || c.paragraphBreakAfter) { lines.push(line); line = []; }
+    }
+    if (line.length) lines.push(line);
+    if (texts.length === 1) return [lines.flat()];
+    const heads = lines.map((run) => normalized(run.map(glyphText).join("")));
+    const starts = [0];
+    for (const [i, text] of texts.entries()) {
+      if (!i) continue;
+      const head = spelled(text).slice(0, 28), list = grams(head);
+      let best = -1, worth = 0.45;
+      for (let n = starts[i - 1] + 1; n < heads.length; n++) {
+        const own = heads[n].slice(0, head.length + 4), score = share(list, own) + (own.startsWith(head.slice(0, 8)) && head.length >= 3 ? 0.5 : 0);
+        if (score > worth) { best = n; worth = score; }
+      }
+      if (best < 0) return null;
+      starts.push(best);
+    }
+    return starts.map((at, i) => lines.slice(at, starts[i + 1]).flat()).map((run, i) => (carries(run, texts[i]) ? run : []));
+  }
+
   function glyphStream(chars) {
     let text = "";
     const mapping = [];
@@ -134,7 +181,8 @@
       paragraphText: typeof text === "string" ? text.trim() : "",
       paragraphIndex: i,
       minerUid: item.id ?? `item:${i}`,
-      paragraphType: referenceList ? "ref_text" : item.text_level > 0 ? "title" : item.type,
+      ...(item.label === "figure_title" && item.type === "text" ? { physicalCaption: true } : {}),
+      paragraphType: referenceList ? "ref_text" : item.label === "figure_title" && item.type === "text" ? "caption" : item.text_level > 0 ? "title" : item.type,
       headingLevel:item.text_level, layoutPart:item.layoutPart,
       bbox: item.bbox,
       context: item.context,
@@ -198,7 +246,8 @@
     const program = /^([a-z][\w.-]*)\s+[a-z][\w./-]*(?:\s|$)/u.exec(first)?.[1];
     const shell = rows.length >= 2 && program && rows.every((r) => r.startsWith(program + " ")) &&
       rows.some((r) => /\s--[\w-]+/u.test(r));
-    const commandTranscript = /^\$\s+[\w./-]+/u.test(first);
+    // "$ pip install" is a prompt; "$ i $. Figure 2 shows" is a sentence that opens with a formula.
+    const commandTranscript = /^\$\s+[\w./-]+/u.test(first) && !/^\$[^$]+\$(?![\w{(])/u.test(first);
     const pythonImport = rows.some((r) => /^(?:from\s+[\w.]+\s+import\s|import\s+\w)/u.test(r)) &&
       rows.some((r) => /^[\w.]+\s*=|^\w+\(/u.test(r));
     const functionCall = /^[A-Za-z_][\w.]*\(\s*["'[{]/u.test(first) && /\)\s*;?$/u.test(last);
@@ -1002,6 +1051,16 @@
       if (!used.has(p.minerUid) && !known.has(JSON.stringify([normalized(p.paragraphText), p.bbox])))
         sources.push(p);
     }
+    // The parser found printed text inside or at the edge of a picture and read it separately: a label, a
+    // subcaption, a text box. The picture's frame does not keep it from being translated in its place.
+    const pictures = nativeParser ? [] : items.filter((it) => (it.type === "image" || it.type === "chart") && valid(it.bbox));
+    const area = (r) => (r[2] - r[0]) * (r[3] - r[1]);
+    if (pictures.length) for (const [i, p] of sources.entries()) {
+      if (p.visualOwner != null || !(p.paragraphType === "text" || p.physicalCaption) || !valid(p.bbox)) continue;
+      const shared = (r) => Math.max(0, Math.min(r[2], p.bbox[2]) - Math.max(r[0], p.bbox[0])) * Math.max(0, Math.min(r[3], p.bbox[3]) - Math.max(r[1], p.bbox[1]));
+      const picture = pictures.filter((it) => shared(it.bbox) > 0 && area(p.bbox) < area(it.bbox)).sort((a, b) => shared(b.bbox) - shared(a.bbox))[0];
+      if (picture) sources[i] = { ...p, visualOwner: picture.id };
+    }
     sources.push(...uncoveredHeadings(sources, chars, view, recovered.tableBounds));
     visualSources(sources, items, chars, view, rasterLabels, figureLabels);
     const paperTitle = items.find((it) => it.page_idx === 0 && it.text_level === 1 && valid(it.bbox));
@@ -1097,7 +1156,11 @@
       const pointTranslation = pointTexts.every(Boolean) ? pointTexts.join(" ") : "";
       const joined = reuse && continuationFor?.(p);
       const fragment = joined?.fragments?.find((part) => part.key === `p_${p.pageIndex}_${p.paragraphIndex}`)?.text;
-      for (const u of layout) {
+      // The parser read this text inside this frame. If its letters cannot be told apart one by one,
+      // the frame still says where the passage is printed.
+      const printed = !glyphs.length && (!caption || p.physicalCaption) && !p.inlineGlyphs && !p.nativeOCR && region && bounded.some((c) => glyphText(c).trim()) &&
+        carries(bounded, p.paragraphText) ? linesFor(bounded, layout.map((u) => u.sourceText || p.paragraphText)) : null;
+      for (const [position, u] of layout.entries()) {
         const single = layout.length === 1;
         let source = u.sourceText || p.paragraphText;
         if (tag && source.startsWith(tag.label)) source = source.slice(tag.label.length).trimStart();
@@ -1124,8 +1187,10 @@
         ) {
           rects = existingRects.length ? existingRects : [region];
         }
+        const framed = !local.length && !rects.length && printed?.[position]?.length ? printed[position] : null;
+        if (framed) rects = linesOf(framed);
         const rect = union(rects);
-        const sourceSize = DeepRead.Typography.metrics(local)?.fontSize || p.typography?.fontSize || 0;
+        const sourceSize = DeepRead.Typography.metrics(framed || local)?.fontSize || p.typography?.fontSize || 0;
         const size =
           p.centered && local.length
             ? Math.max(...local.map((c) => c.fontSize || 0), sourceSize)
@@ -1211,7 +1276,8 @@
           allItalic: bodyChars.length > 0 && bodyChars.every(DeepRead.Typography.italic),
           boldTitle: !bodyChars.length || bodyChars.filter(DeepRead.Typography.bold).length > bodyChars.length / 2,
           owner: p.minerUid,
-          matched: !!local.length || !!p.nativeOCR,
+          matched: !!local.length || !!p.nativeOCR || !!framed,
+          ...(framed ? { framed: true } : {}),
           mixed:
             disconnected ||
             (type === "text_with_equation" && !local.length && !inline.tokens.some((t) => t.kind === "tex"))
@@ -1242,7 +1308,9 @@
           (p.paragraphText.match(/\p{Lu}[\p{L}.’-]+\s+\p{Lu}[\p{L}.’-]+[\d,;¹²³∗†]/gu)||[]).length>=2 || /@|^\s*[\d*∗†‡]|\b(?:University|Institute|Laboratory)\b/u.test(p.paragraphText.slice(0,80)));
         if (p.flushLeft) block.flushLeft = true;
         if (p.flushRight) block.flushRight = true;
-        block.verbatim = !!p.verbatim || !/[\p{L}\p{N}]/u.test(block.modelText.replace(/⟦D+\d+⟧/gu,""));
+        block.verbatim = !!p.verbatim || !/[\p{L}\p{N}]/u.test(block.modelText.replace(/⟦D+\d+⟧/gu,"")) ||
+          // The letter of a panel: "a", "(b)". Nothing to translate, and no reason to ask a model.
+          ((type === "text" || p.physicalCaption) && single && !u.marker && /^\(?[A-Za-z]\)?[.:]?$/u.test(source.trim()));
         if (p.codeVerbatim || (!block.verbatim && !block.title && !block.caption && (type === "text" || type === "text_with_equation") &&
             isCodeExcerpt(p.paragraphText, { monoRatio: local.length ? local.filter((c) => DeepRead.Typography.monospace(c)).length / local.length : 0 }))) {
           block.verbatim = true;
@@ -1366,22 +1434,37 @@
     const bbox = (r) => ({ left: r[0], top: r[1], right: r[2], bottom: r[3] });
     const { layoutRectsOverlap } = DeepRead.ParallelTypeset.engine().FitModelParts.rects;
     const overlaps = (a, b, tolerance) => layoutRectsOverlap(bbox(a), bbox(b), tolerance);
+    const blocked = (unit, candidate, tolerance, others = units) =>
+      barriers.some(
+        (b) =>
+          b.rect &&
+          overlaps(candidate, b.rect, tolerance) &&
+          // Old text-layer caches may extend the next figure's estimated
+          // region above the previous caption. The label's own PDF glyphs
+          // and identified figure still determine its physical location.
+          !(b.estimatedGraphic && unit.matched && unit.verifiedLabel && unit.visualOwner != null) &&
+          !(b.estimatedGraphic && unit.caption && unit.matched && /^(?:Fig(?:ure)?\.?|Table|Tab\.)\s+(?:\d+|[IVXLCDM]+)\b/iu.test(unit.source)) &&
+          !(unit.caption && unit.matched && unit.owner != null && b.owner === unit.owner) &&
+          !(unit.visualOwner != null && b.owner === unit.visualOwner && (unit.verifiedLabel || unit.matched))
+      ) ||
+      others.some((other) => other !== unit && valid(other.rect) && overlaps(candidate, other.rect, tolerance));
+    const fromPDF = (u) => /^(?:pdf-heading|pdf-prose|uncovered):/u.test(String(u.owner));
+    // A passage placed by its frame alone that would cover a formula or its neighbour: the frame is not exact
+    // enough. Its printed lines are then found one by one, see `uncoveredLines`.
+    for (const unit of units) if (unit.framed && blocked(unit, unit.rect, 2.6, units.filter((other) => !fromPDF(other))))
+      Object.assign(unit, { rect: null, rects: [], matched: false, framed: false });
+    // One printed line read twice, by the parser and from the PDF's own text: the parser's stays.
+    for (let i = units.length - 1; i >= 0; i--) {
+      const again = units[i];
+      if (!valid(again.rect) || !fromPDF(again)) continue;
+      const text = normalized(again.source);
+      if (units.some((u) => u !== again && valid(u.rect) && !u.verbatim && normalized(u.source).includes(text) &&
+          Math.max(0, Math.min(u.rect[2], again.rect[2]) - Math.max(u.rect[0], again.rect[0])) *
+          Math.max(0, Math.min(u.rect[3], again.rect[3]) - Math.max(u.rect[1], again.rect[1])) > area(again.rect) * 0.5)) units.splice(i, 1);
+    }
     for (const unit of units) {
       const r = unit.rect;
-      const obstructed = (candidate, tolerance) =>
-        barriers.some(
-          (b) =>
-            b.rect &&
-            overlaps(candidate, b.rect, tolerance) &&
-            // Old text-layer caches may extend the next figure's estimated
-            // region above the previous caption. The label's own PDF glyphs
-            // and identified figure still determine its physical location.
-            !(b.estimatedGraphic && unit.matched && unit.verifiedLabel && unit.visualOwner != null) &&
-            !(b.estimatedGraphic && unit.caption && unit.matched && /^(?:Fig(?:ure)?\.?|Table|Tab\.)\s+(?:\d+|[IVXLCDM]+)\b/iu.test(unit.source)) &&
-            !(unit.caption && unit.matched && unit.owner != null && b.owner === unit.owner) &&
-            !(unit.visualOwner != null && b.owner === unit.visualOwner && (unit.verifiedLabel || unit.matched))
-        ) ||
-        units.some((other) => other !== unit && valid(other.rect) && overlaps(candidate, other.rect, tolerance));
+      const obstructed = (candidate, tolerance) => blocked(unit, candidate, tolerance);
       // A short last line can lie beside the top of a display equation.
       // The glyph masks stay on that line; shorten the typesetting frame by
       // the small amount of clear leading occupied by the neighbouring box.
@@ -1403,6 +1486,8 @@
         !unit.mixed &&
         !obstructed(r, 0.6)
       );
+      // Why its translation is listed beside the page instead of standing in its place.
+      if (!unit.placed) unit.unplaced = !valid(r) || !inside(view, r[0], r[1], 1) || !inside(view, r[2], r[3], 1) ? "nowhere" : unit.mixed ? "mixed" : "overlap";
       if (unit.placed) {
         if (unit.documentTitle && unit.direction[0] > 0.99) {
           const cap = unit.size * (unit.rects.length > 1 ? 0.46 : 0.18);
@@ -1633,6 +1718,7 @@
       if (ranked.length > 1 && Math.abs(ranked[0].dist - ranked[1].dist) < 1) return null;
       return ranked[0].entry;
     };
+    const origin = new Map();
     const coreContract = (u) => JSON.stringify([u.modelText, (u.tokens || []).map((s) => [s.kind, s.source, s.display])]);
     for (const u of units) {
       const wantContract = contract(u);
@@ -1651,6 +1737,7 @@
           matchedByCore = true;
         }
       }
+      if (cached?.by || cached?.review) origin.set(u, cached);
       if (cached?.manual && (cached.contract === wantContract || matchedByCore) && DeepRead.ParallelInline.valid(u,cached.text)) {
         u.translation = cached.text;
         u.manual = true;
@@ -1679,6 +1766,7 @@
         if (/⟦D+\d+⟧/u.test(cached.text) && cached.contract !== wantContract) continue;
         u.translation = cached.text;
         u.loose = true;
+        u.review = cached.review;
         continue;
       }
       if (cached.bridge?.kind === "absorbed" && typeof cached.text === "string" && cached.text.trim()) {
@@ -1687,7 +1775,10 @@
         continue;
       }
       if ((cached.codeVerbatim || cached.retainedOriginal) && typeof cached.text === "string") {
+        // The reader asks for this page again: what stayed in the original is open once more.
+        if (cached.review && u.redo) continue;
         u.translation = cached.text;
+        u.review = cached.review;
         if (cached.codeVerbatim) u.codeVerbatim = true;
         if (cached.retainedOriginal) u.retainedOriginal = true;
         continue;
@@ -1710,6 +1801,10 @@
       else if (!cached.contract) u.translation=DeepRead.ParallelInline.fromLegacy(u,cached.text);
       else u.translation=migrateInlineMath(u,cached);
       if (u.translation && translationIssue(u, u.translation)) u.translation = "";
+    }
+    for (const [u, row] of origin) if (u.translation === row.text) {
+      if (row.by) u.by ||= row.by;
+      if (row.review && !row.manual) u.review = row.review;
     }
     for (const u of units) {
       if (!u.panelCaption || u.translation || u.tokens?.length || !u.rect) continue;
@@ -1748,6 +1843,20 @@
     return { exact, core, loose, size: exact.size };
   }
 
+  /** Long passages of a library by their letters. `letters`: how the caller reads a text. Made when first asked for. */
+  function wholeIn(saved, letters) {
+    if (saved.whole) return saved.whole;
+    saved.whole = new Map();
+    for (const list of saved.exact.values()) for (const { entry, at } of list) {
+      let source, rect;
+      try { [source, , rect] = JSON.parse(entry.identity); } catch { continue; }
+      if (typeof source !== "string" || source.length < 40) continue;
+      const text = letters(source);
+      saved.whole.set(text, [...(saved.whole.get(text) || []), { at, manual: !!entry.manual, placed: !!rect }]);
+    }
+    return saved.whole;
+  }
+
   /**
    * Fill passages that have no translation on this page from the rest of the paper:
    * another PDF copy, another page numbering, another parser. The words, protected
@@ -1756,9 +1865,10 @@
   function adopt(units, saved, { index, resetAt = 0, entries = [] } = {}) {
     const adopted = [];
     if (!saved?.size) return adopted;
-    const undone = new Set(entries.filter((row) => row.undone).map((row) => row.identity));
+    const undone = new Map(entries.filter((row) => row.undone).map((row) => [row.identity, row.at || Infinity]));
     const pick = (list, unit) => {
-      const usable = (list || []).filter((item) => item.at >= resetAt);
+      // What the user corrected also holds for a page that is translated anew, wherever it was corrected.
+      const usable = (list || []).filter((item) => (item.entry.manual ? !(item.at < undone.get(identity(unit))) : item.at >= resetAt));
       if (usable.length < 2) return usable[0];
       const best = usable.reduce((a, b) => DeepRead.Papers.prefer({ ...a.entry, at: a.at, item: a }, { ...b.entry, at: b.at, item: b }).item);
       if (best.entry.manual || unit.source.length >= 24 || new Set(usable.map((item) => item.entry.text)).size === 1) return best;
@@ -1767,7 +1877,7 @@
       return here.length && new Set(here.map((item) => item.entry.text)).size === 1 ? here[0] : undefined;
     };
     for (const u of units) {
-      if (u.manual || u.bridge || u.verbatim || u.codeVerbatim || u.retainedOriginal) continue;
+      if (u.manual || u.bridge || u.verbatim || u.codeVerbatim || (u.retainedOriginal && !u.review)) continue;
       const tokens = (u.tokens || []).map((t) => [t.kind, t.source, t.display]);
       const free = !u.context?.length && !u.hint;
       let item = pick(saved.exact.get(contract(u)), u);
@@ -1785,16 +1895,101 @@
       }
       if (!item) continue;
       const { entry } = item;
-      if (u.translation && !(entry.manual && text !== u.translation && !undone.has(identity(u)))) continue;
-      if (entry.manual ? !DeepRead.ParallelInline.valid(u, text) : translationIssue(u, text)) continue;
+      if (u.translation && !u.review && !(entry.manual && text !== u.translation)) continue;
+      if (entry.manual ? !DeepRead.ParallelInline.valid(u, text) : translationIssue(u.review ? { ...u, loose: false, retainedOriginal: false } : u, text)) continue;
+      if (u.review) Object.assign(u, { loose: false, retainedOriginal: false, review: undefined });
       u.translation = text;
       if (entry.replaces) u.termBase = entry.replaces;
       if (entry.manual) { u.manual = true; u.revisions = entry.revisions || []; }
-      adopted.push({ unit: u, at: item.at });
+      u.by = entry.by;
+      // Only borrowed: taken back over there, it is gone here as well.
+      u.borrowed = !!(entry.manual && item.otherEdition);
+      adopted.push({ unit: u, at: item.at, borrowed: u.borrowed });
     }
     return adopted;
   }
 
+  /**
+   * After the PDF was parsed again a passage can read a little differently, or have another cut. Its saved
+   * translation no longer fits letter by letter, but it is still the text of this place. Shows it there, so
+   * that no page turns back to the original. `stale`: a letter or digit differs, so it is translated anew. What
+   * was corrected by hand is kept and marked for checking instead.
+   */
+  function nearby(units, rows) {
+    // Greek letters are printed as such and written as commands: they do not count.
+    const letters = (source) => spelled(source).replace(/\p{Script=Greek}/gu, "");
+    const found = new Map(), open = units.filter((u) => !u.translation && !u.verbatim && valid(u.rect));
+    if (!open.length || !rows?.length) return found;
+    const shownAs = new Set(units.map((u) => u.translation).filter(Boolean)), area = (r) => (r[2] - r[0]) * (r[3] - r[1]);
+    const old = [];
+    for (const row of rows) {
+      if (!row.text?.trim() || !row.contract || row.bridge || row.lost || row.codeVerbatim || row.retainedOriginal || shownAs.has(row.text)) continue;
+      try {
+        const [source, , rect] = JSON.parse(row.identity), [, tokens] = JSON.parse(row.contract);
+        const text = letters(source);
+        if ((valid(rect) || text.length >= 40) && text.length >= 12) old.push({ row, rect: valid(rect) ? rect : null, text, tokens: tokens || [], grams: grams(text) });
+      } catch { /* A row of another format. */ }
+    }
+    const texts = units.map((u) => letters(u.source));
+    // One old passage that is read as two now, each in its own column: each shows its share of the old text.
+    const partOf = (u, text, own) => {
+      if (text.length < 20) return null;
+      const item = old.find((item) => item.text.length > text.length + 11 && share(own, item.text) >= 0.95 &&
+        texts.some((other, i) => units[i] !== u && other !== text && other.length >= 12 && item.text.includes(other.slice(0, 12)) && item.text.includes(other.slice(-12)) && !text.includes(other)));
+      if (!item) return null;
+      // The same words can stand in it twice. The right pair is as far apart as this half is long.
+      const all = (words) => { const list = []; for (let at = item.text.indexOf(words); at >= 0; at = item.text.indexOf(words, at + 1)) list.push(at); return list; };
+      const ends = all(text.slice(-12));
+      const [found] = all(text.slice(0, 12)).flatMap((from) => ends.map((at) => ({ from, to: at + 12, off: Math.abs(at + 12 - from - text.length) }))).sort((a, b) => a.off - b.off);
+      return found && found.off <= text.length * 0.2 ? { item, from: found.from / item.text.length, to: found.to / item.text.length } : null;
+    };
+    // The end of a sentence or clause next to this share of the text.
+    const stop = (text, part) => {
+      if (part < 0.03 || part > 0.97) return part < 0.5 ? 0 : text.length;
+      const ends = [...text.matchAll(/[。！？；，、.!?;,][”’）)」』]*\s*/gu)].map((m) => m.index + m[0].length).filter((at) => at < text.length);
+      return ends.sort((a, b) => Math.abs(a - part * text.length) - Math.abs(b - part * text.length))[0] ?? Math.round(part * text.length);
+    };
+    const flat = (token) => spelled(token.source || token.display || "") || String(token.source || token.display);
+    for (const u of open) {
+      const text = letters(u.source);
+      if (text.length < 12) continue;
+      const own = grams(text), part = partOf(u, text, own), here = old.filter((item) => item.rect &&
+        Math.max(0, Math.min(item.rect[2], u.rect[2]) - Math.max(item.rect[0], u.rect[0])) *
+        Math.max(0, Math.min(item.rect[3], u.rect[3]) - Math.max(item.rect[1], u.rect[1])) >= Math.min(area(item.rect), area(u.rect)) * 0.5);
+      const like = (item) => Math.min(share(own, item.text), share(item.grams, text));
+      const [best] = here.map((item) => ({ item, like: like(item) })).sort((a, b) =>
+        Math.round(b.like * 20) - Math.round(a.like * 20) || !!b.item.row.manual - !!a.item.row.manual || (b.item.row.at || 0) - (a.item.row.at || 0));
+      const same = best?.item.text === text, half = !!part && !same;
+      let used = half ? [part.item] : best?.like >= 0.6 ? [best.item] : [];
+      if (!half && !same) {
+        // Two old passages that are read as one now: together they say more of it than either does.
+        const parts = here.filter((item) => share(item.grams, text) >= 0.85)
+          .filter((item, i, all) => !all.some((other, j) => j < i && other.text === item.text));
+        if (parts.length > 1 && share(own, parts.map((item) => item.text).join("")) >= Math.max(0.6, (best?.like || 0) + 0.1))
+          used = parts.sort((a, b) => text.indexOf(a.text.slice(0, 12)) - text.indexOf(b.text.slice(0, 12)));
+      }
+      if (!used.length) continue;
+      const left = (u.tokens || []).slice();
+      let whole = true;
+      const cut = half ? (words) => words.slice(stop(words, part.from), stop(words, part.to)) : (words) => words;
+      const translation = used.map(({ row, tokens }) => cut(row.text).replace(TOKEN, (id, offset) => {
+        const was = tokens[Number(/\d+/u.exec(id)[0])];
+        if (!was) { whole = false; return ""; }
+        const before = { source: was[1], display: was[2] }, at = left.findIndex((token) => flat(token) === flat(before));
+        if (at >= 0) return left.splice(at, 1)[0].id;
+        whole = false;
+        // The number of a heading may be a passage of its own now.
+        return offset === 0 && !text.includes(flat(before)) ? "" : before.display || before.source || "";
+      }).trim()).join(/^(?:zh|ja)/iu.test(u.language || "zh") ? "" : " ");
+      if (!translation) continue;
+      const { row } = used[0], manual = used.some((item) => item.row.manual), stale = used.length > 1 || used[0].text !== text;
+      found.set(u, { translation, manual, revisions: manual ? row.revisions || [] : undefined, termBase: row.replaces, review: manual && stale ? "changed" : row.review, by: row.by,
+        loose: !!row.loose || !whole || left.length > 0, bridge: null, stale: !manual && stale });
+    }
+    return found;
+  }
+
+  /** `by`: the model that wrote the passage, if the caller noted it. It never takes part in a comparison. */
   function records(units) {
     return units.filter((u) => u.translation).map((u) => ({ identity: identity(u), contract: contract(u), text: u.translation,
       ...(u.termBase ? {replaces:u.termBase} : {}),
@@ -1802,8 +1997,10 @@
       ...(u.codeVerbatim ? {codeVerbatim:true} : {}),
       ...(u.retainedOriginal ? {retainedOriginal:true} : {}),
       ...(u.loose ? {loose:true} : {}),
+      ...(u.review ? {review:u.review} : {}),
       ...(u.added ? {added:u.added} : {}),
-      ...(u.manual ? {manual:true,revisions:u.revisions} : {}) }));
+      ...(u.manual ? {manual:true,revisions:u.revisions} : {}),
+      ...(u.by ? {by:u.by} : {}) }));
   }
 
   function interruptedContext(items, pageIndex) {
@@ -1893,27 +2090,61 @@
   }
 
   /**
-   * For a passage whose placeholders the model keeps losing: the same text with its formulas written out.
-   * What matches the source becomes a placeholder again and is shown as printed. Null when even that is not usable.
-   * `strict`: every number and formula has to be there, for passages nobody looks at while they are translated.
+   * What an answer is worth: { text, rank, loose, review } or { refused }. Rank 0 is in order. Rank 1 lost its
+   * placeholders but has every number and formula. The others are shown with a mark, best first; 1.5 has its
+   * placeholders in order, but a number beside them looks wrong. An answer
+   * without any translation, or with another number than the source, is refused; one that only seems to have another
+   * number is marked. `any`: the reader asked for this
+   * passage and sees the answer at once, so a short one or one without its numbers is shown as well.
    */
-  async function translateFreely(unit, { language, signal, request, strict = false }) {
-    const INLINE = DeepRead.ParallelInline;
-    const [reply] = await DeepRead.TranslationLayout.requestUnits(
-      [{ id: "p:u0", kind: unit.title ? "heading" : unit.role || "paragraph", source_text: INLINE.writtenOut(unit) }],
-      { request, targetLang: language, signal });
-    const known = new Set((unit.tokens || []).map((t) => t.id));
-    const text = String(INLINE.heal(unit, String(reply?.translation || "").replace(/⟦D+\d+⟧/gu, "")) || "").replace(/⟦D+\d+⟧/gu, (id) => (known.has(id) ? id : "")).trim();
-    if (!text) return null;
-    const issue = translationIssue(unit, text);
-    if (!issue) return { translation: text, loose: false };
-    if (/^zh/iu.test(language) && !/\p{Script=Han}/u.test(text)) return null;
-    if (strict && (!["placeholders", "placeholder_markup", "protected_value"].includes(issue) || !coversProse(unit, text) || !INLINE.keepsValues(unit, text))) return null;
-    return { translation: text, loose: true };
+  function assess(unit, answer, { any = false } = {}) {
+    const INLINE = DeepRead.ParallelInline, text = typeof answer === "string" ? answer.trim() : "";
+    if (!text) return { refused: "missing" };
+    if (!translationIssue(unit, text)) {
+      const { changed, doubt, stray } = unit.bridge?.kind || !/^zh/iu.test(unit.language || "") ? {} : INLINE.compareValues(unit, text), odd = changed || doubt || stray;
+      return odd ? { text, rank: 1.5, loose: false, review: "number_doubt:" + odd } : { text, rank: 0, loose: false };
+    }
+    const shown = INLINE.presentable(unit, text), chinese = /^zh/iu.test(unit.language || "");
+    const han = shown.match(/\p{Script=Han}/gu)?.length || 0;
+    if (!shown || (chinese && !han)) return { refused: "source_echo" };
+    const count = (s) => stripCodeTokens(s).match(/\b[A-Za-z][A-Za-z'-]+\b/gu)?.length || 0, words = count(unit.bridge?.ownedText || unit.modelText || unit.source || "");
+    // A sentence in place of a paragraph is no translation of it.
+    const tiny = chinese && han + count(shown) < words * 0.2, issue = translationIssue(unit, shown), whole = !tiny && coversProse(unit, shown);
+    if (tiny && !any) return { refused: "coverage" };
+    const { changed, doubt, missing, sparse, extra, lost } = { ...INLINE.compareValues(unit, shown), ...(chinese ? {} : { doubt: "" }) };
+    if (changed || (sparse && !any)) return { refused: "numbers:" + (changed || missing) };
+    if (issue === "reversed_range") return { refused: issue };
+    const complete = whole && !doubt && !missing && !extra && !lost;
+    if (complete && (!issue || ["placeholders", "placeholder_markup"].includes(issue))) return { text: shown, rank: 1, loose: true };
+    const [rank, review] = issue === "source_echo" ? [han < words * 0.5 ? 7 : 5, "partly_echo"] : !whole ? [6, "coverage"]
+      : doubt ? [5, "number_doubt:" + doubt] : missing ? [4, "number_lost:" + missing] : lost ? [3, "formula:" + lost.slice(0, 40)] : extra ? [3, "extra_number:" + extra] : [2, issue];
+    return { text: shown, rank, loose: true, review };
   }
 
-  /** `free`: a passage whose placeholders keep getting lost may be translated with its formulas written out. */
-  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, onStage, preview=false, limits, free=false }) {
+  /**
+   * For a passage whose placeholders the model keeps losing: the same text with its formulas written out.
+   * What matches the source becomes a placeholder again and is shown as printed. Null when even that is not usable.
+   * `repair`: what was wrong with the answers before.
+   */
+  async function translateFreely(unit, { language, signal, request, any = false, repair = "", heard }) {
+    const INLINE = DeepRead.ParallelInline;
+    const [reply] = await DeepRead.TranslationLayout.requestUnits(
+      [{ id: "p:u0", kind: unit.title ? "heading" : unit.role || "paragraph", source_text: INLINE.writtenOut(unit), ...(repair ? { repair_issue: repair } : {}) }],
+      { request, targetLang: language, signal, ...(repair ? { repair: true } : {}) });
+    const known = new Set((unit.tokens || []).map((t) => t.id));
+    const text = String(INLINE.heal(unit, String(reply?.translation || "").replace(/⟦D+\d+⟧/gu, "")) || "").replace(/⟦D+\d+⟧/gu, (id) => (known.has(id) ? id : "")).trim();
+    const found = assess({ ...unit, language }, text, { any });
+    heard?.(found);
+    if (found.refused) return null;
+    return { translation: found.text, loose: found.loose, review: found.review };
+  }
+
+  /**
+   * `free`: a passage the model keeps getting wrong is asked for once more with its formulas written out. If that
+   * does not help, the best answer is used and marked `review`. Without any usable answer the passage counts as
+   * incomplete, unless `settle(passages)` agrees to keep the original there, also marked.
+   */
+  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, onStage, preview=false, limits, free=false, settle }) {
     setContext(units,context);
     const localVerbatim = [], labels = [];
     const copies = new Map(), pending = [];
@@ -1958,7 +2189,11 @@
       cost += length;
     }
     if (batch.length) batches.push(batch);
-    const accepted = new Map(), repairIssues = new Map(), plain = new Map();
+    const accepted = new Map(), repairIssues = new Map(), plain = new Map(), best = new Map(), refusals = new Map();
+    const weigh = (u, found) => {
+      if (found.refused) { if (found.refused !== "missing" || !refusals.has(u)) refusals.set(u, found.refused); }
+      else if (!best.has(u) || found.rank < best.get(u).rank) best.set(u, found);
+    };
     async function attempt(group, repair) {
       const rows = group.map((u, i) => ({
         id: i + ":u0", kind: u.marker ? "list-item" : (u.role || "paragraph"),
@@ -1982,9 +2217,16 @@
           if (!plain.has(u)) plain.set(u, text);
           issue = "emphasis";
         }
+        // In order but for a number. Worth one repair, then it is shown with a mark.
+        const odd = !issue && !preview && assess(u, text);
+        if (odd?.review) {
+          weigh(u, odd);
+          issue = "numbers";
+        }
         if (issue) {
           repairIssues.set(u, issue);
           missing.push(u);
+          if (free && !odd?.review && issue !== "emphasis") weigh(u, assess(u, text));
           continue;
         }
         for (const copy of matches.get(u)) {
@@ -1998,14 +2240,11 @@
     // A dense mathematical passage can repeatedly lose a protected token.
     // Translate its word spans with the entire sentence for context. The
     // renderer restores the source expressions and emphasis in their own slots.
+    const split = (u) => (u.modelText || u.styled || u.source).split(/(⟦D+\d+⟧|\*{1,3})/u);
+    const toFill = (parts) => (parts.length < 3 ? [] : [...parts.keys()].filter((i) => i % 2 === 0 && /[\p{L}]{2}/u.test(parts[i]) && !/^[\s\p{P}A-Z\d]+$/u.test(parts[i])));
     async function recoverParts(u) {
-      const parts=(u.modelText || u.styled || u.source).split(/(⟦D+\d+⟧|\*{1,3})/u);
-      if (parts.length<3) return "";
-      const slots=[];
-      for (const [i,part] of parts.entries()) {
-        if (i%2 || !/[\p{L}]{2}/u.test(part) || /^[\s\p{P}A-Z\d]+$/u.test(part)) continue;
-        slots.push({id:String(i)+":u0",kind:u.role || "paragraph",source_text:part.trim()});
-      }
+      const parts=split(u);
+      const slots=toFill(parts).map(i=>({id:String(i)+":u0",kind:u.role || "paragraph",source_text:parts[i].trim()}));
       if (!slots.length) return "";
       for (let start=0; start<slots.length; start+=8) {
         const rows=slots.slice(start,start+8);
@@ -2022,7 +2261,11 @@
       const text=parts.join("");
       return translationIssue(u, text) ? "" : text;
     }
-    let next = 0, failure, incomplete = 0, retainedCount = 0, translatedCount = 0, batchDone = 0;
+    const refused = [];
+    // Three passages went through every kind of request and nothing on the page came back translated: one that got no
+    // translation twice either is not asked for in the other ways.
+    const hopeless = (u) => refused.length >= 3 && !translatedCount && /^(?:source_echo|missing|)$/u.test(refusals.get(u) || "");
+    let next = 0, failure, retainedCount = 0, translatedCount = 0, batchDone = 0;
     async function worker() {
       while (next < batches.length && !failure && !signal?.aborted) {
         const batchIdx = next++;
@@ -2037,46 +2280,50 @@
           translatedCount += Math.max(0, missing.length - remaining.length);
           for (const u of remaining) {
             const leadIn = /^\*\*[^*]+\*\*\s*\p{L}/u.test(u.modelText || "");
-            const recovered = (plain.has(u) && !leadIn ? "" : await recoverParts(u)) || plain.get(u);
-            const written = !recovered && free && !u.bridge?.kind && !isCodeTolerantUnit(u) &&
-              await translateFreely(u, { language, signal, request, strict: true }).catch((error) => {
+            const settled = () => best.get(u)?.rank < 2, pieces = toFill(split(u)).length, silent = hopeless(u);
+            // Each eight pieces cost a request, so a passage in many of them is asked for as a whole first.
+            let recovered = settled() ? "" : (silent || pieces > 24 || (plain.has(u) && !leadIn) ? "" : await recoverParts(u)) || plain.get(u);
+            const code = isCodeTolerantUnit(u) && (u.role === "code_comment" || u.codeVerbatim || codeDensity(u.bridge?.ownedText || u.modelText || u.source || "") >= 0.45);
+            const whole = free && !u.bridge?.kind && !code;
+            if (!recovered && !settled() && whole && !silent) {
+              let last = "";
+              const ask = (repair) => translateFreely(u, { language, signal, request, repair, heard: (found) => { last = found.refused; weigh(u, found); } }).catch((error) => {
                 if (signal?.aborted || error?.status) throw error;
-                return null;
               });
-            if (written) {
+              await ask("");
+              // The source came back once more, also without placeholders. Another request brings the same.
+              if (!best.has(u) && last !== "source_echo") await ask(/^[a-z_]+/u.exec(refusals.get(u) || "missing")[0]);
+              if (pieces > 24 && pieces <= 80 && !plain.has(u) && (!best.has(u) || best.get(u).review)) recovered = await recoverParts(u);
+            }
+            const found = recovered ? assess(u, recovered) : (whole || best.get(u)?.loose === false) && best.get(u);
+            if (found?.text) {
               translatedCount++;
+              if (found.review) DeepRead.log?.("Translation of a passage kept for checking", found.review, (u.modelText || u.source).slice(0, 80));
               for (const copy of matches.get(u)) {
-                copy.loose = written.loose;
-                accepted.set(copy, written.translation);
-                if (onProgress) copy.translation = written.translation;
+                if (found.loose || copy.loose) copy.loose = found.loose;
+                if (found.review || copy.review) copy.review = found.review;
+                accepted.set(copy, found.text);
+                if (onProgress) copy.translation = found.text;
               }
               if (onProgress) await onProgress(matches.get(u));
               continue;
             }
-            if (!recovered) {
-              DeepRead.log?.("Translation of a passage was not accepted", repairIssues.get(u), (u.modelText || u.source).slice(0, 80));
-              if (isCodeTolerantUnit(u)) {
-                const kept = u.modelText || u.source;
-                retainedCount++;
-                onStage?.({ step: "retain", count: retainedCount });
-                DeepRead.log?.("Retaining original code/comment text after validation failure", kept.slice(0, 80));
-                for (const copy of matches.get(u)) {
-                  copy.retainedOriginal = true;
-                  accepted.set(copy, kept);
-                  if (onProgress) copy.translation = kept;
-                }
-                if (onProgress) await onProgress(matches.get(u));
-                continue;
+            const reason = refusals.get(u) || repairIssues.get(u);
+            DeepRead.log?.("Translation of a passage was not accepted", reason, (u.modelText || u.source).slice(0, 80));
+            if (isCodeTolerantUnit(u)) {
+              const kept = u.modelText || u.source;
+              retainedCount++;
+              onStage?.({ step: "retain", count: retainedCount });
+              DeepRead.log?.("Retaining original code/comment text after validation failure", kept.slice(0, 80));
+              for (const copy of matches.get(u)) {
+                copy.retainedOriginal = true;
+                accepted.set(copy, kept);
+                if (onProgress) copy.translation = kept;
               }
-              incomplete++;
+              if (onProgress) await onProgress(matches.get(u));
               continue;
             }
-            translatedCount++;
-            for (const copy of matches.get(u)) {
-              accepted.set(copy,recovered);
-              if (onProgress) copy.translation=recovered;
-            }
-            if (onProgress) await onProgress(matches.get(u));
+            refused.push({ unit: u, reason });
           }
           batchDone++;
         } catch (error) { failure ||= error; }
@@ -2085,12 +2332,24 @@
     await Promise.all(Array.from({ length: Math.min(concurrency, batches.length) }, worker));
     if (signal?.aborted) throw Object.assign(new Error("Aborted"), { name:"AbortError" });
     if (failure) throw failure;
-    if (incomplete) {
-      const error=new Error(DeepRead.bilingual(`还有 ${incomplete} 处缺少完整译文。`, `${incomplete} passages still need translation.`));
-      error.incomplete=true;
-      throw error;
+    if (refused.length && settle?.(refused)) {
+      // Asking again brings the same answer. The original stays, with a mark, and the page is finished.
+      const kept = refused.flatMap(({ unit, reason }) => matches.get(unit).map((copy) => {
+        Object.assign(copy, { retainedOriginal: true, review: reason });
+        accepted.set(copy, unit.modelText || unit.source);
+        if (onProgress) copy.translation = unit.modelText || unit.source;
+        return copy;
+      }));
+      if (onProgress) await onProgress(kept);
+    } else if (refused.length) {
+      const INLINE = DeepRead.ParallelInline, passages = refused.map(({ unit, reason }) => ({ unit, reason, excerpt: INLINE.excerpt(unit) }));
+      const list = passages.slice(0, 3).map((p) => DeepRead.bilingual(`「${p.excerpt}」${INLINE.reasonText(p.reason)}`, `“${p.excerpt}”: ${INLINE.reasonText(p.reason)}`));
+      const more = passages.length > 3 ? DeepRead.bilingual("等", " and others") : "";
+      throw Object.assign(new Error(DeepRead.bilingual(`有 ${passages.length} 处没有译成：${list.join("；")}${more}。`,
+        `${passages.length} passage(s) not translated: ${list.join("; ")}${more}.`)), { incomplete: true, passages });
     }
-    for (const [u, text] of accepted) u.translation = text;
+    // "older": the reader kept the text it already had instead of this one.
+    for (const [u, text] of accepted) if (u.review !== "older") u.translation = text;
     onStage?.({ step: "done", translated: translatedCount, codeSkipped: localVerbatim.length, retained: retainedCount, batches: batchDone });
   }
   // Cross-page / cross-column broken-sentence stitching.
@@ -2485,5 +2744,5 @@
     stitch: stitchSeam
   };
   DeepRead.ParallelBridge = ParallelBridge;
-  DeepRead.ParallelPage = { fromPermille, charactersIn, restoreRunningTitle, plan, hydrate, library, adopt, records, translate, translateFreely, translationIssue, interruptedContext, setContext, bridge: ParallelBridge, isCodeExcerpt, codeDensity, stripCodeTokens, extractCommentFromLine };
+  DeepRead.ParallelPage = { fromPermille, charactersIn, restoreRunningTitle, plan, hydrate, library, wholeIn, adopt, nearby, records, translate, translateFreely, assess, translationIssue, interruptedContext, setContext, bridge: ParallelBridge, isCodeExcerpt, codeDensity, stripCodeTokens, extractCommentFromLine };
 })();

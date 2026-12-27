@@ -5,12 +5,33 @@
   const types = new Map([
     ["image", "image"], ["chart", "chart"], ["table", "table"],
     ["display_formula", "equation"], ["formula", "equation"], ["equation", "equation"],
-    ["header", "header"], ["footer", "footer"], ["footnote", "page_footnote"],
-    ["reference", "ref_text"], ["code", "code"]
+    ["header", "header"], ["footer", "footer"], ["footnote", "page_footnote"], ["vision_footnote", "page_footnote"],
+    ["reference", "ref_text"], ["reference_content", "ref_text"], ["code", "code"]
   ]);
+  // Neither text to read nor a frame to keep free. Kept apart with the parse, see `rest`.
+  const aside = new Set(["number", "header_image", "footer_image", "seal", "formula_number"]);
+
+  /** One block of the service → an item of the reader's list, or null. `label` stays with it, so that a later
+   *  version can read the block differently without parsing the PDF again. */
+  function itemOf({ label, text, ...block }) {
+    if (aside.has(label) || block.part) return null;
+    let type = types.get(label) || "text";
+    // The stamp in the margin of a preprint is no part of the paper.
+    if (label === "aside_text" && /^arXiv:\s*\d{4}\.\d{4,5}/iu.test(text)) type = "aside_text";
+    const item = { type, ...block, ...(label ? { label } : {}) };
+    if (type === "table") item.table_body = text;
+    else if (type === "code") item.code_body = text;
+    else if (type !== "image" && type !== "chart") {
+      if (!text) return null;
+      item.text = text;
+      if (label === "doc_title") item.text_level = 1;
+      if (label === "paragraph_title") item.text_level = 2;
+    }
+    return item;
+  }
 
   function decode(jsonl, count) {
-    const contentList = [], pages = [];
+    const contentList = [], rest = [], pages = [];
     for (const line of jsonl.split("\n")) {
       if (!line.trim()) continue;
       let results;
@@ -24,30 +45,41 @@
         if (!(width > 0 && height > 0 && Array.isArray(blocks))) {
           throw new Error(tr("PaddleOCR 未返回版面坐标", "PaddleOCR returned no layout coordinates"));
         }
-        for (const { block_label: label, block_content, block_bbox: box } of blocks) {
-          if (["number", "header_image", "footer_image", "seal", "formula_number"].includes(label)) continue;
+        const groups = new Map();
+        for (const { group_id: id } of blocks) if (id != null) groups.set(id, (groups.get(id) || 0) + 1);
+        for (const { block_label: label, block_content, block_bbox: box, block_id, block_order, group_id } of blocks) {
           if (!Array.isArray(box) || box.length !== 4 || !box.every(Number.isFinite)) continue;
           // The reader expects top-left page coordinates in thousandths, not raster pixels.
           const bbox = box.map((x, i) => Math.max(0, Math.min(1000, x * 1000 / (i % 2 ? height : width))));
           if (bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) continue;
-          const type = types.get(label) || "text";
-          const item = { type, page_idx, bbox };
-          const text = String(block_content || "").trim();
-          if (type === "table") item.table_body = text;
-          else if (type === "code") item.code_body = text;
-          else if (type !== "image" && type !== "chart") {
-            if (!text) continue;
-            item.text = text;
-            if (label === "doc_title") item.text_level = 1;
-            if (label === "paragraph_title") item.text_level = 2;
-          }
-          contentList.push(item);
+          const text = String(block_content || "").trim(), grouped = group_id != null && groups.get(group_id) > 1;
+          // A paragraph that goes on in another column has its text in the first frame. The empty ones are kept in
+          // `rest`: earlier versions of the add-on do not know them.
+          const block = {
+            page_idx, bbox, label, text,
+            ...(block_id != null ? { block: block_id } : {}),
+            ...(block_order != null ? { order: block_order } : {}),
+            ...(grouped ? { group: group_id } : {}),
+            ...(grouped && !text && !types.has(label) && !aside.has(label) ? { part: true } : {})
+          };
+          const item = itemOf(block);
+          if (item) contentList.push(item);
+          else if (text || block.part) rest.push({ ...block, text: text.slice(0, 500) });
         }
       }
     }
     if (!pages.length || (count && pages.length !== count)) throw new Error(tr(
       "PaddleOCR 返回页数不匹配，已停止以避免错页", "PaddleOCR page count mismatch"));
-    return { contentList, markdown: pages.join("\n\n") };
+    return { contentList, rest, markdown: pages.join("\n\n") };
+  }
+
+  /** Reads saved blocks with the present rules. Items saved before labels were kept stay as they are. */
+  function reread(items) {
+    return (items || []).map((item) => {
+      if (!item.label) return item;
+      const { type, text_level, table_body, code_body, text = "", ...block } = item;
+      return itemOf({ ...block, text: table_body ?? code_body ?? text }) || item;
+    });
   }
 
   async function parse({ cfg, filePath, bytes, status, signal, pageCount }) {
@@ -110,5 +142,5 @@
     const ok = result.contentList.some(item => item.text?.includes("2026"));
     return { ok, message: ok ? cfg.paddleModel + " OK" : tr("未识别出测试文字", "Test text not recognized") };
   }
-  DeepRead.PaddleOCR = { parse, testConnection };
+  DeepRead.PaddleOCR = { parse, testConnection, decode, reread };
 })();

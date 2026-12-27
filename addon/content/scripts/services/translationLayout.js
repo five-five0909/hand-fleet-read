@@ -173,16 +173,22 @@
     span.replace(/([\b\f\n\r\t])([a-z]+)/gu, (raw, control, rest) =>
       new RegExp("^" + texEscape, "u").test(controls[control] + rest) ? "\\" + controls[control] + rest : raw));
 
+  // A reply cut off halfway, or with remarks around the JSON: the units that arrived whole still count.
+  const wholeRows = (text) => Array.from(text.matchAll(/\{\s*"id"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"translation"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}/gsu), ([row]) => {
+    try { return JSON.parse(row); } catch { try { return JSON.parse(escapeTeX(row)); } catch { return null; } }
+  }).filter(Boolean);
+
   function translationRows(payload) {
     if (typeof payload === "string") {
       const text = payload.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i, "")
         .replace(/^\s*```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "");
       try { payload = JSON.parse(text); }
       catch {
-        try { payload = JSON.parse(escapeTeX(text)); } catch { return []; }
+        try { payload = JSON.parse(escapeTeX(text)); } catch { return wholeRows(text); }
       }
     }
-    return Array.isArray(payload?.translations) ? payload.translations : [];
+    if (Array.isArray(payload)) return payload;
+    return Array.isArray(payload?.translations) ? payload.translations : payload?.id ? [payload] : [];
   }
 
   function receive(items, response) {
@@ -216,7 +222,7 @@
 
   async function requestUnits(items, { request, targetLang, signal, repair, context }) {
     const source = JSON.stringify(items);
-    const prompt = DeepRead.TranslationPrompts?.render(items, targetLang, source);
+    const prompt = DeepRead.TranslationPrompts?.render(items, targetLang, source, request.prompt);
     const messages = [{ role: "user", content: prompt || "Source units (JSON):\n" + source }];
     if (context?.length) messages.push({ role: "user", content: `Neighbouring source fragments in reading order (JSON):\n${JSON.stringify(context)}\nIf the fragments form a sentence interrupted by a page break or figure, translate it in context. Return only the part belonging to each requested unit ID.` });
     const protection = items.some(u=>u.protected) ? ' Each ⟦D…⟧ token represents the exact expression described in that unit’s protected list. Write around the token in natural target-language order and copy its ID exactly once. The reader inserts its final content. Do not spell out its value, change its case, add symbols or reverse a comparison.' : '';

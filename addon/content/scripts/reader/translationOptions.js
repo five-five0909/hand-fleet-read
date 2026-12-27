@@ -99,9 +99,15 @@
       return b;
     };
     const close = button("close", tr("关闭", "Close")),
+      reparse = button("reparse", ""),
       translate = button("translate", tr("翻译所选页", "Translate selected pages")),
       save = button("save", tr("导出已有译文", "Export translated pages"));
     layout.parentElement.hidden = destination.parentElement.hidden = redoLabel.hidden = save.hidden = retranslate;
+    reparse.hidden = !retranslate || !reader.canReparse;
+    reparse.title = tr("版面有问题（丢字、串栏、段落错位）时用。只重新识别版面，不调用翻译模型。",
+      "For pages with a wrong layout: missing text, mixed columns. Reads the layout again without calling the model.");
+    // The first click says what it costs, the second one starts.
+    let agreed = false;
     const progress = el("progress", "dr-translation-progress");
     progress.hidden = true;
     progress.setAttribute("aria-label", tr("翻译进度", "Translation progress"));
@@ -120,29 +126,34 @@
         : scope.value === "current" ? tr("重新翻译本页", "Retranslate current page")
         : scope.value === "all" ? tr("重新翻译全文", "Retranslate entire paper")
         : tr("重新翻译所选页", "Retranslate selected pages");
+      reparse.textContent = tr("只重新解析版面…", "Parse the layout again…");
+      agreed = false;
       if (busy) return;
       try {
         const indices = pages();
         if (retranslate && modelPick && !modelPick.options.length) {
           status.textContent = tr("请先在设置中配置翻译模型。", "Configure a translation model in settings first.");
           translate.disabled = save.disabled = true;
+          // No model is needed for that.
+          reparse.disabled = false;
           return;
         }
         status.textContent = tr("已选 ", "Selected ") + indices.length + tr(" 页", " pages");
         if (redo.checked) {
           if (DeepRead.prefs.get("cache.separateModels") === true) {
-            status.textContent += tr("（按模型与提示词独立缓存）", " (isolated cache per model/prompt)");
+            status.textContent += tr("。换了模型或提示词：存成新的译文版本，现在的译文保留。都没换：在原版本里重译",
+              ". With another model or prompt this is saved as a new edition and the current text stays. With the same ones the edition is redone");
           }
           status.textContent += DeepRead.prefs.get("cache.backupOnRetranslate") !== false
             ? tr("。逐页备份；未生成新译文的失败页自动恢复，部分完成的页可手动恢复。", ". Empty failed pages are restored automatically. Restore partial pages manually.")
             : tr("。旧译文将被清除，且不会备份。", ". Previous translations will be cleared without backup.");
         }
         range.removeAttribute("aria-invalid");
-        translate.disabled = save.disabled = false;
+        translate.disabled = save.disabled = reparse.disabled = false;
       } catch (error) {
         status.textContent = error.message;
         range.setAttribute("aria-invalid", "true");
-        translate.disabled = save.disabled = true;
+        translate.disabled = save.disabled = reparse.disabled = true;
       }
     }
     fields.addEventListener("input", refresh);
@@ -158,7 +169,7 @@
     });
     const saveScope = async () => {
       if (busy) return;
-      busy = fields.disabled = translate.disabled = save.disabled = true;
+      busy = fields.disabled = translate.disabled = save.disabled = reparse.disabled = true;
       let error;
       try {
         await reader.setTranslationScope({ figures: figures.checked, tables: tables.checked });
@@ -194,10 +205,23 @@
       }
       if (reader.root) (retranslate ? reader.retranslateButton : reader.exportControl).focus({ preventScroll: true });
     });
-    async function run(exporting) {
+    function parseAgain() {
+      const count = pages().length;
+      if (!agreed) {
+        agreed = true;
+        reparse.textContent = tr(`确认解析 ${count} 页`, `Parse ${count} page(s)`);
+        status.textContent = tr(`会把${count === reader.count ? "整个 PDF " : ` ${count} 页 PDF `}再次上传到解析服务，用掉 ${count} 页解析额度，不调用翻译模型。`,
+          `Uploads ${count === reader.count ? "the PDF" : `${count} page(s)`} to the parsing service again and uses quota for ${count} page(s). The translation model is not called. `) +
+          tr("已有译文都保留：文字没变的段落直接沿用，有变化的先显示旧译文，之后点翻译只补这些段落。",
+            "Saved translations stay: passages that read the same keep theirs, changed ones show the old text until you translate them.");
+        return;
+      }
+      run(false, true);
+    }
+    async function run(exporting, layoutOnly = false) {
       if (busy || reader.book || reader.exportJob) return;
       const indices = pages();
-      busy = fields.disabled = translate.disabled = save.disabled = true;
+      busy = fields.disabled = translate.disabled = save.disabled = reparse.disabled = true;
       close.textContent = tr("停止", "Stop");
       observer = new doc.defaultView.MutationObserver(() => {
         status.textContent = reader.status.textContent;
@@ -205,21 +229,23 @@
       observer.observe(reader.status, { subtree: true, childList: true, characterData: true });
       let message;
       try {
-        if (retranslate && modelPick && effortPick && promptPick) {
+        if (layoutOnly) {
+          await reader.reparse(indices);
+          message = reader.status.textContent;
+        }
+        if (!layoutOnly && retranslate && modelPick && effortPick && promptPick) {
           const prevCfg = DeepRead.prefs.llmConfig();
           const prevPrompt = DeepRead.prefs.get("translation.promptPreset") || "standard";
           const pickedModel = modelPick.value || prevCfg.model;
           const pickedEffort = effortPick.value;
           const pickedPrompt = promptPick.value;
-          const promptChanged = pickedPrompt !== prevPrompt;
-          if (promptChanged) DeepRead.prefs.set("translation.promptPreset", pickedPrompt);
+          if (pickedPrompt !== prevPrompt) DeepRead.prefs.set("translation.promptPreset", pickedPrompt);
           if (pickedModel && (pickedModel !== prevCfg.model || pickedEffort !== prevCfg.reasoningEffort)) {
             await reader.useModel(pickedModel, { effort: pickedEffort });
-          } else if (promptChanged && reader.cacheMode) {
-            await reader.syncExternalPrefs();
           }
         }
-        if (exporting) {
+        if (layoutOnly) { /* Done above. */ }
+        else if (exporting) {
           const result = await reader.savePDF("selection", null, {
             indices,
             layout: layout.value,
@@ -245,6 +271,7 @@
       }
     }
     translate.addEventListener("click", () => run(false));
+    reparse.addEventListener("click", parseAgain);
     save.addEventListener("click", () => run(true));
     refresh();
     panel.showModal();

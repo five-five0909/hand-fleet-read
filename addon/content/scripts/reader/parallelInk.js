@@ -751,6 +751,21 @@
     span.append(tex.slice(from));
     return span;
   }
+  /** A citation number standing alone knows only its own baseline, not how far it is raised above the line. */
+  function lineBaseline(token, unit, page) {
+    if (!(unit.direction?.[0] > .99) || !Number.isFinite(token.baseline)) return token.baseline;
+    const em = unit.size, [x0, y0, x1, y1] = token.rect;
+    if (y1 - y0 > em * .95) return token.baseline;
+    let nearest = null, distance = em * 2.5;
+    for (const c of page.chars || []) {
+      if (!c.rect || c.rotation || !Number.isFinite(c.baseline) || Math.abs(c.fontSize - em) > em * .12 || !/[\p{L}\p{N}]/u.test(c.u || c.c || "")) continue;
+      const raised = token.baseline - c.baseline, away = Math.max(c.rect[0] - x1, x0 - c.rect[2], 0);
+      if (Math.abs(raised) > em * .7 || away >= distance) continue;
+      distance = away; nearest = c;
+    }
+    return nearest && token.baseline - nearest.baseline > em * .15 ? nearest.baseline : token.baseline;
+  }
+
   function formula(doc, token, unit, page, source, pixels) {
     const { x0, y0, x1, y1, kx, ky } = sampleBounds(token.clip, page, pixels);
     const tight = sampleBounds(token.rect, page, pixels);
@@ -792,12 +807,13 @@
     drawCrop(bitmap,source,left,top,w,ht,angle);
     const [a, b, c, d, e, f] = page.transform,
       em = unit.size * Math.hypot(a, b);
-    const baseX = a * token.rect[0] + c * token.baseline + e,
-      baseY = b * token.rect[0] + d * token.baseline + f;
+    const line = lineBaseline(token, unit, page), raised = line !== token.baseline;
+    const baseX = a * token.rect[0] + c * line + e,
+      baseY = b * token.rect[0] + d * line + f;
     const widthEm = (angle % 2 ? ht / ky : w / kx) / em,
       heightEm = (angle % 2 ? w / kx : ht / ky) / em;
     const delta = [bottom / ky - baseY, baseX - left / kx, baseY - top / ky, right / kx - baseX][angle];
-    const depthEm = Math.max(0, Math.min(heightEm, delta / em));
+    const depthEm = Math.max(raised ? -.8 : 0, Math.min(heightEm, delta / em));
     const span = node(doc, "span");
     span.className = "dr-parallel-atom";
     span.setAttribute("role", "math");

@@ -7,6 +7,28 @@
   const raw = (obj) => obj?.wrappedJSObject || obj;
   const slotFor = (page, language, suffix = "") => `page:${page}:${language}${suffix}`;
   const PLAN = DeepRead.ParallelPage;
+  const whyBeside = ({ unplaced }) => ({
+    nowhere: tr("没有放回原位：在这一页的文字里对不上它的位置。", "Not in its place: its position was not found in the text of this page."),
+    mixed: tr("没有放回原位：这一段和公式、图混排，盖上去会挡住它们。", "Not in its place: it is interwoven with formulas or figures that it would cover."),
+    overlap: tr("没有放回原位：它的位置和旁边的内容重叠。", "Not in its place: it overlaps its neighbours.")
+  })[unplaced] || "";
+
+  /** A saved parse, read with the present rules. */
+  const storedLayout = (stored, provider, fingerprint) => {
+    const legacy = Array.isArray(stored), items = legacy ? stored : stored.items;
+    return { provider, items: provider.startsWith("paddleocr:") && DeepRead.PaddleOCR ? DeepRead.PaddleOCR.reread(items) : items,
+      rest: stored.rest, legacy, fallback: !!stored.fallback, downloadJob: stored.downloadJob, fingerprint };
+  };
+  const rowsOf = (data) => (Array.isArray(data) ? data : data?.translations || []);
+
+  // `earlier` is what the edition this one was started from says in the same place. It is shown until the
+  // passage is translated here, and never saved as this edition's own.
+  const shows = (unit) => !!(unit.translation || unit.earlier);
+  const shown = (unit) => (unit.translation || !unit.earlier ? unit : { ...unit, ...unit.earlier });
+  // Still to translate: nothing to show, or its page was asked to be redone. A correction by hand stands for good.
+  // `own`: translated for this edition, only the words around it moved a little.
+  const isDue = (page, unit) => !unit.translation &&
+    !(unit.earlier && (unit.earlier.manual || (!unit.earlier.stale && (unit.earlier.own || !page.saved?.resetAt))));
 
   const { project, orientation, materialize } = DeepRead.ParallelInk;
 
@@ -50,16 +72,13 @@
     let slots = limit;
     const config = DeepRead.prefs.llmConfig();
     const waiting = [];
-    const signature = translationSignature();
-    return async (options) => {
+    const request = async (options) => {
       if (slots) slots--;
       else await new Promise((resolve) => waiting.push(resolve));
       let sent = null;
       try {
         await gate?.wait(signal);
         if (signal.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
-        if (signature !== translationSignature()) throw Object.assign(new Error(tr(
-          "翻译设置已更改，请重新开始翻译。", "Translation settings changed. Restart translation.")), { settingsChanged: true, noRetry: true });
         sent = gate?.begin();
         return await DeepRead.LLM.complete({ ...options, config });
       } finally {
@@ -69,43 +88,81 @@
         else slots++;
       }
     };
+    // A job keeps the settings it began with. Whatever changes meanwhile is for the next one.
+    Object.assign(request, { config, limits: DeepRead.LLM.batchLimits(config), prompt: promptText(), label: settingsName(), signature: translationSignature() });
+    jobs.set(signal, request);
+    return request;
   }
+  const jobs = new WeakMap(); // abort signal of a job → its request function
 
   /** Collects failed pages. One bad page does not end the run; a cause that hits every page does. */
   function failureLog() {
     const log = { pages: [], error: null, stop: null };
-    let inARow = 0;
-    log.ok = () => { inARow = 0; };
+    let inARow = 0, futile = 0;
+    // The model answers, but no passage of three pages in a row could be used: the next ones would cost requests for nothing.
+    const nothing = (page) => {
+      if (++futile < 3 || log.stop) return;
+      const error = Object.assign(new Error("No passage was translated on several pages in a row"), { futile: true });
+      if (!log.error || log.error.incomplete) log.error = error;
+      log.stop = { page, error };
+    };
+    log.ok = (page) => {
+      inARow = 0;
+      if (page?.futile) nothing(page.index + 1);
+      else futile = 0;
+      if (page) page.futile = false;
+    };
     log.add = (page, error) => {
       log.pages.push(page);
       if (!log.error || (log.error.incomplete && !error.incomplete)) log.error = error;
-      if (error.incomplete) return;
+      if (error.incomplete) {
+        if (error.futile) nothing(page);
+        else futile = 0;
+        return;
+      }
       const cause = DeepRead.util.describeError(error);
-      const everywhere = error.settingsChanged || cause.hold || cause.kind === "closed";
+      const everywhere = cause.hold || cause.kind === "closed";
       if (everywhere || ++inARow >= 3) log.stop ||= { page, error, everywhere };
     };
     return log;
   }
 
+  // Takes status texts while no view is open. Late steps of a job may still write one after the view was closed.
+  const blankStatus = () => ({ textContent: "", title: "", dataset: {} });
+
   const batchLimits = () => DeepRead.LLM.batchLimits(DeepRead.prefs.llmConfig());
 
-  // What makes a translation distinct when the cache is split by model and prompt.
+  const promptText = () => DeepRead.TranslationPrompts.template(DeepRead.prefs.get("translation.promptPreset"));
+
+  // Tells whether the settings for new requests are still the same.
   function translationSignature() {
     const cfg = DeepRead.prefs.llmConfig();
-    const prompt = DeepRead.TranslationPrompts.template(DeepRead.prefs.get("translation.promptPreset"));
-    const parts = [cfg.baseURL, cfg.model, cfg.temperature, cfg.jsonMode, prompt];
-    if (cfg.reasoningEffort) parts.push(cfg.reasoningEffort);
-    return JSON.stringify(parts);
+    return JSON.stringify([cfg.baseURL, cfg.model, cfg.temperature, cfg.jsonMode, promptText(), cfg.reasoningEffort]);
+  }
+
+  /** The settings for new requests in a few words: "gpt-5（思考强度：高）". */
+  function settingsName() {
+    const { model, reasoningEffort } = DeepRead.prefs.llmConfig(), preset = DeepRead.prefs.get("translation.promptPreset") || "standard";
+    const more = [];
+    if (reasoningEffort) more.push(tr("思考强度：", "reasoning: ") + DeepRead.LLM.effortLabel(reasoningEffort));
+    if (preset !== "standard") more.push(tr("提示词：", "prompt: ") + DeepRead.TranslationPrompts.presetLabel(preset).split(" · ")[0]);
+    return model + (more.length ? tr(`（${more.join("，")}）`, ` (${more.join(", ")})`) : "");
+  }
+
+  function fillPick(doc, select, rows, value) {
+    select.textContent = "";
+    for (const [key, label] of rows) {
+      const option = h(doc, "option", "", label);
+      option.value = key;
+      select.append(option);
+    }
+    select.value = value;
   }
 
   DeepRead.ParallelReader = class ParallelReader {
     constructor(session) {
       this.session = session;
-    }
-
-    static async computeCacheSuffix() {
-      if (DeepRead.prefs.get("cache.separateModels") !== true) return "";
-      return ":profile:" + await DeepRead.ParallelExport.digest(translationSignature());
+      this.status = this.closedStatus = blankStatus();
     }
 
     get translationScope() {
@@ -129,19 +186,289 @@
       return DeepRead.prefs.parserConfig().provider === "mineru" ? this.session.data : null;
     }
 
-    async readSignature() {
-      const signature = translationSignature();
-      const suffix = this.cacheMode ? ":profile:" + await DeepRead.ParallelExport.digest(signature) : "";
-      if (this.cacheMode !== !!suffix || signature !== translationSignature()) return false;
-      this.cacheSignature = signature;
-      this.cacheSuffix = suffix;
-      return true;
+    // ---- Editions (services/editions.js) ----
+    // `cacheSuffix` is the edition on the page. Everything is read from it and written into it, whichever
+    // model translates. `cacheBases` are the older ones behind it; they fill the places it has no text for yet.
+
+    /** `keep`: stay with the edition on the page as long as it has any text. `unless`: says that a job has chosen meanwhile. */
+    async readEdition({ keep = false, unless = null, fingerprint = this.fingerprint, language = DeepRead.prefs.language() } = {}) {
+      const { Editions } = DeepRead, mode = DeepRead.prefs.get("cache.separateModels") === true;
+      let suffix = "";
+      if (mode) {
+        const stay = keep && this.cacheMode && (await Editions.list(this.session, fingerprint, language)).some((e) => e.suffix === this.cacheSuffix);
+        suffix = stay ? this.cacheSuffix : await Editions.resolve(this.session, fingerprint, language);
+      }
+      await this.useEdition(suffix, mode, fingerprint, language, unless);
+      return mode === (DeepRead.prefs.get("cache.separateModels") === true);
+    }
+
+    async useEdition(suffix, mode, fingerprint, language, unless = null) {
+      const { Editions } = DeepRead;
+      let { suffix: chosen, bases } = mode ? await Editions.shown(this.session, fingerprint, language) : { suffix, bases: [] };
+      // Another tab shows a different one.
+      if (chosen !== suffix) {
+        bases = [];
+        for (let next = suffix; (next = await Editions.base(this.session, fingerprint, language, next)) !== null && next !== suffix && !bases.includes(next);) bases.push(next);
+      }
+      if (!unless?.()) Object.assign(this, { cacheMode: mode, cacheSuffix: suffix, cacheBases: bases });
+    }
+
+    /** Before a job. An edition without any text yet still follows the settings. */
+    async beginJob({ fingerprint, language }) {
+      await DeepRead.Editions.remember();
+      if (!this.cacheMode) return;
+      const before = this.cacheSuffix;
+      await this.readEdition({ keep: true, fingerprint, language });
+      if (before !== this.cacheSuffix) await this.showEdition({ job: true });
+    }
+
+    /**
+     * Before a retranslation: chooses the edition it goes into and notes in it which pages were asked for, so that
+     * it can be continued after a stop or a restart. Returns the pages that need no further reset.
+     * `since`: when an interrupted retranslation was asked for; it is continued in its own edition.
+     */
+    async startEdition(fingerprint, language, indices, { since = 0, redone = new Set() } = {}) {
+      const { Store, Editions } = DeepRead, { session } = this, ready = new Set(), blank = [];
+      const saved = (index, suffix = this.cacheSuffix) => Store.comparisonData(session.key, fingerprint, slotFor(index, language, suffix));
+      if (this.cacheMode) {
+        let suffix = null;
+        if (since) for (const own of new Set([this.cacheSuffix, ...(await Editions.list(session, fingerprint, language)).map((e) => e.suffix)]))
+          if (suffix === null && (await saved([...redone][0] ?? indices[0], own))?.resetAt >= since) suffix = own;
+        // What counts as the old edition is what stands on this page, also when another tab shows a different one.
+        await Editions.choose(session, fingerprint, language, suffix ?? this.cacheSuffix);
+        suffix ??= (await Editions.begin(session, fingerprint, language)).suffix;
+        await this.useEdition(suffix, true, fingerprint, language);
+      }
+      if (this.cacheBases?.length) {
+        await Promise.all(indices.map(async (index) => {
+          const data = await saved(index);
+          if (since && data?.resetAt >= since) ready.add(index);
+          else if (!rowsOf(data).length) blank.push(index);
+        }));
+        if (blank.length) {
+          await Store.markPages(session.key, fingerprint, language, this.cacheSuffix, this.count, Object.fromEntries(blank.map((index) => [index, false])));
+          await Store.restartComparisonTranslations(session.key, fingerprint, language, blank, this.cacheSuffix, false,
+            { clearTerms: false, layout: DeepRead.RangeParser.layoutKey() });
+          for (const index of blank) ready.add(index);
+        }
+      }
+      await this.showEdition({ job: true });
+      return ready;
+    }
+
+    /** Empties one page for a retranslation, except for what was corrected by hand. Its old text stays on the screen until the new one is there. */
+    async resetPage(fingerprint, language, index, { backup, since = 0 }) {
+      const { Store } = DeepRead, { key } = this.session, suffix = this.cacheSuffix;
+      const mark = await Store.comparisonData(key, fingerprint, `status:${language}${suffix}`);
+      await Store.markPages(key, fingerprint, language, suffix, this.count, { [index]: false });
+      return Store.restartComparisonTranslations(key, fingerprint, language, [index], suffix, backup,
+        { clearTerms: false, layout: DeepRead.RangeParser.layoutKey(), since, finished: Number.isInteger(mark?.pages?.[index]) });
+    }
+
+    /** Puts the text of the edition in use on the pages that are open. `job`: a job holds these pages, so none may go. */
+    async showEdition({ job = false } = {}) {
+      const { native } = this;
+      this.termCache = null;
+      if (!native?.ready) return;
+      // A view opened during a background run has no current page yet.
+      await this.loadPaper(this.page?.fingerprint || this.fingerprint, this.page?.language || DeepRead.prefs.language());
+      for (const [index, surface] of [...native.pages]) {
+        const { page } = surface;
+        const slot = page?.units && slotFor(index, page.language, this.cacheSuffix);
+        const record = slot && { ...(await this.savedPage(page.fingerprint, index, page.language)),
+          hasBackup: await DeepRead.Store.hasComparisonBackup(this.session.key, page.fingerprint, slot) };
+        if (!this.root || this.native !== native) return;
+        if (native.pages.get(index) !== surface) continue;
+        // Still being laid out for the other edition, or laid out by another parser there: made again.
+        if (!record || (!job && (record.saved?.layout || "") !== (page.saved?.layout || ""))) {
+          native.pages.delete(index);
+          this.releaseSurface(surface);
+          continue;
+        }
+        Object.assign(page, record, { added: null });
+        this.prepareUnits(page);
+        await this.keepAdopted(page);
+        this.paintSurface(surface);
+      }
+      native.schedule();
+    }
+
+    /** The reader picked another edition. Everything needed is saved already. */
+    async selectEdition(suffix) {
+      const { page } = this;
+      if (!page || page.busy || this.book || this.exportJob || this.pageJob || this.passages || suffix === this.cacheSuffix) return this.fillEditions();
+      this.prefetchJob?.abort();
+      this.prefetchJob = null;
+      // Nothing may start on pages that are changing hands.
+      page.busy = this.switching = true;
+      this.refreshExport();
+      try {
+        await DeepRead.Editions.choose(this.session, page.fingerprint, page.language, suffix);
+        await this.useEdition(suffix, true, page.fingerprint, page.language);
+        await this.showEdition();
+      } finally {
+        page.busy = this.switching = false;
+      }
+      if (!this.root) return;
+      await this.showPage(this.native?.active ?? this.pageIndex, null, true);
+      await this.fillEditions();
+      this.native?.schedule();
+    }
+
+    /** The choice of editions. It is there only when the paper has more than one. */
+    async fillEditions() {
+      const pick = this.editionPick, { fingerprint } = this;
+      if (!pick) return;
+      this._editionsAt = Date.now();
+      const list = this.cacheMode ? await DeepRead.Editions.list(this.session, fingerprint, DeepRead.prefs.language()).catch(() => []) : [];
+      if (!this.root || this.editionPick !== pick) return;
+      const rows = this.cacheMode ? list.map(({ suffix, label }) => [suffix, label]) : [];
+      if (rows.length && !rows.some(([suffix]) => suffix === this.cacheSuffix)) rows.push([this.cacheSuffix, tr("新版本（还没有译文）", "New edition (empty so far)")]);
+      const key = JSON.stringify(rows);
+      if (pick.dataset.rows !== key) fillPick(this.doc, pick, rows, this.cacheSuffix);
+      pick.dataset.rows = key;
+      pick.value = this.cacheSuffix;
+      pick.title = tr("现在看的译文版本：", "Edition on the page: ") + (rows.find(([suffix]) => suffix === this.cacheSuffix)?.[1] || "");
+      pick.parentNode.hidden = rows.length < 2;
+    }
+
+    slotOf(page) {
+      return slotFor(page.index, page.language, page.suffix ?? this.cacheSuffix);
+    }
+
+    /**
+     * What is saved for a page: in the edition on the page, and in the older ones behind it. `backup`: the text
+     * from before a retranslation; it fills the gaps of a page that was not finished, also after a restart.
+     */
+    async savedPage(fingerprint, index, language) {
+      const { cacheSuffix: suffix, cacheBases: bases = [] } = this;
+      const [own, ...older] = await Promise.all([suffix, ...bases].map((edition) =>
+        DeepRead.Store.comparisonData(this.session.key, fingerprint, slotFor(index, language, edition))));
+      const backup = own?.resetAt
+        ? await DeepRead.Store.comparisonData(this.session.key, fingerprint, "backup:" + slotFor(index, language, suffix), { shared: false }) : null;
+      // A page without own text is laid out as it was for the older text.
+      const layout = older.find(Boolean)?.layout;
+      return { suffix, older, backup, saved: own ?? (layout ? { layout, translations: [] } : null) };
+    }
+
+    /** Whether the layout of this paper comes from a parsing service that can be asked again. */
+    get canReparse() {
+      return !!this.page?.fingerprint && DeepRead.RangeParser.layoutKey() !== "builtin" && !this.legacyData?.contentList?.length &&
+        (!!this.parsed || !!this.page.partial);
+    }
+
+    /**
+     * Parses these pages again, at the user's request only: it costs quota of the parsing service. No model is
+     * called and nothing saved is removed. Passages that read the same keep their translation, others show it
+     * until they are translated again.
+     */
+    async reparse(indices) {
+      const current = this.page;
+      if (!this.canReparse || current.busy || this.book || this.exportJob || !this.root || this.settingsChanged(current)) return false;
+      const selected = DeepRead.PageRange.normalized(indices, this.count), chosen = new Set(selected);
+      const provider = DeepRead.RangeParser.layoutKey(), cfg = DeepRead.prefs.parserConfig(), { Store } = DeepRead, { key } = this.session;
+      const token = (this.book = new AbortController()), { signal } = token;
+      this.setAuto(false);
+      this.prefetchJob?.abort();
+      this.prefetchJob = null;
+      this.bookButton.textContent = tr("停止解析", "Stop parsing");
+      this.refreshExport();
+      // `written`: the new layout is in the database. From there on the rest is done, also when asked to stop.
+      let message = "", tone = "error", written = false;
+      try {
+        if (!DeepRead.Parser.isConfigured(cfg)) throw Object.assign(new Error(tr("请先在设置中填好解析服务。", "Configure the parsing service in settings first.")), { setup: true });
+        const whole = this.parsed?.provider === provider && !this.parsed.fallback && !this.parsed.legacy ? this.parsed : null;
+        if (selected.length === this.count) written = await this.parseDocument(current, signal, true);
+        else {
+          const fresh = new Map();
+          await DeepRead.RangeParser.fill(this, current, selected, fresh, signal, true, true);
+          if (signal.aborted) return false;
+          if (selected.some((i) => !fresh.get(i)))
+            throw new Error(tr("解析服务没有返回结果，仍使用原来的版面。", "The parsing service returned nothing. The saved layout is still used."));
+          if (whole) {
+            const stamp = "again:" + Date.now().toString(36) + ":";
+            const items = Array.from({ length: this.count }, (_, i) => chosen.has(i)
+              ? fresh.get(i).items.map((item) => ({ ...item, id: stamp + item.id })) : whole.items.filter((item) => item.page_idx === i)).flat();
+            const rest = [...(whole.rest || []).filter((item) => !chosen.has(item.page_idx)), ...selected.flatMap((i) => fresh.get(i).rest || [])];
+            await Store.db.executeTransaction(async () => {
+              await Store.saveComparisonData(key, current.fingerprint, `parse:${provider}`, { version: 3, items, fallback: false, rest });
+              await Store.deleteRangeParses(key, current.fingerprint, provider);
+            });
+            this.parsed = { ...whole, items, rest };
+          } else await Store.db.executeTransaction(async () => {
+            for (const index of selected) await DeepRead.RangeParser.save(key, current.fingerprint, provider, index, fresh.get(index));
+          });
+          written = true;
+        }
+        if (!written) return false;
+        for (const index of selected) {
+          // Laid out by another parser until now, also when only the older edition has text there.
+          const { saved } = await this.savedPage(current.fingerprint, index, current.language);
+          if (saved?.layout && saved.layout !== provider) await Store.saveComparisonData(key, current.fingerprint,
+            slotFor(index, current.language, this.cacheSuffix), { ...saved, layout: provider });
+        }
+        this.scopedParse = null;
+        this.paper = null;
+        const partials = this.needsDocumentParse() ? await this.partialLayouts(current) : null;
+        for (const { page } of [...(this.native?.pages.values() || []), { page: current }])
+          if (page && chosen.has(page.index)) page.partial = partials?.get(page.index);
+        await this.showEdition({ job: true });
+        const kept = current.units.filter(shows).length, open = current.units.filter((u) => isDue(current, u)).length;
+        message = tr(`已重新解析 ${selected.length} 页，没有调用翻译模型`, `Parsed ${selected.length} page(s) again; the model was not called`) +
+          (chosen.has(current.index) ? tr(`。本页 ${kept} 处有译文`, `. ${kept} passages of this page have a translation`) +
+            (open ? tr(`，${open} 处是新的或有变化，点「翻译本页」补上`, `; ${open} are new or changed, use Translate page`) : "") : "") + tr("。", ".");
+        tone = "ok";
+        return true;
+      } catch (error) {
+        message = (written ? tr("新的版面已保存，但页面没有刷新，请重新打开对照阅读：", "The new layout is saved, but the pages were not refreshed. Reopen the comparison: ")
+          : tr("重新解析未完成，仍使用原来的版面：", "Parsing did not finish; the saved layout is still used: ")) + DeepRead.util.formatError(error);
+        return false;
+      } finally {
+        if (this.book === token) {
+          this.book = null;
+          this.bookButton.textContent = tr("翻译全文", "Translate all pages");
+          if (this.root) {
+            this.refreshExport();
+            if (this.page?.units) this.updateStatus();
+            const stopped = signal.aborted && !written;
+            this.setStatus(stopped ? tr("已停止解析，仍使用原来的版面。", "Parsing stopped. The saved layout is still used.") : message, stopped ? "" : tone);
+            this.native?.schedule();
+          }
+        }
+      }
+    }
+
+    /** Where this edition has no text yet, the older one is shown. */
+    showOlder(page, paper) {
+      // Saved for this very place, but the passage reads differently since the PDF was parsed again.
+      for (const [unit, earlier] of PLAN.nearby(page.units, rowsOf(page.saved))) unit.earlier = { ...earlier, own: true };
+      const sources = [...(page.backup ? [[page.backup]] : []), ...(page.older || []).map((data, i) => [data, paper?.older?.[i]])];
+      let rest = sources.length ? page.units.filter((unit) => !unit.translation && !(unit.earlier && !unit.earlier.stale)).map((unit) => ({ unit, copy: { ...unit } })) : [];
+      for (const [data, library] of sources) {
+        const rows = rowsOf(data), copies = rest.map(({ copy }) => copy);
+        PLAN.hydrate(copies, rows);
+        PLAN.adopt(copies, library, { index: page.index, resetAt: data?.resetAt, entries: rows });
+        rest = rest.filter(({ unit, copy }) => {
+          if (!copy.translation || (copy.review && copy.retainedOriginal)) return true;
+          const { translation, bridge, manual, revisions, termBase, loose, codeVerbatim, retainedOriginal, review, by } = copy;
+          unit.earlier = { translation, bridge, manual, revisions, termBase, loose, codeVerbatim, retainedOriginal, review, by };
+          return false;
+        });
+        // The older edition's text for a passage that reads differently now.
+        const near = PLAN.nearby(rest.map(({ copy }) => copy), rows);
+        if (near.size) rest = rest.filter(({ unit, copy }) => {
+          if (!near.has(copy)) return true;
+          unit.earlier ||= near.get(copy);
+          return false;
+        });
+      }
     }
 
     // ---- The paper's cache (services/paperCache.js) ----
     /** Finds the paper this PDF belongs to and loads what was saved for it, from any copy of it. */
     async loadPaper(fingerprint, language) {
-      const key = JSON.stringify([fingerprint, language, this.cacheSuffix || "", DeepRead.prefs.get("cache.revision") || "",
+      const { cacheSuffix: suffix = "", cacheBases: bases = [] } = this;
+      const key = JSON.stringify([fingerprint, language, suffix, bases, DeepRead.prefs.get("cache.revision") || "",
         DeepRead.prefs.get("cache.shareByFingerprint") !== false, DeepRead.RangeParser.layoutKey()]);
       if (this.paper?.key === key) return this.paper.promise;
       const load = async () => {
@@ -150,17 +477,17 @@
         void DeepRead.AutoSync?.opened(id);
         if (fingerprint) await this.mendPaper(fingerprint, language).catch((error) => DeepRead.log("Joined sentences not checked", String(error)));
         const provider = DeepRead.RangeParser.layoutKey();
-        const [entries, layouts] = fingerprint ? await Promise.all([
-          DeepRead.Papers.translations(id, fingerprint, language, this.cacheSuffix || ""),
-          DeepRead.Papers.layouts(id, this.session.key, fingerprint, provider)
+        const [layouts, entries, ...older] = fingerprint ? await Promise.all([
+          DeepRead.Papers.layouts(id, this.session.key, fingerprint, provider),
+          ...[suffix, ...bases].map((edition) => DeepRead.Papers.translations(id, fingerprint, language, edition))
         ]) : [[], []];
-        return { id, library: PLAN.library(entries), layouts };
+        return { id, library: PLAN.library(entries), older: older.map(PLAN.library), layouts };
       };
       const promise = load().catch((error) => {
         DeepRead.log("Paper cache unavailable", String(error));
         return { id: "", library: null, layouts: [] };
       });
-      const paper = this.paper = { key, promise };
+      const paper = this.paper = { key, promise, suffix };
       const loaded = await promise;
       if (this.paper === paper) Object.assign(paper, loaded);
       return loaded;
@@ -172,7 +499,6 @@
       const suffix = this.cacheSuffix || "", { key } = this.session;
       const pages = await DeepRead.Store.joinedPages(key, fingerprint, language + suffix);
       if (!pages.size) return;
-      const rowsOf = (data) => (Array.isArray(data) ? data : data.translations || []);
       const changed = PLAN.bridge.mend(new Map([...pages].map(([index, data]) => [index, rowsOf(data)])), { before: Date.now() - 600000 });
       const lost = {};
       for (const [index, rows] of changed) {
@@ -216,41 +542,68 @@
       for (const index of indices) {
         const [data, saved] = await Promise.all([
           pdf.getPageData({ pageIndex: index }),
-          redo ? null : DeepRead.Store.comparisonData(this.session.key, reference.fingerprint, slotFor(index, reference.language, this.cacheSuffix))
+          redo ? null : this.savedPage(reference.fingerprint, index, reference.language)
         ]);
-        await this.reuseLayouts([{ index, chars: data.chars || [], view: data.viewBox || reference.view, saved }], partials, { redo });
+        await this.reuseLayouts([{ index, chars: data.chars || [], view: data.viewBox || reference.view, saved: saved?.saved }], partials, { redo });
       }
       return partials;
     }
 
     /** Saves passages taken over from another copy as this page's own. */
     async keepAdopted(page) {
-      const list = page.adopted;
+      const list = page.adopted?.filter((item) => !item.borrowed);
       if (!list?.length || !page.fingerprint) return;
       page.adopted = null;
       try {
         const at = new Map(list.map((item) => [item.unit, item.at]));
         const units = page.units.filter((unit) => at.has(unit));
         const saved = await DeepRead.Store.mergeComparisonTranslations(this.session.key, page.fingerprint,
-          slotFor(page.index, page.language, this.cacheSuffix), PLAN.records(units).map((row, i) => ({ ...row, at: at.get(units[i]) })), page.saved);
+          this.slotOf(page), PLAN.records(units).map((row, i) => ({ ...row, at: at.get(units[i]) })), page.saved);
         if (saved) page.saved = saved;
       } catch (error) { DeepRead.log("Could not keep reused translations", String(error)); }
     }
 
     /** Records whether this page is fully translated, for the task list and the library menu. */
     async markPage(page) {
-      const complete = page.bibliographyOnly || !page.units.some((u) => !u.translation);
-      await DeepRead.Store.markPages(this.session.key, page.fingerprint, page.language, this.cacheSuffix, this.count,
-        { [page.index]: complete && (page.units.some((u) => u.translation) ? page.units.length : 0) })
+      const complete = page.bibliographyOnly || !page.units.some((u) => isDue(page, u));
+      await DeepRead.Store.markPages(this.session.key, page.fingerprint, page.language, page.suffix ?? this.cacheSuffix, this.count,
+        { [page.index]: complete && (page.units.some(shows) ? page.units.length : 0) })
         .catch((error) => DeepRead.log("Could not record the page state", String(error)));
       return complete;
     }
 
-    setStatus(text, tone = "") {
+    /** `spots`: passages the text is about, [{ index, unit }]. A click on the status line goes to them in turn. */
+    setStatus(text, tone = "", spots = []) {
       if (!this.status) return;
       this.status.textContent = text;
+      this.spots = spots;
+      this.spotAt = -1;
+      if (spots.length) this.status.dataset.jump = "true";
+      else delete this.status.dataset.jump;
       if (tone) this.status.dataset.tone = tone;
       else delete this.status.dataset.tone;
+    }
+
+    async nextSpot() {
+      if (!this.spots?.length || !this.root) return;
+      const { spots } = this, at = this.spotAt = (this.spotAt + 1) % spots.length, { index, unit } = spots[at];
+      const text = this.status.textContent, tone = this.status.dataset.tone || "";
+      this.native?.reveal(index, unit.rect);
+      await this.showPage(index, null, true);
+      if (!this.root || this.book || this.exportJob) return;
+      // Showing another page writes its own status. Keep the list until every passage was visited.
+      this.setStatus(text, tone, spots);
+      this.spotAt = at;
+    }
+
+    /** Passages whose translation has to be checked, or that stayed in the original. */
+    reviewSpots(page = this.page) {
+      return (page?.units || []).filter((unit) => (unit.translation ? unit.review : unit.earlier?.manual && unit.earlier.review)).map((unit) => ({ index: page.index, unit }));
+    }
+
+    sayBackground() {
+      this.setStatus(tr("正在后台翻译这篇文献，已译好的页会直接显示。要停止请到翻译任务窗口。",
+        "This paper is being translated in the background; finished pages appear here. Stop it in the task list."), "busy");
     }
 
     emitStage(page, step, detail = "", extra = {}) {
@@ -272,15 +625,7 @@
       if (!this.modelPick) return;
       const { model } = DeepRead.prefs.llmConfig();
       const options = DeepRead.prefs.modelOptions();
-      const fill = (select, rows, value) => {
-        select.textContent = "";
-        for (const [key, label] of rows) {
-          const option = h(this.doc, "option", "", label);
-          option.value = key;
-          select.append(option);
-        }
-        select.value = value;
-      };
+      const fill = (select, rows, value) => fillPick(this.doc, select, rows, value);
       const models = DeepRead.prefs.enabledModels();
       fill(this.modelPick, models.map((id) => {
         const size = DeepRead.LLM.formatTokens(options[id]?.context || options[id]?.detected);
@@ -288,7 +633,7 @@
       }), model);
       this.modelPick.hidden = !models.length;
       const activeSize = DeepRead.LLM.formatTokens(options[model]?.context || options[model]?.detected);
-      this.modelPick.title = activeSize ? `${model} (${activeSize})` : model;
+      this.modelPick.title = tr("之后的翻译用：", "For new translations: ") + (activeSize ? `${model} (${activeSize})` : model);
       const effort = options[model]?.effort || "";
       fill(this.effortPick, ["", ...DeepRead.LLM.EFFORTS].map((level) =>
         [level, tr("思考：", "Reasoning: ") + DeepRead.LLM.effortLabel(level)]), effort);
@@ -298,11 +643,8 @@
         : "";
     }
 
+    /** Only for new requests: neither the page nor a running job changes. */
     async useModel(model, patch) {
-      // A running job reads the model per request, so it must not change underneath it.
-      if (this.book || this.exportJob || this.pageJob || this.page?.busy) return this.fillModelPicks();
-      this.prefetchJob?.abort();
-      this.prefetchJob = null;
       this._writingPrefs = true;
       try {
         DeepRead.prefs.useModel(model, patch);
@@ -310,25 +652,30 @@
         this._writingPrefs = false;
       }
       this.fillModelPicks();
-      if (this.cacheMode) {
-        if (!await this.readSignature()) return;
-        const native = this.native;
-        if (native?.ready) {
-          this.termCache = null;
-          native.clearPages();
-          await this.showPage(native.active ?? this.pageIndex, null, true);
-          native.schedule();
-        }
-      }
-      if (this.root) {
-        this.setStatus(
-          patch && "effort" in patch
-            ? tr(`思考强度：${DeepRead.LLM.effortLabel(patch.effort)}（${model}）`,
-              `Reasoning: ${DeepRead.LLM.effortLabel(patch.effort)} (${model})`)
-            : tr(`翻译模型：${model}`, `Translation model: ${model}`),
-          "ok"
-        );
-      }
+      this.noteSettings();
+    }
+
+    /** Says what a changed model, reasoning level or prompt applies to. Returns whether anything changed. */
+    noteSettings() {
+      const signature = translationSignature(), before = this.settingsSeen;
+      this.settingsSeen = signature;
+      this.noteJob();
+      if (signature === before) return false;
+      if (this.root && !this.book && !this.pageJob && !this.exportJob && !this.passages && !this.page?.busy) this.setStatus(tr(
+        `之后的翻译用 ${settingsName()}；已有译文不变，想重译请点「重新翻译…」`,
+        `New translations will use ${settingsName()}. What is translated stays as it is; use Retranslate… to redo it.`), "ok");
+      return true;
+    }
+
+    /** Beside the progress of a job, as long as the next one would run with other settings. */
+    noteJob() {
+      if (!this.jobNote) return;
+      const job = jobs.get((this.book || this.pageJob)?.signal);
+      const differs = !!job && job.signature !== translationSignature();
+      this.jobNote.hidden = !differs;
+      const { model } = DeepRead.prefs.llmConfig();
+      const [now, next] = !differs || job.config.model !== model ? [job?.config.model, model] : [job.label, settingsName()];
+      this.jobNote.textContent = differs ? tr(`这次仍用 ${now} 译完，下次起用 ${next}`, `This run finishes with ${now}; ${next} is used from the next one`) : "";
     }
 
     schedulePrefSync() {
@@ -347,9 +694,44 @@
       this.googleButton.textContent = on ? tr("谷歌排版：开", "Google style: on") : tr("谷歌排版", "Google style");
     }
 
+    syncTextSize() {
+      if (!this.sizeGroup) return;
+      const { SCALES, textScale } = DeepRead.PaperStyles, scale = textScale();
+      const busy = !!this.book || !!this.exportJob || !!this.page?.busy || !this.page?.units;
+      this.sizeReset.textContent = Math.round(scale * 100) + "%";
+      this.sizeDown.disabled = busy || scale <= SCALES.least + .001;
+      this.sizeUp.disabled = busy || scale >= SCALES.most - .001;
+      this.sizeReset.disabled = busy || scale === 1;
+    }
+
+    /** direction: -1 smaller, 1 larger, 0 back to the default. */
+    async stepTextSize(direction) {
+      if (this.book || this.exportJob || this.page?.busy) return;
+      const { SCALES, textScale } = DeepRead.PaperStyles;
+      const next = direction ? Math.min(SCALES.most, Math.max(SCALES.least, textScale() + direction * SCALES.step)) : 1;
+      this._writingPrefs = true;
+      try {
+        DeepRead.prefs.set("reading.textScale", Math.round(next * 100));
+      } finally {
+        this._writingPrefs = false;
+      }
+      this._textScale = textScale();
+      this.syncTextSize();
+      // Quick clicks end in one repaint at the last size.
+      const turn = this._sizeTurn = (this._sizeTurn || 0) + 1;
+      await new Promise((done) => setTimeout(done, 90));
+      if (turn !== this._sizeTurn || !this.root) return;
+      await this.applyTypographyChange();
+      if (turn !== this._sizeTurn || !this.root) return;
+      const size = Math.round(textScale() * 100) + "%", shrunk = textScale() > 1 && this.page?.shrunk || 0;
+      this.setStatus(tr(`译文字号 ${size}`, `Translation size ${size}`) + (shrunk
+        ? tr(`；本页较满，${shrunk} 段只放大到放得下为止`, `; this page is full, ${shrunk} passages grow only as far as they fit`) : ""), "ok");
+    }
+
     async applyTypographyChange(announce = false) {
       if (!this.root) return;
       this.syncGoogleButton();
+      this.syncTextSize();
       const native = this.native;
       const profile = await DeepRead.PaperStyles.resolve(this.session);
       if (!this.root || this.native !== native) return;
@@ -365,7 +747,7 @@
             this.releaseSurface(s);
             continue;
           }
-          if (s.page.units.some((u) => u.translation)) {
+          if (s.page.units.some(shows)) {
             await this.ensureSurfaceRaster(s);
             if (!this.root || this.native !== native) return;
             if (s.controller.signal.aborted) continue;
@@ -374,7 +756,7 @@
         }
       } else if (this.page) {
         this.page.styleProfile = profile;
-        if (this.page.units?.some((u) => u.translation) && this.surface) {
+        if (this.page.units?.some(shows) && this.surface) {
           await this.ensureSurfaceRaster(this.surface);
           if (!this.root) return;
         }
@@ -409,6 +791,8 @@
       const activeEl = this.doc?.activeElement;
       if (activeEl !== this.modelPick && activeEl !== this.effortPick) this.fillModelPicks();
       this.syncGoogleButton();
+      this.syncTextSize();
+      const noted = this.noteSettings();
       if (DeepRead.prefs.get("reading.prefetchNext") !== true && this.prefetchJob) {
         this.prefetchJob.abort();
         this.prefetchJob = null;
@@ -421,24 +805,25 @@
       const nextShare = DeepRead.prefs.get("cache.shareByFingerprint") !== false;
       const nextRev = String(DeepRead.prefs.get("cache.revision") || "");
       const nextTypography = DeepRead.prefs.get("reading.googleTypography") === true;
-      const nextSignature = translationSignature();
       const nextLayout = DeepRead.RangeParser.layoutKey();
       const nextLanguage = DeepRead.prefs.language();
       const cacheInvalidated = nextRev !== this._cacheRevision || nextShare !== this._cacheShare;
-      const typographyChanged = nextTypography !== this._googleTypography;
-      const needsReload = cacheInvalidated || nextCacheMode !== this.cacheMode ||
-        (nextCacheMode && nextSignature !== this.cacheSignature) ||
-        (!!this.page && (this.page.layoutKey !== nextLayout || this.page.language !== nextLanguage));
-      this.cacheMode = nextCacheMode;
+      const nextScale = DeepRead.PaperStyles.textScale();
+      const typographyChanged = nextTypography !== this._googleTypography || nextScale !== this._textScale;
+      const modeChanged = nextCacheMode !== this.cacheMode;
+      const languageChanged = !!this.page && this.page.language !== nextLanguage;
+      const needsReload = cacheInvalidated || modeChanged || languageChanged || (!!this.page && this.page.layoutKey !== nextLayout);
       this._cacheShare = nextShare;
       this._cacheRevision = nextRev;
       this._googleTypography = nextTypography;
+      this._textScale = nextScale;
       if (needsReload) {
         this.prefetchJob?.abort();
         this.prefetchJob = null;
       }
       const native = this.native;
-      if (!await this.readSignature() || !this.root || this.native !== native) return;
+      if (needsReload && (!await this.readEdition({ keep: !modeChanged && !languageChanged }) || !this.root || this.native !== native)) return;
+      if (needsReload) void this.fillEditions();
       if (needsReload && this.native?.ready) {
         if (cacheInvalidated) {
           this.parsed = null;
@@ -450,7 +835,7 @@
         native.schedule();
       } else if (typographyChanged) {
         await this.applyTypographyChange(false);
-      } else if (this.page) {
+      } else if (this.page && !noted) {
         this.updateStatus();
         if (this.autoEnabled) this.queueAuto();
       }
@@ -466,11 +851,20 @@
       const { readerDoc: doc, app } = this.session.overlay;
       this.doc = doc;
       this.trigger = trigger;
-      this.cacheMode = DeepRead.prefs.get("cache.separateModels") === true;
       this._cacheShare = DeepRead.prefs.get("cache.shareByFingerprint") !== false;
       this._cacheRevision = String(DeepRead.prefs.get("cache.revision") || "");
       this._googleTypography = DeepRead.prefs.get("reading.googleTypography") === true;
-      if (!await this.readSignature() || this.root || !this.session.overlay.attached || this.session.destroyed) return;
+      this._textScale = DeepRead.PaperStyles.textScale();
+      this.fingerprint = Array.from(app.pdfDocument.fingerprints || []).join("/");
+      this.settingsSeen = translationSignature();
+      // A job in the background already holds the edition it writes into, unless it is still looking in the cloud.
+      const taken = () => this.background && !this.choosing;
+      if (!taken() && !await this.readEdition({ unless: taken })) return;
+      if (taken()) {
+        await this.settled?.catch(() => {});
+        if (this.cacheSuffix === undefined && !await this.readEdition()) return;
+      }
+      if (this.root || !this.session.overlay.attached || this.session.destroyed) return;
       this.count = app.pdfDocument.numPages;
       const sheet=DeepRead.util.readyStylesheet(
         doc,
@@ -500,13 +894,19 @@
       };
       this.status = h(doc, "span", "dr-parallel-status");
       this.status.setAttribute("role", "status");
-      this.status.addEventListener("pointerenter", () => { this.status.title = this.status.textContent; });
+      this.status.addEventListener("pointerenter", () => {
+        this.status.title = this.status.textContent + (this.status.dataset.jump ? tr("\n点一下跳到这一段。", "\nClick to go to the passage.") : "");
+      });
+      this.status.addEventListener("click", () => { if (this.status.dataset.jump) void this.nextSpot(); });
       metaRow.append(this.status);
       this.progress = h(doc, "progress", "dr-translation-progress");
       this.progress.setAttribute("aria-label", tr("翻译进度", "Translation progress"));
       this.progressText = h(doc, "span", "dr-progress-text");
       this.progress.hidden = this.progressText.hidden = true;
-      metaRow.append(this.progress, this.progressText);
+      this.jobNote = h(doc, "span", "dr-job-note");
+      this.jobNote.setAttribute("role", "status");
+      this.jobNote.hidden = true;
+      metaRow.append(this.jobNote, this.progress, this.progressText);
       this.viewMode = h(doc, "select", "dr-parallel-mode");
       this.viewMode.setAttribute("aria-label", tr("阅读视图", "Reading view"));
       for (const [mode, label] of [
@@ -537,6 +937,22 @@
         "Apply Google Docs / Quiet Notes quiet sans typography (soft charcoal ink, 0.03em tracking, airy leading) without retranslating.");
       this.syncGoogleButton();
       this.googleButton.disabled = true;
+      this.sizeGroup = h(doc, "span", "dr-parallel-size");
+      this.sizeGroup.setAttribute("role", "group");
+      this.sizeGroup.setAttribute("aria-label", tr("译文字号", "Translation text size"));
+      const sized = (cls, label, title, direction) => {
+        const node = button(this.sizeGroup, cls, label, () => this.stepTextSize(direction));
+        node.title = title;
+        if (direction) node.setAttribute("aria-label", title);
+        return node;
+      };
+      this.sizeDown = sized("dr-size-down", "A−", tr("缩小译文字号", "Smaller translation text"), -1);
+      this.sizeReset = sized("dr-size-reset", "100%", tr("译文字号，点击恢复默认", "Translation text size. Click for the default"), 0);
+      this.sizeUp = sized("dr-size-up", "A+", tr("放大译文字号。立即生效，不会重新翻译；放不下的段落只放大到放得下为止。",
+        "Larger translation text. Applies at once without retranslating; passages short of room grow only as far as they fit."), 1);
+      this.sizeUp.setAttribute("aria-label", tr("放大译文字号", "Larger translation text"));
+      actionsRow.append(this.sizeGroup);
+      this.syncTextSize();
       this.modelPick = h(doc, "select", "dr-parallel-model");
       this.modelPick.setAttribute("aria-label", tr("翻译模型", "Translation model"));
       this.modelPick.addEventListener("change", () => this.useModel(this.modelPick.value));
@@ -549,6 +965,8 @@
       // Settings may have changed in the preferences window since the bar was built.
       bar.addEventListener("pointerenter", () => {
         if (!bar.contains(doc.activeElement)) this.fillModelPicks();
+        // Another tab, the task list or a sync may have added an edition.
+        if (Date.now() - (this._editionsAt || 0) > 3000 && doc.activeElement !== this.editionPick) void this.fillEditions();
       });
       this._prefObservers = [];
       if (typeof Zotero !== "undefined" && Zotero.Prefs?.registerObserver) {
@@ -556,7 +974,7 @@
           "llm.model", "llm.models", "llm.modelOptions", "llm.profiles", "llm.activeProfile",
           "llm.baseURL", "llm.temperature", "llm.jsonMode",
           "cache.separateModels", "cache.shareByFingerprint", "cache.revision",
-          "reading.prefetchNext", "reading.googleTypography", "translation.promptPreset",
+          "reading.prefetchNext", "reading.googleTypography", "reading.textScale", "translation.promptPreset",
           "translation.prompt.academic", "translation.prompt.faithful", "translation.prompt.fluent", "translation.prompt.custom",
           "parser.provider", "parser.paddleModel", "language"
         ];
@@ -565,6 +983,13 @@
         }
       }
       actionsRow.append(this.modelPick, this.effortPick);
+      const edition = h(doc, "label", "dr-parallel-edition", tr("译文版本", "Edition"));
+      this.editionPick = h(doc, "select", "");
+      this.editionPick.addEventListener("change", () => this.selectEdition(this.editionPick.value)
+        .catch((error) => { if (this.root) this.setStatus(DeepRead.util.formatError(error), "error"); }));
+      edition.append(this.editionPick);
+      edition.hidden = true;
+      this.viewMode.after(edition);
       sep();
       this.pageButton = button(actionsRow, "dr-parallel-translate", tr("翻译本页", "Translate page"), () => {
         if (this.pageJob) {
@@ -644,6 +1069,7 @@
           this.viewMode.disabled = false;
           if (this.viewMode.value !== "parallel") native.setMode(this.viewMode.value);
           await this.showPage(native.active ?? app.pdfViewer.currentPageNumber - 1, null, true);
+          void this.fillEditions();
         }
       } catch (error) {
         if (this.native === native) this.close();
@@ -669,8 +1095,12 @@
       this.optionsDialog?.close();
       this.passageDialog?.close();
       this.reviewDialog?.close();
-      this.book?.abort();
-      this.book = null;
+      // A background run belongs to the task list and goes on without the view.
+      const background = !!this.background;
+      if (!background) {
+        this.book?.abort();
+        this.book = null;
+      }
       this.exportJob?.abort();
       this.exportJob = null;
       this.native?.close(restore);
@@ -683,13 +1113,12 @@
       host?.style.removeProperty("--dr-native-bar");
       this.root.remove();
       this.root = null;
+      this.status = this.closedStatus;
       this.surface = null;
       this.page = null;
       this.source = null;
       this.target = null;
-      this.scopedParse = null;
-      this.termCache = null;
-      this.paper = null;
+      if (!background) this.scopedParse = this.termCache = this.paper = null;
       this.controller = null;
       this.following = null;
       this.doc.getElementById("deepread-parallel-css")?.remove();
@@ -783,6 +1212,7 @@
         const native = this.native;
         if (!native?.ready) return;
         if (!fromViewer) native.navigate(index);
+        if (this.background && !this.page) this.sayBackground();
         if (this.book || this.page?.busy) return;
         if (this.pageIndex !== index || !this.surface?.page) {
           if (this.prefetchJob) {
@@ -798,7 +1228,7 @@
               true;
           if (this.reviewButton) this.reviewButton.disabled = true;
           if (this.googleButton) this.googleButton.disabled = true;
-          if (this.modelPick) this.modelPick.disabled = this.effortPick.disabled = true;
+          for (const b of this.sizeGroup?.children || []) b.disabled = true;
           this.setStatus(tr(`正在显示第 ${index + 1} 页…`, `Loading page ${index + 1}…`), "busy");
         }
         s = await native.ensure(index);
@@ -923,7 +1353,14 @@
         this.session.pdfAdapter().pdfDocument.getPageData({ pageIndex: index }),
         annotationsTask,
         parseLoadTask,
-        this.loadPaper(fingerprint, language).then(() => DeepRead.Store.comparisonData(this.session.key, fingerprint, slot)),
+        (async () => {
+          // A job may choose another edition meanwhile.
+          for (;;) {
+            await this.loadPaper(fingerprint, language);
+            const found = await this.savedPage(fingerprint, index, language);
+            if (found.suffix === this.cacheSuffix) return found;
+          }
+        })(),
         DeepRead.Store.hasComparisonBackup(this.session.key, fingerprint, slot),
         DeepRead.PaperStyles.resolve(this.session),
         DeepRead.PaperType.ready(surface.doc, language),
@@ -931,14 +1368,7 @@
       ]);
       if (token.signal.aborted) return;
       if (storedParse && !this.parsed && !(provider.startsWith("paddleocr:") && storedParse.fallback)) {
-        this.parsed = {
-          provider,
-          items: Array.isArray(storedParse) ? storedParse : storedParse.items,
-          legacy: Array.isArray(storedParse),
-          fallback: !!storedParse.fallback,
-          downloadJob: storedParse.downloadJob,
-          fingerprint
-        };
+        this.parsed = storedLayout(storedParse, provider, fingerprint);
       }
       const page = (surface.page = {
         index,
@@ -951,7 +1381,7 @@
         fingerprint,
         language,
         layoutKey: provider,
-        saved,
+        ...saved,
         hasBackup,
         styleProfile
       });
@@ -999,7 +1429,7 @@
       };
       // Untranslated browsing fast path: skip PDF bitmap rasterization, getImageData,
       // panel color probing, and label background replay until a translation exists.
-      if (forExport || page.units.some((u) => u.translation)) {
+      if (forExport || page.units.some(shows)) {
         const ok = await this.ensureSurfaceRaster(surface, { forExport });
         if (!ok || token.signal.aborted) return;
       }
@@ -1044,6 +1474,31 @@
       return this.scopedParse.promise;
     }
 
+    /**
+     * Passages that go on in the next column and are translated in one piece, here or in a version whose text is
+     * shown here. They are not cut in two, or the translation would no longer fit. On a page that is being
+     * translated anew only what was made since counts, and what was corrected by hand.
+     */
+    wholePassages(page, items, paper) {
+      const { letters } = DeepRead.TextLayerParser, since = page.saved?.resetAt || 0;
+      // Parsed anew, a passage that had no place on the page before is put into its two columns after all.
+      const labelled = items.some((item) => item.label);
+      const texts = (rows) => rows.map((row) => { try { const [text, , rect] = JSON.parse(row.identity); return (rect || !labelled) && text || ""; } catch { return ""; } })
+        .filter((text) => text.length >= 40);
+      const own = texts(rowsOf(page.saved)), behind = [page.backup, ...(page.older || [])].flatMap(rowsOf);
+      const others = texts(since ? behind.filter((row) => row.manual) : behind);
+      const libraries = [paper?.library, ...(since ? [] : paper?.older || [])].filter((library) => library?.size);
+      if (libraries.length) for (const item of items) {
+        if (item.type !== "text" || !(item.text?.length >= 40)) continue;
+        const text = letters(item.text);
+        if (libraries.some((library) => PLAN.wholeIn(library, letters).get(text)?.some((row) => (row.manual || row.at >= since) && (row.placed || !labelled)))) others.push(item.text);
+      }
+      if (!others.length) return own;
+      // Translated in two parts on this page already: that counts more.
+      const parts = own.map(letters);
+      return [...own, ...others.filter((text) => { const whole = letters(text); return !parts.some((part) => part !== whole && whole.includes(part)); })];
+    }
+
     prepareUnits(page) {
       const s = this.session;
       const oldData = this.legacyData;
@@ -1066,11 +1521,15 @@
       if (!oldData?.contentList?.length && (usePartial ? page.partial.fallback : this.parsed?.fallback))
         items = DeepRead.TextLayerParser.restoreCachedParagraphs(items, page);
       const nativeParser = !source?.length || (usePartial ? page.partial.fallback : !!this.parsed?.fallback) || provider === "builtin";
+      const paper = page.suffix === undefined || this.paper?.suffix === page.suffix ? this.paper : null;
       let printed;
       if (provider.startsWith("paddleocr:") && source?.length) {
-        if (page.comparisonLayout?.source !== source) {
-          const repaired = DeepRead.TextLayerParser.repairColumns(items, page);
-          page.comparisonLayout = {source, items: repaired};
+        const known = this.wholePassages(page, items, paper), key = known.join("\0");
+        if (page.comparisonLayout?.source !== source || page.comparisonLayout.key !== key) {
+          const rest = usePartial ? page.partial.rest : source === this.parsed?.items ? this.parsed.rest : null;
+          const repaired = DeepRead.TextLayerParser.splitContinued(DeepRead.TextLayerParser.repairColumns(items, page), page, known,
+            (rest || []).filter((item) => item.part && item.page_idx === page.index));
+          page.comparisonLayout = { source, key, items: repaired };
         }
         items = page.comparisonLayout.items;
       }
@@ -1103,7 +1562,7 @@
         item.image_caption?.some(text=>/^Fig(?:ure)?\.?\s+\d+/iu.test(text)));
       const saved = page.saved?.translations ?? page.saved;
       page.units = PLAN.plan({ paragraphs, items, nativeParser:nativeParser || !!printed, chars: page.chars, view: page.view, language: page.language, rasterLabels:page.rasterLabels, figureLabels:figures, clippedLabels:page.clippedLabels, panelColors:page.panelColors, saved,
-        reuse: !page.saved?.generation && !page.saved?.resetAt && (!oldData?.language || oldData.language === page.language), continuationFor: (p) => s.continuationFor(p) });
+        reuse: !page.older?.length && !page.saved?.generation && !page.saved?.resetAt && (!oldData?.language || oldData.language === page.language), continuationFor: (p) => s.continuationFor(p) });
       const count = page.units.filter(u=>u.layoutPart!=="runningTitle").length;
       const bibliography = (structure?.referenceBoxes.get(page.index) || [])
         .map(bbox => PLAN.fromPermille(bbox, page.view)).filter(Boolean);
@@ -1138,14 +1597,14 @@
           for (const u of recovered) {
             u.recoveredProse = true;
             // Avoid painting over OCR blocks, artwork or neighbouring text.
-            if (page.units.some(v => v.rect && u.rect && v.rect[0]<u.rect[2] && v.rect[2]>u.rect[0] && v.rect[1]<u.rect[3] && v.rect[3]>u.rect[1])) u.placed = false;
+            if (page.units.some(v => v.rect && u.rect && v.rect[0]<u.rect[2] && v.rect[2]>u.rect[0] && v.rect[1]<u.rect[3] && v.rect[3]>u.rect[1])) Object.assign(u, { placed: false, unplaced: "overlap" });
           }
           page.units.push(...recovered);
           PLAN.hydrate(page.units, saved);
         }
       }
       this.addPassages(page, saved);
-      page.adopted = PLAN.adopt(page.units, this.paper?.library, {
+      page.adopted = PLAN.adopt(page.units, paper?.library, {
         index: page.index, resetAt: page.saved?.resetAt, entries: Array.isArray(saved) ? saved : [] });
       if (page.styleProfile) {
         const userUnit = Math.hypot(page.transform[0],page.transform[1]);
@@ -1161,6 +1620,7 @@
       }
       page.units = page.units.filter(unit =>
         (figures || unit.role !== "figure_label") && (tables || unit.role !== "table_label"));
+      this.showOlder(page, paper);
     }
 
     async parseDocument(page, signal, force = false) {
@@ -1180,20 +1640,27 @@
       }
       finally { await IOUtils.remove(scratchPath, { recursive: true, ignoreAbsent: true }); }
       if (signal.aborted) return;
+      // Asked for by hand: the text layer is no replacement for a parse that is there.
+      if (force && (parsed.fallback || !parsed.contentList?.length)) throw new Error(tr("解析服务没有返回结果，仍使用原来的版面。", "The parsing service returned nothing. The saved layout is still used."));
       const items = parsed.contentList.map(({ id, page_idx, type, sub_type, text_level, bbox, text, list_items,
-        image_caption, table_caption, chart_caption, code_caption, code_body, table_body, captionFrames, physicalParts }) =>
+        image_caption, table_caption, chart_caption, code_caption, code_body, table_body, captionFrames, physicalParts,
+        label, block, order, group }) =>
         ({ id, page_idx, type, sub_type, text_level, bbox, text, list_items, image_caption, table_caption, chart_caption,
-          code_caption, code_body, table_body, captionFrames, physicalParts }));
-      this.parsed = { provider, items, fallback:!!parsed.fallback, downloadJob:parsed.downloadJob, fingerprint: page.fingerprint };
-      await DeepRead.Store.saveComparisonData(session.key, page.fingerprint, `parse:${provider}`, {version:3,items,fallback:!!parsed.fallback,downloadJob:parsed.downloadJob});
+          code_caption, code_body, table_body, captionFrames, physicalParts, label, block, order, group }));
+      const layout = { provider, items, rest:parsed.rest, fallback:!!parsed.fallback, downloadJob:parsed.downloadJob, fingerprint: page.fingerprint };
+      if (!force) this.parsed = layout;
+      await DeepRead.Store.saveComparisonData(session.key, page.fingerprint, `parse:${provider}`, {version:3,items,fallback:!!parsed.fallback,downloadJob:parsed.downloadJob,rest:parsed.rest});
       if (!parsed.fallback) await DeepRead.Store.deleteRangeParses(session.key, page.fingerprint, provider);
+      this.parsed = layout;
       session.hasComparisonCache = !!page.fingerprint;
+      return true;
     }
 
-    async checkpoint(page, changed, signal) {
+    async checkpoint(page, changed, signal, by = jobs.get(signal)?.config.model) {
       if (signal.aborted) return;
+      if (by) for (const unit of changed) if (!unit.manual && unit.review !== "older") unit.by = by;
       const saved = await DeepRead.Store.mergeComparisonTranslations(this.session.key, page.fingerprint,
-        slotFor(page.index, page.language, this.cacheSuffix), PLAN.records(changed), page.saved);
+        this.slotOf(page), PLAN.records(changed), page.saved);
       if (signal.aborted) return;
       if (!saved) throw new Error(tr("另一阅读窗口已重新翻译本页。", "Translation of this page restarted in another reader."));
       page.saved = saved;
@@ -1216,12 +1683,18 @@
     async reviseTranslation(page, unit, value, undo = false) {
       if (page !== this.page || !page.units.includes(unit) || !page.fingerprint || page.busy || this.book || this.exportJob)
         throw new Error(tr("当前页已变更，请重新打开校译。", "The page changed. Reopen translation review."));
-      const revisions = [...(unit.revisions || [])];
-      const previous = undo ? revisions.pop() : {text:unit.translation,manual:!!unit.manual};
+      const now = shown(unit);
+      const revisions = [...(now.revisions || [])];
+      // `older`: the text corrected here is still the older edition's.
+      const flags = ({review,retainedOriginal,loose,codeVerbatim}) => ({review,retainedOriginal:!!retainedOriginal,loose:!!loose,codeVerbatim:!!codeVerbatim});
+      const previous = undo ? revisions.pop() : {text:now.translation,manual:!!now.manual,...(now === unit ? {} : {older:true}),
+        ...Object.fromEntries(Object.entries(flags(now)).filter(([,value]) => value))};
       if (!previous) return;
       const text = undo ? previous.text : value.trim().replace(/\s*[\r\n\u2028\u2029]+\s*/gu," ");
-      if (!undo && text === unit.translation) return;
-      const issue = DeepRead.ParallelInline.issue(unit,text);
+      // Saved as it is: the corrected text also fits the source as it reads now.
+      if (!undo && text === now.translation && now.review !== "changed") return;
+      // What stood there before was accepted then.
+      const issue = !undo && DeepRead.ParallelInline.issue(now,text);
       if (issue) {
         if (issue === "placeholders" || issue === "placeholder_markup") throw new Error(tr(
           "请将每个受保护的标记保留一次，并放在公式、代码和 HTML 标记之外。",
@@ -1230,17 +1703,22 @@
         throw new Error(tr("请核对译文和原文中的数字、术语及比较关系。", "Check the translation against the source values, terms and comparisons."));
       }
       if (!undo) revisions.push(previous);
-      const updated = {...unit,translation:text,manual:undo ? previous.manual : true,revisions,
-        termBase:unit.termBase || unit.translation};
+      // A correction made in another edition gives way to this one's own text, not to the other's.
+      const own = undo && unit.borrowed && rowsOf(page.saved).find(row => row.identity === PLAN.records([now])[0].identity && !row.lost);
+      const updated = {...now,...flags(undo ? previous : {}),translation:text,manual:undo ? previous.manual : true,revisions,
+        termBase:now.termBase || now.translation};
+      const back = undo && !previous.manual && (!!previous.older || unit.borrowed) && !own;
       page.busy = true;
       try {
         const saved = await DeepRead.Store.mergeComparisonTranslations(this.session.key, page.fingerprint,
-          slotFor(page.index,page.language,this.cacheSuffix),
+          this.slotOf(page),
           // Taking back a correction must also win over the corrected copy on other devices.
-          PLAN.records([updated]).map(row => undo && !row.manual ? {...row,undone:true} : row), page.saved, {review:true});
+          own ? [{...own,at:0,undone:true}] : PLAN.records([updated]).map(row => undo && !row.manual ? {...row,undone:true,...(back ? {lost:true} : {})} : row), page.saved, {review:true});
         if (!saved) throw new Error(tr("这段译文已在另一窗口更新，请重新打开校译。", "This passage was updated in another reader. Reopen translation review."));
-        Object.assign(unit,updated);
+        Object.assign(unit,updated,{borrowed:false},back || own ? {...flags({}),translation:"",manual:false,bridge:null,revisions:[],termBase:undefined} : {});
         page.saved = saved;
+        if (own) PLAN.hydrate([unit],rowsOf(saved));
+        if (back && !unit.earlier) this.showOlder(page,this.paper);
         this.session.hasComparisonCache = true;
       } finally {
         page.busy = false;
@@ -1260,7 +1738,7 @@
           (u) =>
             u.placed &&
             u.matched &&
-            !u.translation &&
+            isDue(page, u) &&
             !u.caption &&
             !u.title &&
             !u.marker &&
@@ -1284,7 +1762,7 @@
       const [parsed, preview] = await Promise.allSettled([
         parse(),
         PLAN.translate(work, {
-          limits: batchLimits(),
+          limits: request.limits || batchLimits(),
           language: page.language,
           signal,
           request,
@@ -1321,6 +1799,11 @@
         page.fingerprint,
         "terms:v1:" + page.language + this.cacheSuffix, { shared: !restart }
       );
+      // Passages filled in between older ones use the same words.
+      for (const base of (!restart && this.cacheBases) || []) {
+        if (Array.isArray(entries)) break;
+        entries = await DeepRead.Store.comparisonData(session.key, page.fingerprint, "terms:v1:" + page.language + base);
+      }
       if (signal.aborted) return [];
       if (!Array.isArray(entries)) {
         if (!build || !DeepRead.LLM.isConfigured()) return compile();
@@ -1374,13 +1857,13 @@
         const fixed = compile();
         const early =
           !restart && candidates.length && DeepRead.prefs.llmConfig().concurrency > 1
-            ? terms.preview(page.units, candidates).filter(unit => !terms.constrain(unit,fixed))
+            ? terms.preview(page.units.filter((u) => u.translation || isDue(page, u)), candidates).filter(unit => !terms.constrain(unit,fixed))
             : [];
         const [extracted, preview] = await Promise.allSettled([
           terms.extract(candidates, page.language, request, signal),
           PLAN.translate(early, {
             request,
-            limits: batchLimits(),
+            limits: request.limits || batchLimits(),
             language: page.language,
             signal,
             context: page.context,
@@ -1421,7 +1904,7 @@
 
     /** Text the parser left out, which the reader asked for with the right-click menu. */
     addPassages(page, saved) {
-      const items = new Map([...(Array.isArray(saved) ? saved : []).map((row) => row.added), ...(page.added || [])].filter(Boolean).map((item) => [item.id, item]));
+      const items = new Map([saved, page.backup, ...(page.older || [])].flatMap(rowsOf).map((row) => row.added).concat(page.added || []).filter(Boolean).map((item) => [item.id, item]));
       for (const item of items.values()) {
         const hits = (a, b) => a && b && a[0] < b[2] - 1 && a[2] > b[0] + 1 && a[1] < b[3] - 1 && a[3] > b[1] + 1;
         const units = PLAN.plan({ items: [item], chars: page.chars, view: page.view, language: page.language, paragraphs: [], nativeParser: true });
@@ -1469,14 +1952,10 @@
       const [geometry, data, saved] = await Promise.all([
         adapter.pdfDocument.getPage(index + 1),
         adapter.pdfDocument.getPageData({ pageIndex: index }),
-        DeepRead.Store.comparisonData(
-          this.session.key,
-          referencePage.fingerprint,
-          slotFor(index, referencePage.language, this.cacheSuffix)
-        )
+        this.savedPage(referencePage.fingerprint, index, referencePage.language)
       ]);
       if (!partials && this.paper?.layouts?.length) partials = await this.partialLayouts(referencePage);
-      if (partials) await this.reuseLayouts([{ index, chars: data?.chars || [], view: geometry.view, saved }], partials);
+      if (partials) await this.reuseLayouts([{ index, chars: data?.chars || [], view: geometry.view, saved: saved.saved }], partials);
       const partial = partials?.get(index) || null;
       const hasParsed = !!(partial?.items?.length ||
         this.parsed?.items?.some((it) => it.page_idx === index) ||
@@ -1488,7 +1967,7 @@
         fingerprint: referencePage.fingerprint,
         view: geometry.view,
         chars: data.chars || [],
-        saved,
+        ...saved,
         partial
       };
       this.prepareUnits(neighbour);
@@ -1501,11 +1980,11 @@
       const BRIDGE = DeepRead.ParallelBridge, found = [];
       if (!BRIDGE || !DeepRead.LLM.isConfigured() || page.bibliographyOnly || !page.units?.length) return found;
       const height = (p) => p.height || p.view?.[3] || 0;
-      const open = (unit) => unit && !unit.translation && !unit.bridge?.kind;
+      const open = (unit) => unit && isDue(page, unit) && !unit.bridge?.kind;
       const single = (unit) => ({ ...unit, translation: "", bridge: null });
       // 1. Same-page cross-column broken sentences (e.g. foot of left column -> head of right column).
       for (const seam of BRIDGE.findCrossColumnSeams(page.units, { pageIndex: page.index, pageHeight: height(page) }))
-        if (!seam.left.translation || !seam.right.translation) found.push({ seam, peerPage: null, left: seam.left, right: seam.right, own: [seam.left, seam.right] });
+        if ([seam.left, seam.right].some((u) => isDue(page, u)) && [seam.left, seam.right].every((u) => u.translation || isDue(page, u))) found.push({ seam, peerPage: null, left: seam.left, right: seam.right, own: [seam.left, seam.right] });
       // 2. Current page tail -> next page head. 3. Previous page tail -> current page head
       // (also heals a previous page translated on its own).
       const lastBody = (units) => [...units].reverse().find(BRIDGE.isBody);
@@ -1516,16 +1995,19 @@
         const peerPage = await this.loadNeighbourPage(index, page, partials).catch(() => null);
         if (signal.aborted) return found;
         const peer = peerPage && (step > 0 ? peerPage.units.find(BRIDGE.isBody) : lastBody(peerPage.units));
-        if (!peer || peer.manual) continue;
+        const { bridge, manual } = peer ? shown(peer) : {};
+        if (!peer || manual) continue;
         // The neighbour was joined with this passage before. Its half has to follow, also outside the chosen pages.
-        const tied = !!peer.bridge?.kind && peer.bridge.peerPage === page.index && /^(?:prev|next)$/u.test(peer.bridge.dir) && (peer.bridge.dir === "prev") === (step > 0);
-        if (!tied && (peer.bridge?.kind || (selection && !selection.has(index)))) continue;
+        const tied = !!bridge?.kind && bridge.peerPage === page.index && /^(?:prev|next)$/u.test(bridge.dir) && (bridge.dir === "prev") === (step > 0);
+        // Otherwise a neighbour that nobody asked to redo keeps the text it shows.
+        const stays = !peer.translation && !isDue(peerPage, peer);
+        if (!tied && (stays || peer.bridge?.kind || (selection && !selection.has(index)))) continue;
         const [left, right] = step > 0 ? [page, peerPage] : [peerPage, page];
         const units = (p) => (p === peerPage ? p.units.map((unit) => (unit === peer ? single(unit) : unit)) : p.units);
         const seam = BRIDGE.findCrossPageSeam(units(left), units(right), {
           leftPageIndex: left.index, rightPageIndex: right.index, leftHeight: height(left), rightHeight: height(right)
         });
-        const needy = tied && ["absorbed", "prefix", "suffix"].includes(peer.bridge.kind);
+        const needy = tied && (stays || !!peer.translation) && ["absorbed", "prefix", "suffix"].includes(bridge.kind);
         if (seam || needy) found.push({ seam, peerPage, own: [own], needy, ...(step > 0 ? { left: own, right: peer } : { left: peer, right: own }) });
       }
       return found;
@@ -1585,10 +2067,10 @@
     }
 
     async translatePageText(page, signal, concurrency, glossary, selection, request, partials = null) {
-      if (!page.units.some((u) => !u.translation) && !glossary?.length) return;
+      if (!page.units.some((u) => isDue(page, u)) && !glossary?.length) return;
       const totalUnits = page.units.length;
-      const cachedUnits = page.units.filter((u) => u.translation).length;
-      const pendingUnits = totalUnits - cachedUnits;
+      const pendingUnits = page.units.filter((u) => isDue(page, u)).length;
+      const cachedUnits = totalUnits - pendingUnits;
       const pageStartedAt = Date.now();
       this.emitStage(
         page,
@@ -1648,14 +2130,14 @@
       // absorbing short stubs into the dominant page with a faint gray pointer.
       // Only the passages at a seam wait for that; the rest of the page starts right away.
       let found = [];
-      if (page.units.some((u) => !u.translation)) {
+      if (page.units.some((u) => isDue(page, u))) {
         this.emitStage(page, "bridge", tr("检查跨页/跨栏断句…", "Checking cross-page/column seams…"));
         found = await this.findPageSeams(page, signal, selection, partials);
         if (signal.aborted) return;
       }
       const held = new Set(found.flatMap((f) => f.own));
       const pass = (units, quiet) => this.translatePassages(page, units, { signal, concurrency, glossary, selection, request, context, totals, quiet });
-      const body = page.units.filter((u) => !held.has(u));
+      const body = page.units.filter((u) => !held.has(u) && (u.translation || isDue(page, u)));
       const seams = async () => {
         await this.stitchPageSeams(page, found, signal, request, (other, unit) =>
           this.translatePassages(other, [unit], { signal, concurrency: 1, glossary, selection, request, context: other.context, totals, quiet: true }));
@@ -1695,7 +2177,7 @@
         originals.set(item, { unit, restore: bound?.restore });
         return item;
       });
-      if (local.length) await this.checkpoint(page, local, signal);
+      if (local.length) await this.checkpoint(page, local, signal, "");
       if (signal.aborted || !work.some((u) => !u.translation)) return;
       if (!DeepRead.LLM.isConfigured()) {
         if (units.every((u) => u.translation)) {
@@ -1704,15 +2186,24 @@
         }
         throw new Error(DeepRead.t("error.noLLM"));
       }
-      const modelName = DeepRead.prefs.llmConfig().model || "LLM";
+      const modelName = (request.config || DeepRead.prefs.llmConfig()).model || "LLM";
+      const translated = () => page.units.filter((u) => u.translation && !u.retainedOriginal && !u.verbatim);
+      page.futile = false;
       await PLAN.translate(work, {
-        limits: batchLimits(),
+        limits: request.limits || batchLimits(),
         language: page.language,
         signal,
         context,
         concurrency,
         request,
         free: true,
+        settle: (refused) => {
+          // Labels such as (a) stay as they are without the model.
+          page.futile = !translated().some((u) => u.translation !== (u.modelText || u.source));
+          // One stubborn passage must not hold up its page. A page with hardly any translation points to
+          // the model or its settings: that stays a failure.
+          return refused.length <= Math.max(translated().length, refused.some((r) => r.reason !== "missing") ? 1 : 0);
+        },
         onStage: (ev) => {
           if (ev.step === "done") {
             totals.translated += ev.translated;
@@ -1730,16 +2221,27 @@
           }
         },
         onProgress: (changed) => {
-          const accepted = changed.map((u) => {
+          const accepted = changed.filter((u) => !(u.review && originals.get(u)?.unit.translation)).map((u) => {
             const entry = originals.get(u);
+            // A new answer that failed the checks does not take the place of the older text on the page.
+            const own = entry ? entry.unit : u, { earlier } = own;
+            if (u.review && earlier && !earlier.review && !earlier.bridge) return Object.assign(own, { loose: false, retainedOriginal: false }, earlier, { review: "older" });
             if (!entry) return u;
             if (entry.restore) entry.unit.termBase ||= entry.unit.translation;
             entry.unit.translation = entry.restore ? entry.restore(u.translation) : u.translation;
             if (u.loose || entry.unit.loose) entry.unit.loose = !!u.loose;
+            if (u.review || entry.unit.review) Object.assign(entry.unit, { review: u.review, retainedOriginal: !!u.retainedOriginal });
             return entry.unit;
           });
-          return this.checkpoint(page, accepted, signal);
+          if (accepted.length) return this.checkpoint(page, accepted, signal);
         }
+      }).catch((error) => {
+        // A passage asked for again only because of a term keeps the translation it has.
+        const open = error?.passages?.map((p) => ({ ...p, unit: originals.get(p.unit)?.unit || p.unit })).filter((p) => !p.unit.translation);
+        if (!open) throw error;
+        if (open.length) throw Object.assign(error, { futile: page.futile,
+          // A model that only repeats the English does so again on the next try.
+          noRetry: page.futile && open.every((p) => p.reason === "source_echo"), passages: open.map((p) => ({ ...p, index: page.index })) });
       });
     }
 
@@ -1764,7 +2266,7 @@
       this.autoTimer = setTimeout(() => {
         if (!this.autoEnabled || !this.root || this.page !== page || this.native?.active !== page.index ||
             this.native.mode === "original" || this.optionsDialog || this.reviewDialog || this.passageDialog || this.book || this.exportJob || page.busy) return;
-        if (this.needsParse(page) || page.units.some(u => !u.translation) || this.needsFigureScan(page))
+        if (this.needsParse(page) || page.units.some(u => isDue(page, u)) || this.needsFigureScan(page))
           this.translatePage(false, true);
         else
           this.prefetchNextPage(page.index + 1);
@@ -1780,29 +2282,30 @@
       const current = this.page;
       if (!current?.fingerprint) return;
       const mountedNext = this.native?.pages?.get(nextIndex)?.page;
-      if (mountedNext?.units?.length && !mountedNext.units.some((u) => !u.translation) && !this.needsParse(mountedNext)) return;
+      if (mountedNext?.units?.length && !mountedNext.units.some((u) => isDue(mountedNext, u)) && !this.needsParse(mountedNext)) return;
       this.prefetchJob?.abort();
       const job = this.prefetchJob = new AbortController();
       this.prefetchIndex = nextIndex;
       const signal = job.signal;
       try {
+        await DeepRead.Editions.remember();
         const adapter = this.session.pdfAdapter();
         const [geometry, data, saved, partials] = await Promise.all([
           adapter.pdfDocument.getPage(nextIndex + 1),
           adapter.pdfDocument.getPageData({ pageIndex: nextIndex }),
-          DeepRead.Store.comparisonData(this.session.key, current.fingerprint, slotFor(nextIndex, current.language, this.cacheSuffix)),
+          this.savedPage(current.fingerprint, nextIndex, current.language),
           this.needsDocumentParse() || this.parsed?.legacy || this.parsed?.fallback || this.paper?.layouts?.length
             ? this.partialLayouts(current) : null
         ]);
         if (signal.aborted || !this.root) return;
-        if (partials) await this.reuseLayouts([{ index: nextIndex, chars: data.chars || [], view: geometry.view, saved }], partials);
+        if (partials) await this.reuseLayouts([{ index: nextIndex, chars: data.chars || [], view: geometry.view, saved: saved.saved }], partials);
         const nextPage = {
           index: nextIndex,
           language: current.language,
           fingerprint: current.fingerprint,
           view: geometry.view,
           chars: data.chars || [],
-          saved,
+          ...saved,
           partial: partials?.get(nextIndex)
         };
         if (this.needsParse(nextPage) && partials) {
@@ -1816,7 +2319,7 @@
         }
         this.prepareUnits(nextPage);
         await this.keepAdopted(nextPage);
-        if (!nextPage.units.some((u) => !u.translation)) return;
+        if (!nextPage.units.some((u) => isDue(nextPage, u))) return;
         const limit = Math.max(1, Math.min(4, Math.floor(DeepRead.prefs.llmConfig().concurrency)));
         const request = translationTransport(limit, signal);
         await this.translateUnits(nextPage, signal, limit, undefined, null, request, partials);
@@ -1855,7 +2358,7 @@
       if (!page || page.busy || this.book || this.exportJob || this.settingsChanged(page)) return;
       if (!Services.prompt.confirm(this.session.reader._window || null, "hand-fleet-read", tr("恢复本页重译前的备份？当前页译文将被替换。", "Restore the previous page? Current translations will be replaced."))) return;
       try {
-        const saved = await DeepRead.Store.restoreComparisonBackup(this.session.key, page.fingerprint, slotFor(page.index,page.language,this.cacheSuffix));
+        const saved = await DeepRead.Store.restoreComparisonBackup(this.session.key, page.fingerprint, this.slotOf(page));
         if (!saved) {
           page.hasBackup = false;
           this.refreshExport();
@@ -1863,8 +2366,7 @@
           return;
         }
         if (!this.root || this.page !== page) return;
-        page.saved = saved;
-        page.hasBackup = false;
+        Object.assign(page, { saved, backup: null, hasBackup: false });
         this.prepareUnits(page);
         this.paint();
         this.setStatus(tr("已恢复本页备份。", "Page backup restored."), "ok");
@@ -1872,11 +2374,10 @@
     }
 
     settingsChanged(page) {
-      const sameCache = this.cacheMode === (DeepRead.prefs.get("cache.separateModels") === true) &&
-        (!this.cacheMode || this.cacheSignature === translationSignature());
+      const sameCache = this.cacheMode === (DeepRead.prefs.get("cache.separateModels") === true);
       if (sameCache && page.layoutKey === DeepRead.RangeParser.layoutKey() && page.language === DeepRead.prefs.language()) return false;
       this.setAuto(false);
-      this.status.textContent = tr("缓存、模型、提示词、解析器或语言已变更，请退出并重新打开对照。", "Cache, model, prompt, parser or language changed. Reopen comparison.");
+      this.status.textContent = tr("缓存方式、解析器或语言已变更，请退出并重新打开对照。", "Cache mode, parser or language changed. Reopen comparison.");
       return true;
     }
 
@@ -1890,8 +2391,11 @@
         token = this.controller;
       if (!page || !this.alive(token) || page.busy || this.book || this.exportJob) return;
       if (this.settingsChanged(page)) return;
+      // Asked for by hand: also try again what stayed in the original.
+      if (!automatic) for (const u of page.units) if (!u.manual && u.review && u.retainedOriginal)
+        Object.assign(u, { translation: "", retainedOriginal: false, review: undefined, redo: true });
       if (!forceParse && !this.needsParse(page) && !(this.parsed?.legacy && !page.partial) &&
-          page.units.length > 0 && !page.units.some((u) => !u.translation) && !this.needsFigureScan(page)) {
+          page.units.length > 0 && !page.units.some((u) => isDue(page, u)) && !this.needsFigureScan(page)) {
         if (!automatic) {
           this.setStatus(
             tr(`第 ${page.index + 1} 页已全部译完（共 ${page.units.length} 处）。如需换模型或重译，请点「重新翻译…」。`,
@@ -1918,6 +2422,8 @@
       this.showProgress(0, 0);
       this.setStatus(tr(`正在准备第 ${page.index + 1} 页…`, `Preparing page ${page.index + 1}…`), "busy");
       try {
+        await this.beginJob(page);
+        if (signal.aborted || !this.alive(token)) return;
         let partials = null;
         if (forceParse || this.needsParse(page) || (this.parsed?.legacy && !page.partial)) {
           if (!DeepRead.LLM.isConfigured()) throw new Error(DeepRead.t("error.noLLM"));
@@ -1959,7 +2465,7 @@
         if (this.alive(token) && !signal.aborted)
           this.setStatus(
             tr("本页翻译失败：", "Page translation failed: ") + DeepRead.util.formatError(error) + DeepRead.Retry.note(error),
-            "error"
+            "error", error.passages
           );
       } finally {
         token.signal.removeEventListener("abort", cancel);
@@ -1974,8 +2480,9 @@
             if (signal.aborted) this.status.textContent = tr("本页翻译已停止", "Page translation stopped");
           }
           this.native?.schedule();
+          void this.fillEditions();
           if (signal.aborted && this.autoEnabled) this.queueAuto();
-          else if (!signal.aborted && this.autoEnabled && this.alive(token) && !page.units.some((u) => !u.translation))
+          else if (!signal.aborted && this.autoEnabled && this.alive(token) && !page.units.some((u) => isDue(page, u)))
             this.prefetchNextPage(page.index + 1);
         }
       }
@@ -1985,9 +2492,9 @@
     async translateAll() {
       const { page } = this;
       if (!this.book && page?.fingerprint && !page.busy) {
-        const known = await DeepRead.Store.comparisonProgress(this.session.key, page.language, this.cacheSuffix).catch(() => null);
+        const done = await this.allTranslated(page).catch(() => false);
         if (!this.root || this.page !== page) return;
-        if (known?.complete && known.totalPages === this.count && !this.book) {
+        if (done && !this.book) {
           const answer = await DeepRead.TaskUI.askDone(this.session.reader._window, { title: DeepRead.BatchQueue.displayTitle(this.session.item), pages: this.count, reading: true });
           if (answer === "again" && this.root) DeepRead.TranslationOptions.open(this, { retranslate: true });
           return;
@@ -1996,9 +2503,20 @@
       await this.translateBook();
     }
 
+    /** Older editions count for pages nobody asked to redo. An interrupted retranslation can be continued. */
+    async allTranslated({ fingerprint, language }) {
+      const { Store, Editions } = DeepRead, { key } = this.session;
+      const known = this.cacheMode ? await Editions.progress(this.session, fingerprint, language)
+        : await Store.comparisonProgress(key, language, this.cacheSuffix);
+      if (!known.complete || known.totalPages !== this.count) return false;
+      const mark = await Store.comparisonData(key, fingerprint, `status:${language}${this.cacheSuffix}`);
+      return !Object.values(mark?.pages || {}).includes(false);
+    }
+
     async translateBook(indices, { restart = false } = {}) {
       if (this.book) {
-        this.book.abort();
+        if (this.background) this.sayBackground();
+        else this.book.abort();
         return;
       }
       const current = this.page;
@@ -2026,25 +2544,24 @@
         originals = 0,
         fallbackPages = 0;
       let outcome = null;
-      const failures = failureLog();
+      const failures = failureLog(), spots = [];
       const backedUp = new Map();
-      const suffix = this.cacheSuffix;
+      let ready = new Set();
       const doBackup = DeepRead.prefs.get("cache.backupOnRetranslate") !== false;
       const rollbackEmptyPages = async () => {
         let restoredCount = 0;
         for (const [idx, generation] of backedUp) {
           try {
-            const slot = slotFor(idx, current.language, suffix);
+            const slot = slotFor(idx, current.language, this.cacheSuffix);
             const restored = await DeepRead.Store.restoreComparisonBackup(this.session.key, current.fingerprint, slot, generation);
             if (!restored || this.book !== token) continue;
             restoredCount++;
             if (idx === current.index) {
-              current.saved = restored;
-              current.hasBackup = false;
+              Object.assign(current, { saved: restored, backup: null, hasBackup: false });
               this.prepareUnits(current);
               this.paint();
             } else {
-              this.native?.accept({ index: idx, saved: restored, hasBackup: false });
+              this.native?.accept({ index: idx, ...(await this.savedPage(current.fingerprint, idx, current.language)), hasBackup: false });
             }
           } catch (rollbackError) {
             DeepRead.log("Auto-rollback failed", String(rollbackError));
@@ -2055,6 +2572,7 @@
       this.prefetchJob?.abort();
       this.prefetchJob = null;
       try {
+        await this.beginJob(current);
         const cfg = DeepRead.prefs.parserConfig();
         const partials = await this.collectLayouts(current, selected, { redo: restart });
         if (signal.aborted) return false;
@@ -2064,6 +2582,9 @@
         if (restart) {
           if (!DeepRead.LLM.isConfigured()) throw Object.assign(new Error(DeepRead.t("error.noLLM")), { setup: true });
           this.status.textContent = tr("正在准备重新翻译所选页…", "Preparing to retranslate the selected pages…");
+          ready = await this.startEdition(current.fingerprint, current.language, selected);
+          void this.fillEditions();
+          if (signal.aborted) return false;
           // Only clear paper-level terms on full-document restart; per-page caches are
           // backed up and reset lazily right before each page actually begins translating
           // so stopping early or hitting an error never wipes untouched pages.
@@ -2095,13 +2616,10 @@
           if (!restricted && selected.every((i) => (partials.get(i).provider || provider) === provider)) {
             const items = selected.flatMap((i) => partials.get(i).items);
             const fallback = selected.some((i) => partials.get(i).fallback);
-            this.parsed = { provider, items, fallback, fingerprint: current.fingerprint };
-            await DeepRead.Store.saveComparisonData(
-              this.session.key,
-              current.fingerprint,
-              `parse:${provider}`,
-              { version: 3, items, fallback }
-            );
+            const rest = selected.flatMap((i) => partials.get(i).rest || []);
+            this.parsed = { provider, items, rest, fallback, fingerprint: current.fingerprint };
+            await DeepRead.Store.saveComparisonData(this.session.key, current.fingerprint, `parse:${provider}`,
+              { version: 3, items, fallback, rest });
             if (!fallback) await DeepRead.Store.deleteRangeParses(this.session.key, current.fingerprint, provider);
           }
         } else if (!restricted && missingDocument) {
@@ -2128,6 +2646,7 @@
         const run = async () => {
           while (next < order.length && !signal.aborted && !failures.stop) {
             const index = order[next++];
+            let shownPage = null;
             try {
               // A page that fails or stays incomplete is retried automatically (3 tries in total). The first
               // try resets the page when retranslating; later tries continue from what was already saved.
@@ -2136,25 +2655,21 @@
                   `已处理 ${visited}/${selected.length} 页 · 正在翻译第 ${index + 1} 页`,
                   `Translating page ${index + 1} · ${visited} of ${selected.length} processed`
                 );
-                const reset = restart && attempt === 1;
+                const reset = restart && attempt === 1 && !ready.has(index);
                 let page = current;
                 if (reset) {
-                  await DeepRead.Store.markPages(this.session.key, current.fingerprint, current.language, suffix, this.count, { [index]: false });
-                  const cleared = await DeepRead.Store.restartComparisonTranslations(
-                    this.session.key, current.fingerprint, current.language, [index], suffix, doBackup,
-                    { clearTerms: false, layout: DeepRead.RangeParser.layoutKey() }
-                  );
+                  const cleared = await this.resetPage(current.fingerprint, current.language, index, { backup: doBackup });
                   if (cleared.backedUp?.length) backedUp.set(index, cleared.generation);
                   if (signal.aborted || this.book !== token) return;
                   if (index === current.index) {
-                    current.saved = cleared;
-                    current.hasBackup = backedUp.has(index);
+                    Object.assign(current, await this.savedPage(current.fingerprint, index, current.language), { hasBackup: backedUp.has(index) });
                     this.prepareUnits(current);
                     this.paint();
                   } else {
-                    const [geometry, data] = await Promise.all([
+                    const [geometry, data, saved] = await Promise.all([
                       adapter.pdfDocument.getPage(index + 1),
-                      adapter.pdfDocument.getPageData({ pageIndex: index })
+                      adapter.pdfDocument.getPageData({ pageIndex: index }),
+                      this.savedPage(current.fingerprint, index, current.language)
                     ]);
                     if (signal.aborted) return;
                     page = {
@@ -2163,22 +2678,21 @@
                       fingerprint: current.fingerprint,
                       view: geometry.view,
                       chars: data.chars || [],
-                      saved: cleared,
+                      ...saved,
                       partial: partials?.get(index), hasBackup: backedUp.has(index)
                     };
                     if (!figures && tables) await DeepRead.FigureOCR.restoreCached(this, page);
                     this.prepareUnits(page);
                     this.native?.accept(page);
                   }
-                } else if (index !== current.index) {
+                } else if (index === current.index) {
+                  // Laid out by the parser the page is redone with.
+                  if (restart && attempt === 1) this.prepareUnits(current);
+                } else {
                   const [geometry, data, saved] = await Promise.all([
                     adapter.pdfDocument.getPage(index + 1),
                     adapter.pdfDocument.getPageData({ pageIndex: index }),
-                    DeepRead.Store.comparisonData(
-                      this.session.key,
-                      current.fingerprint,
-                      slotFor(index, current.language, this.cacheSuffix)
-                    )
+                    this.savedPage(current.fingerprint, index, current.language)
                   ]);
                   if (signal.aborted) return;
                   page = {
@@ -2187,7 +2701,7 @@
                     fingerprint: current.fingerprint,
                     view: geometry.view,
                     chars: data.chars || [],
-                    saved,
+                    ...saved,
                     partial: partials?.get(index),
                     hasBackup: backedUp.has(index)
                   };
@@ -2203,6 +2717,8 @@
                 if (signal.aborted) return;
                 if (page.saved?.translations?.length) backedUp.delete(index);
                 this.native?.accept(page);
+                spots.push(...this.reviewSpots(page));
+                shownPage = page;
                 if (!page.units.length) originals++;
                 if (page.partial ? page.partial.fallback : this.parsed?.fallback) fallbackPages++;
                 visited++;
@@ -2217,11 +2733,12 @@
                 }
               });
               if (signal.aborted) return;
-              failures.ok();
+              failures.ok(shownPage);
               task?.page(index);
             } catch (error) {
               if (signal.aborted) return;
               failures.add(index + 1, error);
+              spots.push(...(error.passages || []));
             } finally {
               if (this.book === token && !signal.aborted)
                 this.showProgress(visited, selected.length, tr("页", "pages"));
@@ -2240,12 +2757,15 @@
         outcome = failures.error
           ? { state: "partial", error: failures.error, failedPages: failures.pages }
           : { state: "done", idle: !!task && !task.gate.sent };
+        spots.sort((a, b) => a.index - b.index);
+        const toCheck = spots.filter((spot) => shown(spot.unit).review).length;
+        const checkNote = toCheck ? tr(` · ${toCheck} 处待核对，点这里逐处查看`, ` · ${toCheck} to check; click here to go through them`) : "";
         if (outcome.idle) {
           this.setStatus(tr(`这 ${visited} 页之前已经全部译完，本次没有调用模型。如需换模型或重译，请点「重新翻译…」。`,
-            `These ${visited} pages were already translated; the model was not called. Use Retranslate… to redo them.`), "ok");
+            `These ${visited} pages were already translated; the model was not called. Use Retranslate… to redo them.`) + checkNote, "ok", spots);
           return true;
         }
-        this.status.textContent =
+        this.setStatus(
           tr(`已处理 ${visited} 页`, `Processed ${visited} pages`) +
           (originals ? tr(`，其中 ${originals} 页沿用原页`, ` · ${originals} original-only pages`) : "") +
           (fallbackPages
@@ -2255,8 +2775,8 @@
             ? tr(
                 ` · 以下页仍有待译段落${failureNote}，可再次翻译所选页：${incomplete}`,
                 ` · Pending passages on pages ${incomplete}${failureNote}. Select those pages to resume.`
-              )
-            : "");
+              ) + (failures.error.passages ? tr("。", ". ") + failures.error.message : "")
+            : "") + checkNote, "", spots);
         if (autoRestored) this.status.textContent += tr(` · 已恢复 ${autoRestored} 页旧译文`, ` · Restored ${autoRestored} previous pages`);
         if (this.termWarning)
           this.status.textContent += tr(" · 本次术语提取未完成", " · Paper terminology unavailable");
@@ -2270,22 +2790,24 @@
               ? tr(`第 ${failures.stop.page} 页未完成：`, `Page ${failures.stop.page} failed: `)
               : tr("翻译未完成：", "Translation incomplete: ")) + DeepRead.util.formatError(error) + DeepRead.Retry.note(error) +
             (autoRestored ? tr(` · 已自动保留 ${autoRestored} 页原译文`, ` · Auto-restored ${autoRestored} previous page(s)`) : ""),
-            "error"
+            "error", spots
           );
       } finally {
         task?.finish(signal.aborted ? { state: "stopped" } : outcome || { state: "stopped" });
         if (this.book === token) {
           const message = this.status.textContent;
-          const tone = this.status.dataset.tone || "";
+          const tone = this.status.dataset.tone || "", places = this.spots;
           this.book = null;
           if (restart) this.paper = null; // Layouts and translations were just redone.
           this.hideProgress();
           this.bookButton.textContent = tr("翻译全文", "Translate all pages");
           this.updateStatus();
           this.native?.schedule();
+          void this.fillEditions();
           this.setStatus(
-            signal.aborted ? tr(`已停止，已处理 ${visited} 页`, `Stopped after processing ${visited} pages`) : message,
-            signal.aborted ? "" : tone
+            signal.aborted ? tr(`已停止，已处理 ${visited} 页`, `Stopped after processing ${visited} pages`) +
+              (restart && this.cacheBases?.length ? tr("；其余先显示旧译文，点「翻译全文」接着重译", "; the rest keeps the old text. Use Translate all pages to go on.") : "") : message,
+            signal.aborted ? "" : tone, signal.aborted ? [] : places
           );
         }
       }
@@ -2300,13 +2822,15 @@
       }
       this.pageButton.disabled = !units || !!this.book || !!this.exportJob || (!!this.page?.busy && !this.pageJob);
       this.autoButton.disabled = !units || !!this.book || !!this.exportJob;
-      if (this.modelPick) this.modelPick.disabled = this.effortPick.disabled =
-        !units || busy || !!this.pageJob;
+      if (this.modelPick) this.modelPick.disabled = this.effortPick.disabled = !units;
+      if (this.editionPick) this.editionPick.disabled = !units || busy || !!this.pageJob || !!this.passages;
+      this.noteJob();
       if (this.reviewButton) {
         this.reviewButton.disabled = !units || busy;
       }
       if (this.googleButton) {
         this.googleButton.disabled = !units || busy;
+        this.syncTextSize();
       }
       this.restoreButton.hidden = !this.page?.hasBackup;
       this.restoreButton.disabled = !units || busy;
@@ -2359,7 +2883,7 @@
           await this.showPage(i, token);
           if (signal.aborted) return false;
           if (!this.page?.units) throw new Error(this.status.textContent);
-          if (this.needsParse() || this.page.units.some((u) => !u.translation))
+          if (this.needsParse() || !this.page.units.every(shows))
             throw new Error(
               tr(
                 `第 ${i + 1} 页还有待译内容，请先翻译再保存。`,
@@ -2369,7 +2893,7 @@
           this.bookButton.disabled = false;
           this.status.textContent = tr(`正在保存第 ${i + 1} 页…`, `Saving page ${i + 1}…`);
           if (toLibrary) signatures.push(await exporter.digest([this.page.index, this.page.view, this.page.transform,
-            this.page.styleProfile?.roles, PLAN.records(this.page.units)]));
+            this.page.styleProfile?.roles, PLAN.records(this.page.units.map(shown))]));
           await DeepRead.ParallelPDF.append(pdf, this, signal, facing);
         }
         if (signal.aborted) return false;
@@ -2414,7 +2938,7 @@
       page.supplements = [];
       page.dirtyRects = [];
       page.originalArtwork = 0;
-      const hasTranslations = page.units.some((u) => u.translation);
+      const hasTranslations = page.units.some(shows);
       if (!hasTranslations) {
         if (!surface.nativeLayer && page.rasterReady && source.canvas.width && source.canvas.height) {
           canvas.width = source.canvas.width;
@@ -2459,7 +2983,8 @@
           page.dirtyRects.push(gap);
         }
       };
-      for (const [sourceIndex, u] of page.units.entries()) {
+      for (const [sourceIndex, unit] of page.units.entries()) {
+        const u = shown(unit);
         if (!u.translation) continue;
         // A fully protected native unit (for example a file tree) already
         // has its exact source spelling, alignment and connectors on canvas.
@@ -2649,6 +3174,15 @@
         if (!frame.keepOriginal && frame.block.dataset.overflow && !page.supplements.includes(frame.unit))
           page.supplements.push(frame.unit);
       }
+      if (surface.nativeLayer) for (const u of page.units) {
+        const { review, translation } = shown(u);
+        if (!review || !translation || !u.rect) continue;
+        // Beside the passage, not in its text: the mark is neither laid out, copied nor exported with it.
+        const at = project(u.rect, page.transform), mark = h(hdoc, "span", "dr-review-mark", tr("待核对", "Check"));
+        mark.title = DeepRead.ParallelInline.reasonText(review) + tr("。请对照原文；在这一段上点右键可以重新翻译。", ". Compare with the original; right-click the passage to translate it again.");
+        Object.assign(mark.style, { left: `${at.left - 11}px`, top: `${at.top}px`, height: `${at.height}px` });
+        target.stage.append(mark);
+      }
       if (notes.length) {
         const detail = h(hdoc, "details", "dr-parallel-unplaced"); detail.open = true;
         detail.append(h(hdoc, "summary", "", tr(`单独显示的译文（${notes.length}）`, `Translations outside the page (${notes.length})`)));
@@ -2660,7 +3194,9 @@
           if (type) DeepRead.PaperStyles.apply(translated,type,4/3);
           DeepRead.PaperStyles.applyLabelFace(translated,u,page.language);
           translated.append(frag);
-          row.append(h(hdoc, "div", "", u.source), translated); detail.append(row);
+          const original = h(hdoc, "div", "", u.source);
+          original.title = original.dataset.why = whyBeside(u);
+          row.append(original, translated); detail.append(row);
 
         }
         extra.append(detail);
@@ -2671,7 +3207,10 @@
 
     updateStatus() {
       const page=this.page, notes=page.unplaced || 0, artwork=page.originalArtwork || 0;
-      const total = page.units.length, translated = page.units.filter((u) => u.translation).length;
+      const spots = this.reviewSpots(page), total = page.units.length;
+      const translated = page.units.filter((u) => shows(u) && !(u.review && u.retainedOriginal)).length, pending = page.units.filter((u) => !shows(u)).length;
+      const redo = page.units.filter((u) => u.earlier && isDue(page, u)).length;
+      const older = page.units.filter((u) => !u.translation && u.earlier && !u.earlier.manual).length - redo;
       this.refreshExport();
       this.retryParse.hidden = !(page.partial ? page.partial.fallback : this.parsed?.fallback) || !!this.legacyData?.contentList?.length;
       const pendingDownload = (page.partial || this.parsed)?.downloadJob;
@@ -2679,7 +3218,7 @@
       this.retryParse.disabled = !!this.book || !!this.exportJob || !!page.busy;
       const parse = this.needsParse();
       this.bookButton.disabled = !!page.busy;
-      if (this.pageJob) this.showProgress(translated, total, tr("处", "units"));
+      if (this.pageJob) this.showProgress(translated - redo, total, tr("处", "units"));
       const position = tr(`第 ${page.index + 1} / ${this.count} 页`, `Page ${page.index + 1} / ${this.count}`);
       const parser = DeepRead.prefs.parserConfig();
       const used = page.partial?.provider;
@@ -2689,7 +3228,10 @@
       this.setStatus(
         position + " · " + label + " · " + (parse ? tr("待解析", "Awaiting parsing")
           : total ? tr(`已译 ${translated}/${total} 处`, `${translated}/${total} translated`)
-            + (total > translated ? tr(` · 待译 ${total-translated} 处`, ` · ${total-translated} pending`) : "")
+            + (pending ? tr(` · 待译 ${pending} 处`, ` · ${pending} pending`) : "")
+            + (redo ? tr(` · ${redo} 处待重译，先显示旧译文`, ` · ${redo} to redo, old text shown`) : "")
+            + (older ? tr(` · ${older} 处沿用旧版本`, ` · ${older} from the older edition`) : "")
+            + (spots.length ? tr(` · 待核对 ${spots.length} 处`, ` · ${spots.length} to check`) : "")
             + (notes ? tr(` · 单独显示 ${notes} 处`, ` · ${notes} separate`) : '')
             + (artwork ? tr(` · ${artwork} 处图表保留原文`, ` · ${artwork} figure or table passages kept as printed`) : '')
             + (page.supplements.length>notes ? tr(` · 长段全文 ${page.supplements.length-notes} 处`, ` · ${page.supplements.length-notes} full passages`) : '')
@@ -2700,7 +3242,7 @@
           : tr(" · 本次使用 PDF 文字层"," · Using PDF text layer")) : "")
         + (page.figureError ? tr(" · 图内文字识别未完成，保留原图"," · Figure text unavailable, original artwork shown")
           : page.imageCandidates?.length ? tr(" · 图内文字待识别"," · Figure labels pending") : ""),
-        this.pageJob ? "busy" : ""
+        this.pageJob ? "busy" : "", spots
       );
     }
 
@@ -2721,7 +3263,7 @@
       const pixels = canvas.width > 0 && canvas.height > 0
         ? canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height)
         : null;
-      const pending = page.units.filter(u => !u.translation);
+      const pending = page.units.filter(u => !shows(u));
       if (page.supplements.length) {
         if (pending.length) {
           dialog.append(h(doc, "h3", "", tr("完整译文", "Full passages") + " (" + page.supplements.length + ")"));
@@ -2736,6 +3278,8 @@
           );
           body.append(materialize(doc, fragment, u, page, canvas, pixels));
           card.append(body);
+          const why = !u.placed && whyBeside(u);
+          if (why) card.append(h(doc, "small", "dr-passage-why", why));
           dialog.append(card);
         }
       }
@@ -2780,7 +3324,6 @@
     async runBackgroundBook({ restart = false, redone = new Set(), since = 0, signal: externalSignal, gate = null, onProgress, onStatus, onPhase, onPage } = {}) {
       // `redone`: pages an interrupted retranslation has finished already. They are not paid for twice.
       // `since`: when that retranslation was asked for. Backups made after it hold the text from before.
-      const fresh = restart && !redone.size;
       if (this.book || this.exportJob) {
         throw Object.assign(new Error(tr("该文献正在翻译或导出中。", "This paper is already translating or exporting.")), { noRetry: true });
       }
@@ -2797,9 +3340,7 @@
       }
       const language = DeepRead.prefs.language();
       const provider = DeepRead.RangeParser.layoutKey();
-      this.cacheMode = DeepRead.prefs.get("cache.separateModels") === true;
-      this.cacheSuffix = await ParallelReader.computeCacheSuffix();
-      this.cacheSignature = translationSignature();
+      this.fingerprint = fingerprint;
       this.count = count;
       if (this.parsed?.fingerprint !== fingerprint || this.parsed?.provider !== provider) this.parsed = null;
       const controller = new AbortController();
@@ -2809,28 +3350,30 @@
         externalSignal.addEventListener("abort", onExternalAbort, { once: true });
       }
       const signal = controller.signal;
-      this.book = controller;
-      const prevStatus = this.status;
+      this.book = this.background = controller;
+      this.choosing = true; // the edition is not settled yet
       const prevOnStage = this._onStage;
       this._onStage = (ev) => {
         if (ev?.text) onStatus?.(ev.text);
       };
       const sink = {
         _text: "",
+        dataset: {},
         get textContent() { return this._text; },
         set textContent(v) { this._text = String(v || ""); onStatus?.(this._text); }
       };
-      const hadLiveUI = !!this.root;
-      if (!hadLiveUI) this.status = sink;
+      // The view can be opened and closed at any time meanwhile; an open one keeps its own status line.
+      this.closedStatus = sink;
+      if (!this.root) this.status = sink;
+      else if (this.page?.units) this.refreshExport();
       const backedUp = new Map();
-      const suffix = this.cacheSuffix;
       const doBackup = DeepRead.prefs.get("cache.backupOnRetranslate") !== false;
       const rollbackEmptyPages = async () => {
         for (const [idx, generation] of backedUp) {
           try {
-            const slot = slotFor(idx, language, suffix);
+            const slot = slotFor(idx, language, this.cacheSuffix);
             const restored = await DeepRead.Store.restoreComparisonBackup(this.session.key, fingerprint, slot, generation, { fill: true });
-            if (restored && this.native?.ready) this.native.accept({ index: idx, saved: restored, hasBackup: false });
+            if (restored && this.native?.ready) this.native.accept({ index: idx, ...(await this.savedPage(fingerprint, idx, language)), hasBackup: false });
           } catch (rollbackError) {
             DeepRead.log("Background auto-rollback failed", String(rollbackError));
           }
@@ -2841,18 +3384,23 @@
       try {
         // Another computer may have translated this paper already.
         if (DeepRead.AutoSync?.enabled()) await DeepRead.AutoSync.opened(await DeepRead.Papers.identify(this.session, fingerprint));
+        const allIndices = Array.from({ length: count }, (_, i) => i);
+        this.choosing = false;
+        this.settled = (async () => {
+          await DeepRead.Editions.remember();
+          const before = this.cacheSuffix;
+          await this.readEdition({ keep: !!this.root, fingerprint, language });
+          if (restart) return this.startEdition(fingerprint, language, allIndices, { since, redone });
+          if (before !== this.cacheSuffix) await this.showEdition({ job: true });
+          return new Set();
+        })();
+        const ready = await this.settled;
+        const suffix = this.cacheSuffix, fresh = restart && !redone.size;
         // Load any existing document parse cache for the active provider.
         if (provider !== "builtin" && !this.legacyData?.contentList && !this.parsed) {
           const storedParse = await DeepRead.Store.comparisonData(this.session.key, fingerprint, `parse:${provider}`);
           if (storedParse && !(provider.startsWith("paddleocr:") && storedParse.fallback)) {
-            this.parsed = {
-              provider,
-              items: Array.isArray(storedParse) ? storedParse : storedParse.items,
-              legacy: Array.isArray(storedParse),
-              fallback: !!storedParse.fallback,
-              downloadJob: storedParse.downloadJob,
-              fingerprint
-            };
+            this.parsed = storedLayout(storedParse, provider, fingerprint);
           }
         }
         await this.loadPaper(fingerprint, language);
@@ -2864,7 +3412,6 @@
         ]);
         refPage.view = g0.view;
         refPage.chars = d0.chars || [];
-        const allIndices = Array.from({ length: count }, (_, i) => i);
         const partials = await this.collectLayouts(refPage, allIndices, { redo: fresh });
         if (cfg.provider === "paddleocr" && this.needsDocumentParse() && !cfg.paddleToken) {
           if (allIndices.some((i) => !partials.has(i))) {
@@ -2889,9 +3436,10 @@
           if (allIndices.every((i) => (partials.get(i)?.provider || provider) === provider)) {
             const items = allIndices.flatMap((i) => partials.get(i)?.items || []);
             const fallback = allIndices.some((i) => partials.get(i)?.fallback);
-            this.parsed = { provider, items, fallback, fingerprint };
+            const rest = allIndices.flatMap((i) => partials.get(i)?.rest || []);
+            this.parsed = { provider, items, rest, fallback, fingerprint };
             await DeepRead.Store.saveComparisonData(
-              this.session.key, fingerprint, `parse:${provider}`, { version: 3, items, fallback }
+              this.session.key, fingerprint, `parse:${provider}`, { version: 3, items, fallback, rest }
             );
             if (!fallback) await DeepRead.Store.deleteRangeParses(this.session.key, fingerprint, provider);
           }
@@ -2924,18 +3472,10 @@
                 onProgress?.({ done: visited, total: count, pageIndex: index });
                 onStatus?.(tr(`第 ${index + 1}/${count} 页`, `Page ${index + 1}/${count}`));
                 let saved;
-                const again = restart && attempt === 1 && !redone.has(index);
-                if (again) {
-                  await DeepRead.Store.markPages(this.session.key, fingerprint, language, suffix, count, { [index]: false });
-                  const reset = await DeepRead.Store.restartComparisonTranslations(
-                    this.session.key, fingerprint, language, [index], suffix, doBackup,
-                    { clearTerms: false, layout: DeepRead.RangeParser.layoutKey(), since }
-                  );
-                  if (reset.backedUp?.length) backedUp.set(index, reset.generation);
-                  saved = reset;
-                } else {
-                  saved = await DeepRead.Store.comparisonData(this.session.key, fingerprint, slotFor(index, language, suffix));
-                }
+                const again = restart && attempt === 1 && !redone.has(index) && !ready.has(index);
+                const reset = again ? await this.resetPage(fingerprint, language, index, { backup: doBackup, since }) : null;
+                if (reset?.backedUp?.length) backedUp.set(index, reset.generation);
+                saved = await this.savedPage(fingerprint, index, language);
                 if (signal.aborted) return;
                 const [geometry, data] = await Promise.all([
                   adapter.pdfDocument.getPage(index + 1),
@@ -2948,7 +3488,7 @@
                   fingerprint,
                   view: geometry.view,
                   chars: data.chars || [],
-                  saved,
+                  ...saved,
                   partial: partials?.get(index) || null,
                   hasBackup: backedUp.has(index)
                 };
@@ -2957,9 +3497,9 @@
                 await this.keepAdopted(page);
                 if (!page.units.length) {
                   originals++;
-                } else if (!restart && !page.units.some((u) => !u.translation)) {
+                } else if (!restart && !page.units.some((u) => isDue(page, u))) {
                   skippedPages++;
-                } else if (restart && !again && !page.units.some((u) => !u.translation)) {
+                } else if (restart && !again && !page.units.some((u) => isDue(page, u))) {
                   // An earlier try already finished this page.
                 } else {
                   try {
@@ -2974,7 +3514,7 @@
                 if (page.saved?.translations?.length) backedUp.delete(index);
                 if (this.native?.ready) this.native.accept(page);
                 visited++;
-                failures.ok();
+                failures.ok(page);
                 onPage?.(index);
                 onProgress?.({ done: visited, total: count, pageIndex: index });
               }, {
@@ -3019,11 +3559,21 @@
       } finally {
         if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
         this._onStage = prevOnStage;
-        if (!hadLiveUI) this.status = prevStatus;
-        if (this.book === controller) this.book = null;
+        this.closedStatus = blankStatus();
+        if (this.status === sink) this.status = this.closedStatus;
+        this.book = this.background = this.settled = null;
+        this.choosing = false;
         if (restart) this.paper = null;
+        // A view opened meanwhile has no current page yet.
+        if (this.root) {
+          if (this.page?.units) this.updateStatus();
+          this.native?.schedule();
+          void this.fillEditions();
+        }
       }
     }
 
   };
+
+  Object.assign(DeepRead.ParallelReader, { transport: translationTransport, shown });
 })();

@@ -627,6 +627,102 @@
     return result;
   }
 
+  /** Raw text → its letters and digits, each with its place; names of TeX commands do not count,
+   *  and so neither do the Greek letters they stand for. */
+  function lettersOf(source) {
+    let text = "";
+    const at = [];
+    for (const m of source.matchAll(/\\(?:[a-zA-Z]+|.)|[\s\S]/gu)) {
+      if (m[0][0] === "\\") continue;
+      for (const letter of m[0].normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]|\p{Script=Greek}/gu, "")) {
+        text += letter;
+        at.push(m.index + m[0].length);
+      }
+    }
+    return { text, at };
+  }
+
+  /**
+   * A paragraph that goes on in the next column: the parser gives all of its text to the first frame. The
+   * second frame comes without text, with the same `group` (PaddleOCR-VL), or not at all in older results.
+   * Text and frames are brought together again, so that both parts are translated where they are printed.
+   * `known`: texts already translated in one piece. They stay as they are. `empty`: the frames without text.
+   */
+  function splitContinued(whole, page, known = [], empty = []) {
+    const done = new Set(known.map((text) => lettersOf(text).text));
+    const key = (text) => lettersOf(text).text, boxOf = (rect) => toBBox(rect, page.view);
+    const within = (r, box, pad = 1.5) => { const x = (r[0] + r[2]) / 2, y = (r[1] + r[3]) / 2; return x >= box[0] - pad && x <= box[2] + pad && y >= box[1] - pad && y <= box[3] + pad; };
+    const letters = (page.chars || []).filter((c) => c.rect && !c.rotation && !c.diagonal).map((c) => ({ c, box: boxOf(c.rect) }));
+    const printed = (box) => key(letters.filter((l) => within(l.box, box)).map((l) => l.c.u ?? l.c.c ?? "").join(""));
+    const share = (part, all) => { let n = 0, hit = 0; for (let i = 0; i + 4 <= part.length; i++) { n++; if (all.includes(part.slice(i, i + 4))) hit++; } return n ? hit / n : 0; };
+    let blocks = null;
+    const free = () => blocks ||= splitBlocks(buildLines(page.chars, bodyStats([{ chars: page.chars }])), page.index, page.view)
+      .map((b) => ({ bbox: boxOf([b.x0, b.y0, b.x1, b.y1]), text: key(b.text) }))
+      .filter((b) => b.text.length >= 20 && !whole.some((item) => item.bbox && Math.min(item.bbox[2], b.bbox[2]) - Math.max(item.bbox[0], b.bbox[0]) > 5 &&
+        Math.min(item.bbox[3], b.bbox[3]) - Math.max(item.bbox[1], b.bbox[1]) > 5));
+    const out = [];
+    for (const item of whole) {
+      out.push(item);
+      const parts = empty.filter((part) => part.group != null && part.group === item.group);
+      if (item.type !== "text" || item.text_level || !item.bbox || !item.text) continue;
+      const source = lettersOf(item.text);
+      if (source.text.length < 40 || done.has(source.text)) continue;
+      const here = printed(item.bbox);
+      if (!here) {
+        // A scan: nothing tells where the text turns. The frames' areas do, to the nearest end of a sentence or word.
+        const size = (b) => (b[2] - b[0]) * (b[3] - b[1]);
+        if (!parts.length || parts.some((part) => printed(part.bbox))) continue;
+        const total = [item, ...parts].reduce((sum, part) => sum + size(part.bbox), 0);
+        let rest = item.text, left = item, used = item.text.length;
+        for (const [i, part] of parts.entries()) {
+          const wanted = Math.round(used * size(left.bbox) / total), stops = [...rest.matchAll(/[.!?。！？]["”’)]?\s+|\s+/gu)]
+            .filter((m) => (rest.slice(0, m.index).match(/(?<!\\)\$/gu) || []).length % 2 === 0)
+            .map((m) => ({ at: m.index + m[0].length, off: Math.abs(m.index - wanted) * (/^\s/u.test(m[0]) ? 1 : 0.25) })).sort((a, b) => a.off - b.off);
+          if (!stops.length) break;
+          out[out.length - 1] = { ...left, text: rest.slice(0, stops[0].at).trim() };
+          rest = rest.slice(stops[0].at).trim();
+          left = { ...item, id: item.id + "+" + (i + 1), bbox: part.bbox, text: rest };
+          out.push(left);
+        }
+        continue;
+      }
+      if (here.length < 20 || here.length > source.text.length * 0.9 || share(here, source.text) < 0.8) continue;
+      let from = 0, text = item.text, own = here, index = out.length - 1;
+      for (let i = 0; i < 4; i++) {
+        const rest = lettersOf(text);
+        // The last letters printed in this frame, found once in the text, are where it turns.
+        let turn = -1;
+        for (const size of [24, 16, 10]) {
+          const tail = own.slice(-size), at = rest.text.indexOf(tail);
+          if (tail.length === size && at >= 0 && rest.text.indexOf(tail, at + 1) < 0) { turn = at + size; break; }
+        }
+        const more = turn < 0 ? "" : rest.text.slice(turn);
+        if (more.length < 12) break;
+        const next = [...parts.map((part) => ({ bbox: part.bbox, text: printed(part.bbox) })), ...free()]
+          .filter((b) => !b.taken && b.text.length >= 12 && share(b.text.slice(0, 40), more.slice(0, 60)) >= 0.7 && share(b.text, more) >= 0.75)
+          .sort((a, b) => Math.abs(a.text.length - more.length) - Math.abs(b.text.length - more.length))[0];
+        if (!next) break;
+        next.taken = true;
+        let cut = rest.at[turn - 1];
+        // Translated in one piece before: it stays so.
+        if ([...done].some((text) => { const at = text.length >= 40 ? rest.text.indexOf(text) : -1; return at >= 0 && at < turn - 8 && at + text.length > turn + 8; })) break;
+        // Closing marks stay with the first part; a formula is never cut in two.
+        cut += /^[)\]}”’"'.,;:!?。，；：！？]*\s*/u.exec(text.slice(cut))[0].length;
+        const formula = [...text.matchAll(/(?<!\\)(\$\$?)[\s\S]*?(?<!\\)\1/gu)].find((m) => m.index < cut && m.index + m[0].length > cut);
+        if (formula) cut = formula.index + formula[0].length;
+        else if ((text.slice(0, cut).match(/(?<!\\)\$/gu) || []).length % 2) break;
+        const head = text.slice(0, cut).trim(), tail = text.slice(cut).trim();
+        if (!head || !tail) break;
+        out[index] = { ...out[index], text: head };
+        out.push({ ...item, id: item.id + "+" + ++from, bbox: next.bbox, text: tail });
+        index = out.length - 1;
+        text = tail;
+        own = next.text;
+      }
+    }
+    return out;
+  }
+
   // Find long physical prose lines omitted by OCR. Never infer text for image-only scans.
   function uncoveredLines(page, units, items) {
     if (!page.chars?.length) return [];
@@ -828,5 +924,5 @@
       ...items.slice(heading+2)
     ];
   }
-  DeepRead.TextLayerParser = { parse, buildContentList, comparisonLayout, repairColumns, uncoveredLines, restoreCachedParagraphs, toMarkdown };
+  DeepRead.TextLayerParser = { parse, buildContentList, comparisonLayout, repairColumns, splitContinued, letters: (source) => lettersOf(source).text, uncoveredLines, restoreCachedParagraphs, toMarkdown };
 })();

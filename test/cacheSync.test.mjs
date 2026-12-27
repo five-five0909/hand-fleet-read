@@ -37,7 +37,7 @@ async function device(place, settings = {}) {
     console, crypto: globalThis.crypto, fetch, btoa, atob, TextEncoder, TextDecoder, AbortController, setTimeout, clearTimeout,
     CompressionStream, DecompressionStream, Blob, Response, Uint8Array
   });
-  for (const file of ["store", "paperCache", "retry", "parallelInline", "cloudStorage", "sync", "autoSync"])
+  for (const file of ["store", "paperCache", "editions", "retry", "parallelInline", "cloudStorage", "sync", "autoSync"])
     vm.runInContext(fs.readFileSync(`addon/content/scripts/services/${file}.js`, "utf8"), scope, { filename: file });
   const D = scope.DeepRead;
   D.Retry.DELAYS.fill(1);
@@ -121,7 +121,7 @@ for (const [name, openPlace] of Object.entries(places)) {
   // 7. A retranslation replaces the old text everywhere; the old copy on B cannot bring it back.
   const reset = await A.D.Store.restartComparisonTranslations("1_PDF1", FP, "zh", [0], "", true, { layout: "mineru" });
   await B.D.Store.mergeComparisonTranslations("5_OTHER", FP, "page:0:zh", [], await B.page("5_OTHER", FP));
-  await A.D.Store.mergeComparisonTranslations("1_PDF1", FP, "page:0:zh", [{ identity: "s1", contract: "[]", text: "新甲" }], reset);
+  await A.D.Store.mergeComparisonTranslations("1_PDF1", FP, "page:0:zh", [{ identity: "s1", contract: "[ ]", text: "新甲" }], reset); // not as long as before: within one second a sync goes by the size
   await B.sync(); await A.sync(); await B.sync();
   assert.deepEqual(texts(await A.page("1_PDF1", FP)), { s1: "新甲" });
   assert.deepEqual(texts(await B.page("5_OTHER", FP)), { s1: "新甲" });
@@ -129,13 +129,28 @@ for (const [name, openPlace] of Object.entries(places)) {
   assert.equal((await A.page("1_PDF1", FP)).generation, reset.generation, "an open reader can go on after a sync");
 
   // 7b. Going back to the version before a retranslation also holds after a sync in between.
-  await A.D.Store.restartComparisonTranslations("1_PDF1", FP, "zh", [0], "", true);
+  await A.D.Store.restartComparisonTranslations("1_PDF1", FP, "zh", [0], "", true, { finished: true });
   await A.sync(); await B.sync();
   assert.deepEqual(texts(await B.page("5_OTHER", FP)), {});
   await A.D.Store.restoreComparisonBackup("1_PDF1", FP, "page:0:zh");
   await A.sync(); await B.sync(); await A.sync();
   assert.deepEqual(texts(await A.page("1_PDF1", FP)), { s1: "新甲" });
   assert.deepEqual(texts(await B.page("5_OTHER", FP)), { s1: "新甲" });
+
+  // 7c. Corrected on one device while another, not synced yet, retranslates the page: the correction stays, on every device.
+  {
+    const save = (d, key, rows, options) => d.page(key, FP, "page:4:zh").then((page) => d.D.Store.mergeComparisonTranslations(key, FP, "page:4:zh", rows, page, options));
+    const line = (identity, text, more) => ({ identity, contract: "[]", text, ...more });
+    await save(A, "1_PDF1", [line("m", "机器一"), line("n", "机器二")]);
+    await A.sync(); await B.sync();
+    await save(A, "1_PDF1", [line("m", "手工改过的一句", { manual: true })], { review: true });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await B.D.Store.restartComparisonTranslations("5_OTHER", FP, "zh", [4], "", true);
+    await save(B, "5_OTHER", [line("m", "重新翻译的第一句"), line("n", "重新翻译的第二句")]);
+    await A.sync(); await B.sync(); await A.sync();
+    for (const page of [await A.page("1_PDF1", FP, "page:4:zh"), await B.page("5_OTHER", FP, "page:4:zh")])
+      assert.deepEqual(texts(page), { m: "手工改过的一句", n: "重新翻译的第二句" }, "a correction outlives a retranslation elsewhere");
+  }
 
   // 8. Two devices writing at once: the second notices and merges instead of overwriting.
   await A.D.Store.mergeComparisonTranslations("1_PDF1", FP, "page:0:zh", [{ identity: "a", contract: "[]", text: "A 的新段" }], await A.page("1_PDF1", FP));
@@ -353,5 +368,38 @@ for (const [name, openPlace] of Object.entries(places)) {
   await first.D.AutoSync.stop();
   cloud.server.close();
   console.log(`  outline ${name} ok`);
+}
+// The edition the user chose, all editions and who wrote what travel with the paper; the later choice counts.
+for (const [name, openPlace] of Object.entries(places)) {
+  const { server: cloud, settings: place } = await openPlace();
+  const own = { "cache.separateModels": true }, old = ":profile:old", fresh = ":profile:new", other = ":profile:third";
+  const first = await device(place, own), second = await device(place, own);
+  const P1 = { key: "1_PDF1" }, P2 = { key: "5_OTHER" }, shown = (d, p) => d.D.Editions.resolve(p, FP, "zh");
+  const page = (d, key, index, suffix, by) => d.D.Store.saveComparisonData(key, FP, `page:${index}:zh${suffix}`, [{ identity: "s", contract: "[]", text: suffix, at: 5, by }]);
+  for (const index of [0, 1, 2]) await page(first, "1_PDF1", index, old, "alpha");
+  await page(first, "1_PDF1", 0, fresh, "beta");
+  await first.sync(); await second.sync();
+  assert.equal(await shown(second, P2), old, "nothing chosen: the fullest");
+  const age = (d, seconds) => d.db.queryAsync("UPDATE comparison_cache SET updated_at=updated_at-? WHERE slot=?", [seconds, "edition:zh"]);
+  await first.D.Store.saveComparisonData("1_PDF1", FP, "edition:zh", { current: fresh, at: 100, bases: { [fresh]: { to: old, at: 100 } } });
+  await age(first, 20);
+  assert.equal((await first.sync()).uploaded, 1);
+  const down = await second.sync();
+  assert.deepEqual([down.downloaded, down.pages], [1, 0], "a choice is not a page");
+  assert.equal(await shown(second, P2), fresh);
+  assert.deepEqual([...(await second.D.Editions.shown(P2, FP, "zh")).bases], [old]);
+  assert.equal((await second.page("5_OTHER", FP, "page:0:zh" + fresh))[0].by, "beta");
+  // Both choose before they sync.
+  await page(second, "5_OTHER", 0, other, "gamma");
+  await second.D.Editions.choose(P2, FP, "zh", other);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await first.D.Editions.choose(P1, FP, "zh", old);
+  for (let round = 0; round < 2; round++) for (const d of [first, second]) await d.sync();
+  assert.equal(await shown(first, P1), old);
+  assert.equal(await shown(second, P2), old, "the later choice");
+  assert.equal(await second.D.Editions.base(P2, FP, "zh", fresh), old);
+  assert.equal((await first.sync()).total + (await second.sync()).total, 0, "and they stop");
+  cloud.server.close();
+  console.log(`  editions ${name} ok`);
 }
 console.log("PASS cacheSync (OSS and WebDAV): upload, other device, other PDF, merge, review, retranslation, races, damage, retry, joining papers");
