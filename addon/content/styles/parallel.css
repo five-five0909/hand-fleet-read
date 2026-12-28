@@ -7,9 +7,30 @@
   opacity:0; pointer-events:none; z-index:-1;
 }
 #split-view.dr-native-active[data-reading-view="translated"] > .secondary-view { width:100%; }
-#split-view.dr-native-active:is([data-reading-view="original"],[data-reading-view="translated"]) > .split-view-resizer {
+#split-view.dr-native-active:is([data-reading-view="original"],[data-reading-view="translated"]) > .dr-split-divider {
   display:none;
 }
+/* The line between the two panes. It lies mostly on the empty edge of the translated page: the scrollbar of the original ends right before it. */
+.dr-split-divider { position:absolute; z-index:22; touch-action:none; outline:none; user-select:none; -moz-user-select:none;
+  --dr-split-line:var(--dr-border,#d0d7de); }
+.dr-split-divider::before { content:""; position:absolute; background:var(--dr-split-line); }
+.dr-split-divider[data-split="vertical"] { top:var(--dr-native-bar,32px); bottom:0; width:12px; cursor:ew-resize;
+  inset-inline-end:calc(100% * var(--dr-split-share,.5) - 8px); }
+.dr-split-divider[data-split="vertical"]::before { inset-block:0; inset-inline-start:3px; width:1px; }
+.dr-split-divider[data-split="horizontal"] { inset-inline:0; height:12px; cursor:ns-resize;
+  bottom:calc((100% - var(--dr-native-bar,32px)) * var(--dr-split-share,.5) - 8px); }
+.dr-split-divider[data-split="horizontal"]::before { inset-inline:0; top:3px; height:1px; }
+.dr-split-grip { position:absolute; box-sizing:border-box; border-radius:4px; background:var(--dr-surface,#fff); border:1px solid var(--dr-split-line); }
+.dr-split-grip::before { content:""; position:absolute; inset:0; margin:auto; border:0 solid var(--dr-muted,#526075); opacity:.75; }
+[data-split="vertical"] > .dr-split-grip { top:calc(50% - 18px); inset-inline-start:-1px; width:9px; height:36px; }
+[data-split="vertical"] > .dr-split-grip::before { width:1px; height:14px; border-inline-width:1px; }
+[data-split="horizontal"] > .dr-split-grip { inset-inline-start:calc(50% - 18px); top:-1px; width:36px; height:9px; }
+[data-split="horizontal"] > .dr-split-grip::before { height:1px; width:14px; border-block-width:1px; }
+.dr-split-divider:is(:hover,:focus-visible,.dragging) { --dr-split-line:var(--dr-accent,#2459a9); }
+.dr-split-divider[data-split="vertical"]:is(:hover,:focus-visible,.dragging)::before { width:3px; inset-inline-start:2px; }
+.dr-split-divider[data-split="horizontal"]:is(:hover,:focus-visible,.dragging)::before { height:3px; top:2px; }
+/* While dragging, the pages underneath must not take the pointer. */
+.dr-split-divider.dragging::after { content:""; position:fixed; inset:0; }
 .dr-native-tools { position: absolute; z-index: 8; inset: 0 0 auto; padding: 0; margin: 0;
   color: var(--dr-text); background: var(--dr-surface); font: 12px/1.4 var(--dr-font, sans-serif); }
 .deepread-parallel [hidden], .dr-native-more[hidden] { display:none !important; }

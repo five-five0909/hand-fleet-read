@@ -4,6 +4,12 @@
   const tr = (zh, en) => DeepRead.bilingual(zh, en);
   const stackWidth = 840;
   const MAX_CACHED_PAGES = 12;
+  // Zotero's zoom settings that follow the size of the pane, and what PDF.js leaves free around the page.
+  const FITS = new Set(["page-width", "page-height", "page-fit", "auto"]);
+  const FREE = { width: 40, height: 5 };
+  // The share of the translation, in percent.
+  const LEAST_SHARE = 20, LEAST_WIDTH = 240;
+  const SHARE_PREFS = { vertical: "reading.splitSize", horizontal: "reading.splitSizeStacked" };
   const appOf = (view) => raw(view._iframeWindow).PDFViewerApplication;
   const element = (doc, tag, cls) => DeepRead.util.h(doc, tag, { class: cls });
   const stateOf = (viewer) => ({
@@ -34,6 +40,19 @@
     // While zooming the two can briefly belong to different scales.
     return Math.abs(width - box.width) < 8 && Math.abs(height - box.height) < 8 ? { width, height } : box;
   }
+  /** The zoom at which a page of this size fits the pane, as PDF.js works it out. */
+  function fitted(viewer, value, page) {
+    const { clientWidth, clientHeight } = viewer.container;
+    const width = (clientWidth - FREE.width) / page.width, height = (clientHeight - FREE.height) / page.height;
+    if (value === "page-width") return width;
+    if (value === "page-height") return height;
+    return value === "page-fit" ? Math.min(width, height) : Math.min(1.25, page.width <= page.height ? width : Math.min(width, height));
+  }
+  /** The current page at a zoom of 1. */
+  function sizeOf(viewer) {
+    const { width, height, scale } = viewer.getPageView(viewer.currentPageNumber - 1)?.viewport || {};
+    return scale ? { width: width / scale, height: height / scale } : null;
+  }
   function align(viewer, anchor) {
     if (!anchor) return;
     const div = viewer.getPageView(anchor.index)?.div;
@@ -58,6 +77,11 @@
       this.wanted = new Set();
       this.driver = 0;
       this.mode = "parallel";
+      // The side whose zoom counts, and the zoom the other side got from it.
+      this.lead = 0;
+      this.leadFactor = 1;
+      this.given = 0;
+      this.shares = {};
       this._lastScrollAt = -Infinity;
       this._scrollBurstPages = 0;
       this._lastActiveAt = -Infinity;
@@ -78,6 +102,7 @@
       const primary = internal._primaryView;
       this.left = appOf(primary);
       this.originalSplit = internal._state.splitType;
+      this.originalSize = internal._state.splitSize;
       this.primaryState = stateOf(this.left.pdfViewer);
       const anchor = position(this.left.pdfViewer);
       const existing = internal._secondaryView;
@@ -90,6 +115,7 @@
       this.split = host.clientWidth < stackWidth ? "horizontal" : "vertical";
       if (this.split === "horizontal") internal.toggleHorizontalSplit(true);
       else internal.toggleVerticalSplit(true);
+      this.setShare(this.savedShare());
       const secondary = (this.secondary = internal._secondaryView);
       await Promise.race([secondary.initializedPromise, this.ended]);
       await DeepRead.util.pdfReady(secondary, { stopped: () => this.closed });
@@ -128,6 +154,7 @@
           this._syncingContainer = null;
           this.revealedPassage = null;
           this._jumped = false;
+          if (!this.drag) this.hold = null;
         };
         for (const type of ["wheel", "pointerdown", "keydown", "touchstart"]) {
           view.container.addEventListener(type, input, true);
@@ -214,10 +241,13 @@
         });
       }
       const leftViewer = this.left.pdfViewer;
-      this.right.pdfViewer.currentScale = leftViewer.currentScale;
+      this.right.pdfViewer.currentScale = this.given = leftViewer.currentScale;
+      this.addDivider();
       align(leftViewer, anchor);
       align(this.right.pdfViewer, anchor);
-      const toolbarInput = () => {
+      const toolbarInput = (e) => {
+        if (this.divider.contains(e.target)) return;
+        this.hold = null;
         this.driver = this.mode === "parallel" ? Number(internal._lastViewPrimary === false) : this.visibleSide();
         this.revealedPassage = null;
       };
@@ -277,7 +307,10 @@
       observer.observe(outer.body, { attributes: true, attributeFilter: ["class"] });
       observer.observe(outer.getElementById("secondary-view"), { childList: true });
       this.cleanup.push(() => observer.disconnect());
-      const resize = new outer.defaultView.ResizeObserver(() => this.setMode(this.mode));
+      const resize = new outer.defaultView.ResizeObserver(() => {
+        this.setMode(this.mode);
+        if (!this.drag) this.setShare(this.savedShare());
+      });
       resize.observe(host);
       this.cleanup.push(() => resize.disconnect());
       this.sync();
@@ -294,7 +327,7 @@
       if (mode === this.mode && split === this.split) return;
       const viewers = [this.left.pdfViewer, this.right.pdfViewer];
       const previous = viewers[this.visibleSide()];
-      this.layoutAnchor ||= { anchor: position(previous), scale: previous.currentScaleValue };
+      this.layoutAnchor ||= { anchor: position(previous), zoom: this.zoom() };
       this.mode = mode;
       if (mode === "original") this._clearPeek?.();
       this.reader.queueAuto();
@@ -309,8 +342,227 @@
         this.split = split;
         if (split === "horizontal") this.internal.toggleHorizontalSplit(true);
         else this.internal.toggleVerticalSplit(true);
+        this.setShare(this.savedShare());
       }
       this.schedule();
+    }
+
+    /** How much larger a page is drawn on this side than in two equal panes. */
+    factor(side) {
+      if (this.mode !== "parallel" || this.split !== "vertical") return 1;
+      return (side ? this.share : 100 - this.share) / 50;
+    }
+    /** The zoom to keep when the panes are laid out anew: a setting that fits the pane, or the zoom for two equal panes. */
+    zoom() {
+      const viewer = this.leader();
+      return FITS.has(viewer.currentScaleValue) ? viewer.currentScaleValue : viewer.currentScale / this.leadFactor;
+    }
+    leader() {
+      const viewers = [this.left.pdfViewer, this.right.pdfViewer], side = this.visibleSide(), viewer = viewers[side];
+      if (side !== this.lead && (FITS.has(viewer.currentScaleValue) || Math.abs(viewer.currentScale - this.given) > 0.001)) {
+        this.lead = side;
+        this.leadFactor = this.factor(side);
+      }
+      return viewers[this.lead];
+    }
+    /** Each page follows the width of its own pane: what fits keeps fitting, what is seen stays seen. */
+    syncZoom() {
+      const lead = this.leader(), other = [this.left.pdfViewer, this.right.pdfViewer][1 - this.lead];
+      const factor = this.factor(this.lead), value = lead.currentScaleValue, box = lead.container;
+      let ratio = this.factor(1 - this.lead) / factor;
+      if (FITS.has(value)) {
+        const room = box.clientWidth + "x" + box.clientHeight;
+        if (this._room && this._room !== room) lead.currentScaleValue = value;
+        this._room = room;
+        const page = sizeOf(lead);
+        // Two equal panes can differ by a pixel.
+        if (ratio !== 1 && page) ratio = fitted(other, value, page) / fitted(lead, value, page);
+      } else if (factor !== this.leadFactor) lead.currentScale *= factor / this.leadFactor;
+      this.leadFactor = factor;
+      const wanted = lead.currentScale * ratio;
+      if (wanted > 0 && Math.abs(other.currentScale - wanted) > 0.001) other.currentScale = wanted;
+      this.given = other.currentScale;
+    }
+
+    /** What the reader chose for this layout. A narrow window can allow less for a while. */
+    savedShare() {
+      return this.shares[this.split] ||= Number(DeepRead.prefs.get(SHARE_PREFS[this.split])) || 50;
+    }
+    /** The room both panes share, without our toolbar. */
+    room() {
+      const box = this.host.getBoundingClientRect(), top = parseFloat(this.outer.defaultView.getComputedStyle(this.host).paddingTop) || 0;
+      return { left: box.left, right: box.right, top: box.top + top, bottom: box.bottom, width: box.width, height: box.height - top };
+    }
+    setShare(share) {
+      const least = this.split === "vertical" ? Math.min(45, Math.max(LEAST_SHARE, LEAST_WIDTH / this.room().width * 100)) : LEAST_SHARE;
+      share = Math.round(Math.min(100 - least, Math.max(least, share)) * 10) / 10;
+      const size = share + "%";
+      this.host.style.setProperty("--dr-split-share", share / 100);
+      if (this.divider) {
+        this.divider.setAttribute("aria-orientation", this.split);
+        this.divider.setAttribute("aria-valuenow", Math.round(share));
+        this.divider.setAttribute("aria-valuemin", Math.round(least));
+        this.divider.setAttribute("aria-valuemax", Math.round(100 - least));
+        this.divider.dataset.split = this.split;
+      }
+      if (share === this.share && this.internal._state.splitSize === size) return;
+      this.share = share;
+      this.internal.setSplitViewSize(size);
+      if (this.ready && !this.preview) this.sync();
+    }
+    /** Move the line and keep the place that is being read at the top of both panes. */
+    moveDivider(share) {
+      if (this.closed || !this.ready || this.mode !== "parallel") return;
+      clearTimeout(this._holdTimer);
+      this.hold ||= position([this.left.pdfViewer, this.right.pdfViewer][this.visibleSide()]);
+      const stretched = !!this.preview;
+      this.endStretch();
+      this.setShare(share);
+      if (stretched) this.sync();
+      // PDF.js answers a new size once more after its own pause.
+      this._holdTimer = setTimeout(() => { this.hold = null; }, 600);
+    }
+    /** While the line is dragged the pages are only stretched. Drawing them anew at each step takes about 90 ms. */
+    stretch(share) {
+      if (this.closed || !this.ready || this.mode !== "parallel") return;
+      if (this.split !== "vertical") return this.moveDivider(share);
+      const viewers = [this.left.pdfViewer, this.right.pdfViewer];
+      if (!this.preview) {
+        const lead = this.leader(), value = FITS.has(lead.currentScaleValue) ? lead.currentScaleValue : null, page = value && sizeOf(lead);
+        clearTimeout(this._holdTimer);
+        this.hold ||= position(viewers[this.visibleSide()]);
+        this.preview = { lead, value, page, panes: viewers.map((viewer, side) => ({ viewer, side, node: viewer.viewer,
+          width: viewer.container.clientWidth, x: viewer.container.scrollLeft, y: viewer.container.scrollTop,
+          fit: page ? fitted(viewer, value, page) : this.factor(side) })) };
+        // Or PDF.js would fit the page to the pane at every step by itself.
+        if (value) lead.currentScaleValue = String(lead.currentScale);
+      }
+      this.setShare(share);
+      const { value, page, panes } = this.preview;
+      for (const { viewer, side, node, width, x, y, fit } of panes) {
+        const now = viewer.container.clientWidth, by = (page ? fitted(viewer, value, page) : this.factor(side)) / fit;
+        node.style.boxSizing = "border-box";
+        node.style.width = width + "px";
+        // The stretched page would show a second scrollbar.
+        viewer.container.style.overflowX = "hidden";
+        node.style.transformOrigin = x - node.offsetLeft + "px " + (y - node.offsetTop) + "px";
+        node.style.transform = `translateX(${(now - width * by) / 2}px) scale(${by})`;
+      }
+      // Draw the pages sharp as soon as the hand rests.
+      clearTimeout(this._restTimer);
+      this._restTimer = setTimeout(() => { if (this.preview) this.moveDivider(this.share); }, 160);
+    }
+    endStretch() {
+      clearTimeout(this._restTimer);
+      const preview = this.preview;
+      if (!preview) return;
+      this.preview = null;
+      for (const { node, viewer } of preview.panes) {
+        for (const name of ["box-sizing", "width", "transform", "transform-origin"]) node.style.removeProperty(name);
+        viewer.container.style.removeProperty("overflow-x");
+      }
+      if (preview.value) {
+        preview.lead.currentScaleValue = preview.value;
+        this._room = null;
+      }
+    }
+    keepShare() {
+      this.shares[this.split] = this.share;
+      DeepRead.prefs.set(SHARE_PREFS[this.split], Math.round(this.share));
+    }
+    addDivider() {
+      const { outer, host } = this, win = outer.defaultView;
+      const bar = this.divider = element(outer, "div", "dr-split-divider");
+      const native = outer.querySelector(".split-view-resizer");
+      if (native) {
+        native.style.display = "none";
+        this.cleanup.push(() => native.style.removeProperty("display"));
+      }
+      bar.append(element(outer, "span", "dr-split-grip"));
+      bar.setAttribute("role", "separator");
+      bar.tabIndex = 0;
+      // Zotero's reader moves between the places marked like this with Tab.
+      bar.dataset.tabstop = "1";
+      bar.title = tr("拖动调整两栏大小，双击恢复对半", "Drag to resize the panes, double-click for equal halves");
+      bar.setAttribute("aria-label", tr("调整原文与译文两栏的大小", "Resize the original and the translation"));
+      const at = (e) => {
+        const room = this.room();
+        if (this.split === "horizontal") return (room.bottom - e.clientY) / room.height * 100;
+        const rtl = win.getComputedStyle(host).direction === "rtl";
+        return (rtl ? e.clientX - room.left : room.right - e.clientX) / room.width * 100;
+      };
+      const stop = (keep) => {
+        const drag = this.drag;
+        if (!drag) return;
+        this.drag = null;
+        if (drag.frame) win.cancelAnimationFrame(drag.frame);
+        if (drag.moved) this.moveDivider(keep ? drag.share : drag.from);
+        if (drag.moved && keep) this.keepShare();
+        bar.classList.remove("dragging");
+        try { bar.releasePointerCapture(drag.id); } catch {}
+      };
+      const on = (type, fn) => bar.addEventListener(type, fn);
+      on("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        // Keep the focus where it is: the arrow keys go on scrolling the page.
+        e.preventDefault();
+        this.drag = { id: e.pointerId, from: this.share, offset: this.share - at(e), share: this.share };
+        try { bar.setPointerCapture(e.pointerId); } catch {}
+        bar.classList.add("dragging");
+      });
+      on("pointermove", (e) => {
+        const drag = this.drag;
+        if (!drag || e.pointerId !== drag.id) return;
+        const share = at(e) + drag.offset;
+        if (!drag.moved && Math.abs(share - drag.from) < 0.05) return;
+        drag.moved = true;
+        drag.share = share;
+        drag.frame ||= win.requestAnimationFrame(() => {
+          drag.frame = 0;
+          if (this.drag === drag) this.stretch(drag.share);
+        });
+      });
+      let clicked = -Infinity;
+      on("pointerup", () => {
+        const click = this.drag && !this.drag.moved;
+        stop(true);
+        // Zotero 7 sends no "dblclick" after a captured pointer.
+        const now = win.performance.now(), twice = click && now - clicked < 500;
+        clicked = click && !twice ? now : -Infinity;
+        if (!twice) return;
+        this.moveDivider(50);
+        this.keepShare();
+      });
+      on("pointercancel", () => stop(true));
+      on("lostpointercapture", () => stop(true));
+      on("keydown", (e) => {
+        const step = e.shiftKey ? 10 : 2, rtl = win.getComputedStyle(host).direction === "rtl" ? -1 : 1;
+        const by = this.split === "vertical" ? { ArrowLeft: step * rtl, ArrowRight: -step * rtl } : { ArrowUp: step, ArrowDown: -step };
+        const share = { Home: 100, End: 0, Enter: 50 }[e.key] ?? (by[e.key] ? this.share + by[e.key] : null);
+        if (share === null || e.ctrlKey || e.metaKey || e.altKey) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.moveDivider(share);
+        this.keepShare();
+      });
+      const escape = (e) => {
+        if (e.key !== "Escape" || !this.drag) return;
+        e.preventDefault();
+        e.stopPropagation();
+        stop(false);
+      };
+      const wins = [win, this.left, this.right].map((app) => app === win ? win : app.pdfViewer.container.ownerDocument.defaultView);
+      for (const w of wins) w.addEventListener("keydown", escape, true);
+      this.cleanup.push(() => {
+        this.drag = null;
+        this.endStretch();
+        clearTimeout(this._holdTimer);
+        bar.remove();
+        host.style.removeProperty("--dr-split-share");
+        for (const w of wins) try { w.removeEventListener("keydown", escape, true); } catch {}
+      });
+      host.append(bar);
+      this.setShare(this.share);
     }
 
     schedule() {
@@ -321,23 +573,26 @@
       });
     }
     sync() {
-      if (this.closed || !this.ready) return;
+      if (this.closed || !this.ready || this.preview) return;
       const viewers = [this.left.pdfViewer, this.right.pdfViewer],
         side = this.visibleSide(),
         source = viewers[side],
         target = viewers[1 - side];
       if (this.layoutAnchor) {
-        const { anchor, scale } = this.layoutAnchor;
+        const { anchor, zoom } = this.layoutAnchor;
         this.layoutAnchor = null;
-        if (scale) source.currentScaleValue = scale;
+        this.lead = side;
+        this.leadFactor = this.factor(side);
+        if (typeof zoom === "string") source.currentScaleValue = zoom;
+        else if (zoom) source.currentScale = zoom * this.leadFactor;
         if (anchor) {
           if (source._setCurrentPageNumber) source._setCurrentPageNumber(anchor.index + 1, false);
           align(source, anchor);
         }
       }
       if (source.pagesRotation !== target.pagesRotation) target.pagesRotation = source.pagesRotation;
-      if (Math.abs(source.currentScale - target.currentScale) > 0.001)
-        target.currentScale = source.currentScale;
+      this.syncZoom();
+      if (this.hold) align(source, this.hold);
       const reveal = this.revealedPassage;
       const anchor = reveal?.side === side ? reveal.anchor : position(source);
       const targetPage = reveal?.side === side ? reveal.anchor.index + 1 : source.currentPageNumber;
@@ -355,6 +610,9 @@
         (i) => i >= 0 && i < this.reader.count
       );
       this.wanted = new Set(ordered);
+      // Translated while the reader was far away, and not painted yet.
+      for (const [i, state] of this.reader.paintings || [])
+        if (state.left && ordered.some((other) => Math.abs(other - i) <= 1)) void this.reader.showPassages(state.left).catch((error) => DeepRead.log("New translations not shown", String(error)));
       // Refresh LRU recency for currently visible pages
       for (const i of ordered) {
         const hit = this.pages.get(i);
@@ -448,7 +706,7 @@
     }
     navigate(index) {
       if (!this.ready || index < 0 || index >= this.reader.count) return;
-      this.revealedPassage = null;
+      this.revealedPassage = this.hold = null;
       this.driver = this.visibleSide();
       const apps = [this.left, this.right];
       const viewer = apps[this.driver].pdfViewer;
@@ -787,6 +1045,8 @@
       }
       const left = this.left?.pdfViewer,
         anchor = position([left, this.right?.pdfViewer][this.visibleSide()] || left);
+      const factor = this.lead ? this.factor(0) : this.leadFactor;
+      if (this.originalSize) this.internal.setSplitViewSize(this.originalSize);
       delete this.host?.dataset.readingView;
       for (const pane of this.host?.querySelectorAll(":scope > .primary-view, :scope > .secondary-view") || [])
         pane.inert = false;
@@ -811,6 +1071,7 @@
         left.spreadMode = this.primaryState.spreadMode;
         if (["page-width", "page-fit", "auto"].includes(this.primaryState.scale))
           left.currentScaleValue = this.primaryState.scale;
+        else if (factor !== 1 && !FITS.has(left.currentScaleValue)) left.currentScale /= factor;
         align(left, anchor);
       }
     }

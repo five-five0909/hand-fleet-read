@@ -2144,7 +2144,7 @@
    * does not help, the best answer is used and marked `review`. Without any usable answer the passage counts as
    * incomplete, unless `settle(passages)` agrees to keep the original there, also marked.
    */
-  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, onStage, preview=false, limits, free=false, settle }) {
+  async function translate(units, { language, signal, request, context, concurrency = 1, onProgress, onStage, preview=false, limits, free=false, settle, live }) {
     setContext(units,context);
     const localVerbatim = [], labels = [];
     const copies = new Map(), pending = [];
@@ -2205,10 +2205,31 @@
         ...(repair ? {repair_issue: repairIssues.get(u)} : {}),
         ...(u.tokens?.length ? { protected:u.tokens.map(t => ({id:t.id,source:t.source,meaning:t.display})) } : {})
       }));
-      const replies = await DeepRead.TranslationLayout.requestUnits(rows, { request, targetLang: language, signal, repair });
+      const missing = [], changed = [], early = new Map(), shown = [];
+      const take = (u, text) => {
+        for (const copy of matches.get(u)) {
+          accepted.set(copy, text);
+          if (onProgress) { copy.translation = text; changed.push(copy); }
+        }
+      };
+      // While someone looks at the page, a passage is shown as soon as it is complete, not with the whole
+      // batch. Only one without any fault: everything else is judged below, when the reply has ended.
+      const onUnit = live?.() && onProgress && !repair ? (id, reply) => {
+        const u = group[rows.findIndex((row) => row.id === id)];
+        if (!u || early.has(u)) return;
+        const text = DeepRead.ParallelInline.heal(u, reply);
+        if (translationIssue(u, text ?? "") || DeepRead.ParallelInline.lostEmphasis(u, text) || (!preview && assess(u, text)?.review)) return;
+        early.set(u, text);
+        take(u, text);
+        const saving = Promise.resolve(onProgress(changed.splice(0)));
+        saving.catch(() => {});
+        shown.push(saving);
+      } : undefined;
+      const replies = await DeepRead.TranslationLayout.requestUnits(rows, { request, targetLang: language, signal, repair, onUnit });
+      await Promise.all(shown);
       const byId = new Map(replies.map(row => [row.id, row.translation]));
-      const missing = [], changed = [];
       for (const [i,u] of group.entries()) {
+        if (early.has(u)) continue;
         const text = DeepRead.ParallelInline.heal(u, byId.get(rows[i].id));
         let issue = translationIssue(u, text ?? "");
         // Complete, but without the source's bold or italics. Ask once more
@@ -2229,10 +2250,7 @@
           if (free && !odd?.review && issue !== "emphasis") weigh(u, assess(u, text));
           continue;
         }
-        for (const copy of matches.get(u)) {
-          accepted.set(copy, text);
-          if (onProgress) { copy.translation = text; changed.push(copy); }
-        }
+        take(u, text);
       }
       if (changed.length) await onProgress(changed);
       return missing;
@@ -2625,27 +2643,6 @@
     const rR = rename(seam.rightSplit.fragment, rightTokens, "R");
     const joinedAliased = joinBrokenFragments(rL.text, rR.text);
     const langName = DeepRead.PARSE_LANGUAGES?.[language]?.instruction || (language === "zh" ? "Simplified Chinese" : language);
-    const response = await request({
-      system: `Translate ONE sentence broken across a page/column boundary into natural, fluent ${langName}. Do NOT repeat or omit words. Then split that exact translation into "left" and "right" at a natural punctuation/clause boundary matching the source halves. Copy every ⟦L...⟧ token into "left" exactly once and every ⟦R...⟧ token into "right" exactly once. Return JSON only: {"joint":"complete translation","left":"first half","right":"second half"}.`,
-      messages: [{ role: "user", content: JSON.stringify({ left_source: rL.text, right_source: rR.text, combined_sentence: joinedAliased }) }],
-      responseFormat: { type: "json_object" },
-      temperature: 0.1,
-      reasoningEffort: "low",
-      signal
-    });
-    if (signal?.aborted) { const e = new Error("Aborted"); e.name = "AbortError"; throw e; }
-    const split = parseBridgeSplitJSON(response);
-    const restore = (text, reverse) => text.replace(/⟦[LR]\d+⟧/gu, (m) => reverse.get(m) || m);
-    const validSplit = split && split.left && split.right &&
-      compactText(split.left + split.right) === compactText(split.joint) &&
-      [...rL.reverse.keys()].every((tok) => split.left.includes(tok) && !split.right.includes(tok)) &&
-      [...rR.reverse.keys()].every((tok) => split.right.includes(tok) && !split.left.includes(tok));
-    if (!validSplit) {
-      if (plan.fallbackOwner) return applyAbsorbBridge(seam, plan.fallbackOwner, { language, request, signal });
-      return { applied: false };
-    }
-    const leftFragTrans = restore(split.left, rL.reverse);
-    const rightFragTrans = restore(split.right, rR.reverse);
     let leftRestTrans = "", rightRestTrans = "";
     const restRows = [];
     if (seam.leftSplit.rest) {
@@ -2668,8 +2665,32 @@
         } : {})
       });
     }
+    // What stands around the sentence does not depend on it: both are asked for together.
+    const others = restRows.length ? DeepRead.TranslationLayout.requestUnits(restRows, { request, targetLang: language, signal }) : null;
+    others?.catch(() => {});
+    const response = await request({
+      system: `Translate ONE sentence broken across a page/column boundary into natural, fluent ${langName}. Do NOT repeat or omit words. Then split that exact translation into "left" and "right" at a natural punctuation/clause boundary matching the source halves. Copy every ⟦L...⟧ token into "left" exactly once and every ⟦R...⟧ token into "right" exactly once. Return JSON only: {"joint":"complete translation","left":"first half","right":"second half"}.`,
+      messages: [{ role: "user", content: JSON.stringify({ left_source: rL.text, right_source: rR.text, combined_sentence: joinedAliased }) }],
+      responseFormat: { type: "json_object" },
+      temperature: 0.1,
+      reasoningEffort: "low",
+      signal
+    });
+    if (signal?.aborted) { const e = new Error("Aborted"); e.name = "AbortError"; throw e; }
+    const split = parseBridgeSplitJSON(response);
+    const restore = (text, reverse) => text.replace(/⟦[LR]\d+⟧/gu, (m) => reverse.get(m) || m);
+    const validSplit = split && split.left && split.right &&
+      compactText(split.left + split.right) === compactText(split.joint) &&
+      [...rL.reverse.keys()].every((tok) => split.left.includes(tok) && !split.right.includes(tok)) &&
+      [...rR.reverse.keys()].every((tok) => split.right.includes(tok) && !split.left.includes(tok));
+    if (!validSplit) {
+      if (plan.fallbackOwner) return applyAbsorbBridge(seam, plan.fallbackOwner, { language, request, signal });
+      return { applied: false };
+    }
+    const leftFragTrans = restore(split.left, rL.reverse);
+    const rightFragTrans = restore(split.right, rR.reverse);
     if (restRows.length) {
-      const replies = await DeepRead.TranslationLayout.requestUnits(restRows, { request, targetLang: language, signal });
+      const replies = await others;
       const byId = new Map(replies.map((r) => [r.id, r.translation]));
       if (seam.leftSplit.rest) {
         leftRestTrans = byId.get("leftRest:u0") || "";

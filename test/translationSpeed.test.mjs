@@ -117,5 +117,71 @@ if (!process.env.BENCH) {
     : { data: ++polls > 5 ? { state: "failed", errorMsg: "stop" } : { state: "running" } } });
   await assert.rejects(D.PaddleOCR.parse({ cfg: { paddleToken: "fake-token", paddleModel: "m" }, bytes: new Uint8Array(1), status() {} }), /stop/);
   assert.deepEqual(waits, [1500, 2000, 3000, 5000, 5000]);
+
+  // Streamed replies: a passage is handed over as soon as it is complete, and the result is the same as in one piece.
+  scope.TextDecoder = TextDecoder;
+  const sent = [], enc = new TextEncoder();
+  const sse = (events) => ({ ok: true, headers: new Headers({ "content-type": "text/event-stream" }), body: new ReadableStream({
+    start(c) { for (const e of events) c.enqueue(enc.encode(`data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`)); c.close(); } }) });
+  const plainReply = (content) => ({ ok: true, headers: new Headers({ "content-type": "application/json" }), json: async () => ({ choices: [{ message: { content } }] }) });
+  const cut = (text, size) => text.match(new RegExp(`[^]{1,${size}}`, "gu"));
+  const answers = { translations: [{ id: "0:u0", translation: "第一段 \\(a_{1}\\)，含 {括号} 和 \"引号\"。" }, { id: "1:u0", translation: "第二段。" }] };
+  const items = ["0:u0", "1:u0"].map((id) => ({ id, source_text: "Text", kind: "paragraph" }));
+  const ask = async (model, reply, jobRequest) => {
+    sent.length = 0;
+    const shown = [];
+    scope.fetch = async (_url, init) => { const body = JSON.parse(init.body); sent.push(body); return reply(body, sent.length); };
+    const request = jobRequest || ((o) => D.LLM.complete({ ...o, config: { ...config, model } }));
+    const rows = await D.TranslationLayout.requestUnits(items, { request, targetLang: "zh", onUnit: (id, text) => shown.push([id, text]) });
+    return JSON.parse(JSON.stringify({ rows, shown }));
+  };
+  const whole = JSON.stringify(answers), expected = (await ask("plain", () => plainReply(whole))).rows;
+  assert.equal(expected.length, 2);
+  const inOrder = expected.map((r) => [r.id, r.translation]);
+  for (const size of [1, 7, 4000]) {
+    const text = await ask("stream-text", () => sse([...cut("<think>plan {}</think>" + whole, size).map((content) => ({ choices: [{ delta: { content } }] })), "[DONE]"]));
+    assert.deepEqual(text, { rows: expected, shown: inOrder }, "text in pieces of " + size);
+    const tool = await ask("stream-tool", () => sse(cut(whole, size).map((part, i) => ({ choices: [{ delta: { tool_calls: [{ index: 0, ...(i ? {} : { id: "x" }), function: { ...(i ? {} : { name: "submit_pdf_translation" }), arguments: part } }] } }] }))));
+    assert.deepEqual(tool, { rows: expected, shown: inOrder }, "tool call in pieces of " + size);
+  }
+  // Cut off in the middle: what was complete is kept.
+  assert.deepEqual((await ask("stream-cut", () => sse([{ choices: [{ delta: { content: whole.slice(0, -12) } }] }]))).shown, inOrder.slice(0, 1));
+  // Services that cannot stream, or only seem to: whole replies, and no second attempt later.
+  const failing = {
+    refused: (body) => body.stream ? { ok: false, status: 400, text: async () => "stream is not supported", headers: new Headers() } : plainReply(whole),
+    empty: (body) => body.stream ? sse(["[DONE]"]) : plainReply(whole)
+  };
+  for (const [model, reply] of Object.entries(failing)) {
+    assert.deepEqual((await ask(model, reply)).rows, expected, model);
+    assert.deepEqual(sent.map((b) => !!b.stream), [true, false], model);
+    await ask(model, reply);
+    assert.deepEqual(sent.map((b) => !!b.stream), [false], model + ": remembered");
+  }
+  // An error inside the stream is asked again in one piece, a new try starts from the beginning.
+  assert.deepEqual((await ask("broken", (body) => body.stream ? sse([{ choices: [{ delta: { content: whole.slice(0, 30) } }] }, { error: { message: "overloaded", code: 503 } }]) : plainReply(whole))).rows, expected);
+  assert.deepEqual(sent.map((b) => !!b.stream), [true, false]);
+  // Garbled only when streamed: the job goes on with whole replies.
+  const job = (o) => D.LLM.complete({ ...o, config: { ...config, model: "garbled" } });
+  assert.deepEqual((await ask("", () => sse([{ choices: [{ delta: { content: "{\"translat" } }] }]), job)).rows, []);
+  assert.deepEqual((await ask("", () => plainReply(whole), job)).rows, expected);
+  assert.equal(sent[0].stream, false);
+
+  // Terms are chosen in parts: every candidate once, related ones together, one bad answer asked again.
+  vm.runInContext(fs.readFileSync(root + "services/parallelTerms.js", "utf8"), scope);
+  const heads = ["attention head", "decoder layer", "learning rate", "beam search"];
+  const list = Array.from({ length: 60 }, (_, i) => ({ source: `${"abcdefghijklmno"[i >> 2]}x ${heads[i % 4]}`, excerpt: "e" }));
+  const parts = D.ParallelTerms.groups(list, 4);
+  assert.deepEqual(Array.from(parts, (p) => p.length), [15, 15, 15, 15]);
+  assert.equal(new Set(parts.flat()).size, 60);
+  for (const head of heads) assert.equal(parts.filter((p) => p.some((t) => t.source.endsWith(head))).length, 1, head);
+  let asked = 0, together = 0, most = 0;
+  const terms = await D.ParallelTerms.extract(list, "zh", async (o) => {
+    const rows = JSON.parse(o.messages[0].content), bad = ++asked === 2;
+    most = Math.max(most, ++together);
+    await new Promise((done) => setTimeout(done, 5));
+    together--;
+    return { content: bad ? "sorry" : JSON.stringify({ terms: rows.map((r) => ({ id: r.id, translation: "术语" })) }) };
+  }, new AbortController().signal, 64);
+  assert.deepEqual([asked, most, terms.length], [5, 4, 60]);
   console.log("translationSpeed: ok");
 }

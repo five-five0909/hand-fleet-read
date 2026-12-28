@@ -93,6 +93,14 @@
     jobs.set(signal, request);
     return request;
   }
+  /**
+   * How many pages are translated side by side. A few more than there are requests at a time: a page also
+   * reads, checks and saves, and its place is used by the next one meanwhile. The request limit itself is
+   * kept by the transport.
+   */
+  const pagesAtOnce = (limit, pages) => (limit <= 1 ? 1 : Math.min(24, pages, limit + Math.ceil(limit / 4)));
+  /** Into how many requests a page is spread. The last pages share the limit among fewer, so nothing long is left at the end. */
+  const requestsPerPage = (limit, pages) => (limit <= 1 ? 1 : Math.max(2, Math.ceil(limit / Math.max(1, pages))));
   const jobs = new WeakMap(); // abort signal of a job → its request function
 
   /** Collects failed pages. One bad page does not end the run; a cause that hits every page does. */
@@ -1656,13 +1664,36 @@
       return true;
     }
 
-    async checkpoint(page, changed, signal, by = jobs.get(signal)?.config.model) {
-      if (signal.aborted) return;
+    /** Saves and shows new translations. What comes in while the page is being saved goes along with the next time. */
+    checkpoint(page, changed, signal, by = jobs.get(signal)?.config.model) {
+      if (signal.aborted) return Promise.resolve();
       if (by) for (const unit of changed) if (!unit.manual && unit.review !== "older") unit.by = by;
+      const saves = (page.saves ??= { last: null, next: null });
+      if (saves.next?.signal === signal) {
+        for (const unit of changed) saves.next.units.add(unit);
+        return saves.next.done;
+      }
+      const job = { signal, units: new Set(changed) }, before = saves.last;
+      const run = () => {
+        if (saves.next === job) saves.next = null;
+        return this.savePassages(page, [...job.units], signal);
+      };
+      job.done = before ? before.then(run, run) : run();
+      if (before) saves.next = job;
+      saves.last = job.done;
+      const clear = () => { if (saves.last === job.done) saves.last = null; };
+      job.done.then(clear, clear);
+      return job.done;
+    }
+
+    async savePassages(page, changed, signal) {
+      // Also when the job was stopped meanwhile: these passages were complete before that.
       const saved = await DeepRead.Store.mergeComparisonTranslations(this.session.key, page.fingerprint,
         this.slotOf(page), PLAN.records(changed), page.saved);
-      if (signal.aborted) return;
-      if (!saved) throw new Error(tr("另一阅读窗口已重新翻译本页。", "Translation of this page restarted in another reader."));
+      if (!saved) {
+        if (signal.aborted) return;
+        throw new Error(tr("另一阅读窗口已重新翻译本页。", "Translation of this page restarted in another reader."));
+      }
       page.saved = saved;
       const reviewed = (saved.translations ?? saved).filter(row => row.manual);
       if (reviewed.length) for (const unit of changed) {
@@ -1671,13 +1702,58 @@
         if (before) PLAN.hydrate([unit],[before]);
       }
       this.session.hasComparisonCache = !!page.fingerprint;
-      if (this.page === page && this.root) {
-        if (this.surface && page.units.some((u) => u.translation)) {
-          await this.ensureSurfaceRaster(this.surface);
-          if (signal.aborted || !this.root || this.page !== page) return;
-        }
-        this.paint();
-      } else this.native?.refresh(page);
+      await this.showPassages(page);
+    }
+
+    /** Whether this page is on the screen. During a run the reader can be anywhere, while `page` stays where the run began. */
+    onScreen(index) {
+      if (!this.root) return false;
+      return this.native?.wanted ? this.native.mode !== "original" && this.native.wanted.has(index) : this.page?.index === index;
+    }
+
+    /**
+     * Paints new translations. A page is painted as a whole, and nothing else can happen meanwhile: a page on
+     * the screen gets its first text at once and then a few times a second, the ones next to it now and then.
+     * Further away a page is painted when the reader comes near (native.sync), or when it is finished.
+     * `rest`: it is, so whatever is still to be painted, now.
+     */
+    async showPassages(page, rest = false) {
+      if (page.unseen || !this.root) return;
+      const { index } = page, states = (this.paintings ??= new Map());
+      // By number: a run, the view and a neighbour's sentence each hold the page in an object of their own.
+      if (!states.has(index)) states.set(index, { at: -Infinity, took: 0, timer: null, left: null });
+      const state = states.get(index), own = () => this.page === page && !!this.root;
+      if (rest ? !state.timer && !state.left : state.timer) return;
+      clearTimeout(state.timer);
+      state.timer = state.left = null;
+      const surface = this.native?.pages?.get(index);
+      if (!own() && !surface) return;
+      const seen = this.onScreen(index);
+      if (!seen && this.native?.wanted && ![...this.native.wanted].some((other) => Math.abs(other - index) <= 1) &&
+          // A page object of its own is handed over at the end anyway (native.accept).
+          !(rest && (own() || surface?.page === page))) {
+        state.left = page;
+        return;
+      }
+      const wait = rest ? 0 : state.at + (seen ? Math.max(250, state.took * 4) : 1500) - Date.now();
+      if (wait > 0) {
+        state.timer = setTimeout(() => {
+          state.timer = null;
+          state.at = -Infinity;
+          this.showPassages(page).catch((error) => DeepRead.log("New translations not shown", String(error)));
+        }, wait);
+        return;
+      }
+      state.at = Date.now();
+      if (own() && this.surface && page.units.some((u) => u.translation)) {
+        await this.ensureSurfaceRaster(this.surface);
+        if (!this.root) return;
+      }
+      const began = Date.now();
+      if (own()) this.paint();
+      else this.native?.refresh(page);
+      state.at = Date.now();
+      state.took = state.at - began;
     }
 
     async reviseTranslation(page, unit, value, undo = false) {
@@ -1860,7 +1936,7 @@
             ? terms.preview(page.units.filter((u) => u.translation || isDue(page, u)), candidates).filter(unit => !terms.constrain(unit,fixed))
             : [];
         const [extracted, preview] = await Promise.allSettled([
-          terms.extract(candidates, page.language, request, signal),
+          terms.extract(candidates, page.language, request, signal, (request.config || DeepRead.prefs.llmConfig()).concurrency - (early.length ? 1 : 0)),
           PLAN.translate(early, {
             request,
             limits: request.limits || batchLimits(),
@@ -1923,24 +1999,33 @@
       await this.preparePanelColors(page,signal);
       if (signal.aborted) return;
       const hadLabels = page.rasterLabels;
-      const artwork = this.translationScope.figures && DeepRead.FigureOCR.recognize(this, page, signal).catch((error) => {
-        if (!signal.aborted) {
-          page.figureError = true;
-          DeepRead.log("Figure text unavailable; retaining original artwork", String(error));
-        }
-      });
+      const artwork = this.translationScope.figures && DeepRead.FigureOCR.recognize(this, page, signal)
+        .then(() => page.rasterLabels !== hadLabels && page.rasterLabels?.length ? this.translateLabels(page, signal, concurrency, glossary, selection, request) : null)
+        .catch((error) => {
+          if (!signal.aborted) {
+            page.figureError = true;
+            DeepRead.log("Figure text unavailable; retaining original artwork", String(error));
+          }
+        });
       // Artwork is drawn in the PDF's own window and would be waited for forever once that is closed.
       const [text] = await Promise.allSettled([
         this.translatePageText(page, signal, concurrency, glossary, selection, request, partials),
         artwork && Promise.race([artwork, this.session._gone])
       ]);
       if (signal.aborted) return;
+      await this.showPassages(page, true);
+      if (signal.aborted) return;
       if (text.status === "rejected" && !text.reason?.incomplete) throw text.reason;
       if (page.rasterLabels !== hadLabels && (page.rasterLabels?.length || hadLabels?.length)) {
         this.prepareUnits(page);
         if (page.rasterReady) await page.restoreLabels?.(signal);
         if (signal.aborted) return;
-        await this.translatePageText(page, signal, concurrency, glossary, selection, request, partials);
+        try { await this.translatePageText(page, signal, concurrency, glossary, selection, request, partials); }
+        finally {
+          // Laid out anew, also when the words in the figures were all translated already.
+          await this.showPassages(page);
+          await this.showPassages(page, true);
+        }
       } else if (text.status === "rejected") throw text.reason;
     }
 
@@ -2066,6 +2151,26 @@
       }
     }
 
+    /**
+     * The words read in a figure are translated while the text of the page is still under way. They are only
+     * saved here: afterwards the page is laid out with them, and whatever is missing is asked for again.
+     */
+    async translateLabels(page, signal, concurrency, glossary, selection, request) {
+      glossary ??= await this.paperTerms(page, signal, false, request);
+      if (signal.aborted) return;
+      const id = (unit) => PLAN.records([{ ...unit, translation: unit.translation || "-" }])[0]?.identity;
+      const known = new Set(page.units.map(id)), twin = { ...page, units: [], saves: undefined, unseen: true };
+      this.prepareUnits(twin);
+      twin.units = twin.units.filter((unit) => unit.role === "figure_label" && isDue(twin, unit) && !known.has(id(unit)));
+      if (!twin.units.length) return;
+      await this.translatePassages(twin, twin.units, { signal, concurrency, glossary, selection, request, context: twin.context, totals: { translated: 0, kept: 0 }, quiet: true })
+        .catch((error) => { if (!signal.aborted) DeepRead.log("Figure text is asked for again with the page", String(error)); });
+      // Saved beside the text of the page, which may have been saved before or after.
+      const rows = rowsOf(twin.saved), have = new Set(rowsOf(page.saved).map((row) => row.identity));
+      const added = rows.filter((row) => !have.has(row.identity));
+      if (added.length && !signal.aborted) page.saved = Array.isArray(page.saved) || !page.saved ? [...rowsOf(page.saved), ...added] : { ...page.saved, translations: [...rowsOf(page.saved), ...added] };
+    }
+
     async translatePageText(page, signal, concurrency, glossary, selection, request, partials = null) {
       if (!page.units.some((u) => isDue(page, u)) && !glossary?.length) return;
       const totalUnits = page.units.length;
@@ -2138,13 +2243,21 @@
       const held = new Set(found.flatMap((f) => f.own));
       const pass = (units, quiet) => this.translatePassages(page, units, { signal, concurrency, glossary, selection, request, context, totals, quiet });
       const body = page.units.filter((u) => !held.has(u) && (u.translation || isDue(page, u)));
-      const seams = async () => {
-        await this.stitchPageSeams(page, found, signal, request, (other, unit) =>
+      const waiting = body.some((u) => !u.translation);
+      const join = async (seams) => {
+        await this.stitchPageSeams(page, seams, signal, request, (other, unit) =>
           this.translatePassages(other, [unit], { signal, concurrency: 1, glossary, selection, request, context: other.context, totals, quiet: true }));
         // Whatever could not be joined is translated on its own.
-        if (!signal.aborted) await pass([...held], body.some((u) => !u.translation));
+        if (!signal.aborted) await pass([...new Set(seams.flatMap((f) => f.own))], waiting);
       };
-      const settled = await Promise.allSettled(held.size ? [seams(), pass(body)] : [pass(body)]);
+      // Sentences that share a passage are joined one after the other, the rest side by side.
+      const chains = [];
+      for (const seam of found) {
+        const linked = chains.filter((chain) => chain.some((f) => [f.left, f.right].some((u) => u === seam.left || u === seam.right)));
+        for (const chain of linked) chains.splice(chains.indexOf(chain), 1);
+        chains.push([...linked.flat(), seam]);
+      }
+      const settled = await Promise.allSettled([...chains.map(join), pass(body)]);
       const errors = settled.filter((r) => r.status === "rejected").map((r) => r.reason);
       if (errors.length) throw errors.find((e) => !e?.incomplete) || errors[0];
       if (signal.aborted || (!totals.translated && !totals.kept)) return;
@@ -2196,6 +2309,8 @@
         context,
         concurrency,
         request,
+        // Someone is looking at this page: its passages appear one by one.
+        live: () => this.onScreen(page.index),
         free: true,
         settle: (refused) => {
           // Labels such as (a) stay as they are without the model.
@@ -2640,12 +2755,12 @@
           ? [current.index, ...selected.filter((i) => i !== current.index)]
           : selected;
         const selection = restricted ? new Map(selected.map((i) => [i, partials?.get(i)])) : null;
-        const workers = Math.min(12, limit, order.length);
-        const pageConcurrency = workers === 1 ? limit : Math.max(2, Math.ceil(limit / workers));
+        const workers = pagesAtOnce(limit, order.length);
         let next = 0;
         const run = async () => {
           while (next < order.length && !signal.aborted && !failures.stop) {
             const index = order[next++];
+            const pageConcurrency = requestsPerPage(limit, Math.min(workers, order.length - next + 1));
             let shownPage = null;
             try {
               // A page that fails or stays incomplete is retried automatically (3 tries in total). The first
@@ -3457,14 +3572,14 @@
         const glossary = await this.paperTerms(refPage, signal, true, request, fresh);
         if (signal.aborted) return { status: "aborted", visited: 0, total: count, failedPages: [], skipped: false };
         const { figures, tables } = this.translationScope;
-        const workers = Math.min(4, limit, count);
-        const pageConcurrency = workers === 1 ? limit : Math.max(2, Math.ceil(limit / workers));
+        const workers = pagesAtOnce(limit, count);
         let next = 0;
         const run = async () => {
           while (next < count && !signal.aborted && !failures.stop) {
             await gate?.wait(signal);
             if (signal.aborted || next >= count) return;
             const index = next++;
+            const pageConcurrency = requestsPerPage(limit, Math.min(workers, count - next + 1));
             try {
               // A page that fails or stays incomplete is retried automatically (3 tries in total). The first
               // try resets the page when retranslating; later tries continue from what was already saved.

@@ -53,6 +53,8 @@ pref("extensions.zotero.deepread.reading.prefetchNext", false);
 pref("extensions.zotero.deepread.reading.defaultView", "parallel");
 pref("extensions.zotero.deepread.reading.googleTypography", false);
 pref("extensions.zotero.deepread.reading.textScale", 100);
+pref("extensions.zotero.deepread.reading.splitSize", 50);
+pref("extensions.zotero.deepread.reading.splitSizeStacked", 50);
 pref("extensions.zotero.deepread.outline.titles", "translated");
 pref("extensions.zotero.deepread.translation.promptPreset", "standard");
 pref("extensions.zotero.deepread.translation.prompt.academic", "");

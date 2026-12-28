@@ -220,7 +220,32 @@
     return items.flatMap(({ id }) => received.get(id) ? [{ id, translation: received.get(id) }] : []);
   }
 
-  async function requestUnits(items, { request, targetLang, signal, repair, context }) {
+  /** Finds the rows that are complete in a reply that is still being written: call it with all of the text so far. */
+  function rowScanner(onRow) {
+    let at = 0, start = -1, quoted = false, seen = "";
+    return (text) => {
+      if (!text.startsWith(seen)) { at = 0; start = -1; quoted = false; } // a new try
+      seen = text;
+      for (; at < text.length; at++) {
+        const c = text[at];
+        if (quoted) {
+          if (c === "\\") {
+            if (at + 1 >= text.length) return;
+            at++;
+          } else if (c === '"') quoted = false;
+        } else if (c === '"') quoted = true;
+        else if (c === "{") start = at; // the innermost one: a row holds no other object
+        else if (c === "}" && start >= 0) {
+          const row = translationRows(text.slice(start, at + 1))[0];
+          start = -1;
+          if (typeof row?.id === "string" && typeof row.translation === "string") onRow(row);
+        }
+      }
+    };
+  }
+
+  /** `onUnit(id, translation)`: called for each unit as soon as its translation is complete, if the reply can be streamed. */
+  async function requestUnits(items, { request, targetLang, signal, repair, context, onUnit }) {
     const source = JSON.stringify(items);
     const prompt = DeepRead.TranslationPrompts?.render(items, targetLang, source, request.prompt);
     const messages = [{ role: "user", content: prompt || "Source units (JSON):\n" + source }];
@@ -248,7 +273,12 @@
       repair ? `Translate the requested units again in full. ${corrections}`.trim() : "",
       `Call ${submit} once with each requested id and its translation. If the tool is unavailable, return the same { "translations": [{ "id": "...", "translation": "..." }] } as JSON only. Copy each id exactly once.`
     ].filter(Boolean).join("\n");
+    const scan = onUnit && !request.whole && rowScanner((row) => {
+      if (signal?.aborted) return;
+      for (const { id, translation } of receive(items, { content: JSON.stringify([row]) })) onUnit(id, translation);
+    });
     const response = await request({
+      ...(scan ? { onText: scan } : {}),
       system, messages, tools: [submission], toolChoice: { type: "function", function: { name: submit } },
       responseFormat: { type: "json_schema", json_schema: {
         name: submit, strict: true, schema: submission.function.parameters
@@ -256,7 +286,10 @@
       reasoningEffort: repair ? undefined : "low", signal
     });
     if (signal?.aborted) { const e = new Error("Aborted"); e.name = "AbortError"; throw e; }
-    return receive(items, response);
+    const found = receive(items, response);
+    // A service that garbles streamed replies: from now on this job asks for whole ones.
+    if (scan && !found.length) request.whole = true;
+    return found;
   }
 
   async function complete(paragraphs, { request, targetLang = "zh", signal, strict = false, contextFor, repair = false } = {}) {
@@ -292,5 +325,5 @@
     }
     return result;
   }
-  DeepRead.TranslationLayout = { analyze, accept, fromPoints, ready, markdown, requestUnits, complete };
+  DeepRead.TranslationLayout = { analyze, accept, fromPoints, ready, markdown, requestUnits, rowScanner, complete };
 })();

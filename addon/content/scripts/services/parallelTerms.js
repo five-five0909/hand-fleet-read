@@ -184,8 +184,37 @@
       .map(({ source, excerpt }) => ({ source, excerpt }));
   }
 
-  async function extract(list, language, request, signal) {
+  /** Splits the candidates into `count` lists of about the same length. Those of one noun ("learning rate", "error rate") stay together, so that they are named alike. */
+  function groups(list, count) {
+    const kinds = new Map();
+    for (const item of list) {
+      const noun = singular((item.source.match(words) || [""]).at(-1));
+      if (!kinds.has(noun)) kinds.set(noun, []);
+      kinds.get(noun).push(item);
+    }
+    const out = Array.from({ length: count }, () => []), size = Math.ceil(list.length / count);
+    for (const kind of [...kinds.values()].sort((a, b) => b.length - a.length))
+      while (kind.length) {
+        const lightest = out.reduce((best, group) => (group.length < best.length ? group : best));
+        lightest.push(...kind.splice(0, size - lightest.length));
+      }
+    return out.filter((items) => items.length);
+  }
+
+  /** The whole paper waits for its terms. With several requests at a time they are chosen in up to `parallel` parts. */
+  async function extract(list, language, request, signal, parallel = 1) {
     if (!list.length || !supported(language)) return [];
+    const count = Math.min(4, Math.max(1, parallel), Math.ceil(list.length / 15));
+    if (count === 1) return choose(list, language, request, signal);
+    const parts = await Promise.all(groups(list, count).map((items) => choose(items, language, request, signal).catch((error) => {
+      // One unreadable answer does not cost the paper all of its terms.
+      if (signal.aborted || error?.status || error?.name === "TimeoutError") throw error;
+      return choose(items, language, request, signal);
+    })));
+    return parts.flat();
+  }
+
+  async function choose(list, language, request, signal) {
     const input = list.map((t, i) => ({ id: i, term: t.source, example: t.excerpt }));
     const target = DeepRead.PARSE_LANGUAGES?.[language]?.instruction || language;
     const reply = await request({
@@ -365,5 +394,5 @@
     const alone = joined ? { before: undefined, after: undefined, context: undefined, foreignNumbers: undefined } : {};
     return { work: { ...unit, ...alone, translation: "", modelText, tokens, ...(joined ? { bridge: { ...unit.bridge, ownedText: modelText } } : {}) }, restore, ready };
   }
-  DeepRead.ParallelTerms = { supported, shortLabels, candidates, extract, userTerms, setUserTerm, compile, constrain, preview };
+  DeepRead.ParallelTerms = { supported, shortLabels, candidates, groups, extract, userTerms, setUserTerm, compile, constrain, preview };
 })();

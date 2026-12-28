@@ -574,6 +574,22 @@
     }
   }
 
+  // Each page read takes a worker of its own with a lot of memory, and many pages are translated at once.
+  // Counted for each open paper: pages of a closed one may never be finished.
+  const PAGES_AT_ONCE = 4, reading = new WeakMap();
+  async function inTurn(session, read) {
+    if (!reading.has(session)) reading.set(session, { active: 0, waiting: [] });
+    const turn = reading.get(session);
+    if (turn.active >= PAGES_AT_ONCE) await new Promise((next) => turn.waiting.push(next));
+    else turn.active++;
+    try { return await read(); }
+    finally {
+      const next = turn.waiting.shift();
+      if (next) next();
+      else turn.active--;
+    }
+  }
+
   async function recognize(reader, page, signal) {
     page.figureError = false;
     await discover(reader, page);
@@ -584,6 +600,11 @@
       page.figureLabelsCached=true;
       return;
     }
+    return inTurn(reader.session, () => readFigures(reader, page, signal, candidates));
+  }
+
+  async function readFigures(reader, page, signal, candidates) {
+    if (signal.aborted) return;
     const overlay = reader.session.overlay,
       win = overlay.pdfWin,
       pdf = raw(await overlay.app.pdfDocument.getPage(page.index + 1));

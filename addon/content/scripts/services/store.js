@@ -1151,9 +1151,38 @@ DeepRead.Store = {
       merged = this._pagePayload({ ...(Array.isArray(existing || previous) ? {} : existing || previous), undone }, translations);
       await this.saveComparisonData(key, fingerprint, slot, merged);
     };
-    if (fingerprint) await this.db.executeTransaction(write);
+    if (fingerprint) await this._together(write);
     else await write();
     return merged;
+  },
+
+  /** Runs `write` in a transaction. Those that come in meanwhile share the next one: many pages are saved at the same time. */
+  _together(write) {
+    return new Promise((resolve, reject) => {
+      (this._writes ||= []).push({ write, resolve, reject });
+      if (this._writing) return;
+      this._writing = true;
+      void (async () => {
+        while (this._writes.length) {
+          const batch = this._writes.splice(0), failed = new Map();
+          try {
+            await this.db.executeTransaction(async () => {
+              for (const job of batch) {
+                try { await job.write(); }
+                catch (error) {
+                  // Alone, it undoes its own transaction. The others are saved.
+                  if (batch.length === 1) throw error;
+                  failed.set(job, error);
+                }
+              }
+            });
+            for (const job of batch) if (failed.has(job)) job.reject(failed.get(job)); else job.resolve();
+          }
+          catch (error) { for (const job of batch) job.reject(failed.get(job) || error); }
+        }
+        this._writing = false;
+      })();
+    });
   },
 
   async getChat(attachmentKey) {

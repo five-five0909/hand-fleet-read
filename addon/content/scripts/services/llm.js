@@ -14,6 +14,7 @@ DeepRead.LLM = (function () {
   // think, and naming a level would switch that on, so it is left out.
   const THINKS_BY_DEFAULT = /(?:^|\/)deepseek-(?:flash|pro|v[4-9])(?:[-.:]|$)/i;
   const unsupportedSubmission = new Set();
+  const unsupportedStream = new Set(); // models whose replies have to be asked for in one piece
 
   function cfgOf(config) {
     return config || DeepRead.prefs.llmConfig();
@@ -205,6 +206,12 @@ DeepRead.LLM = (function () {
         DeepRead.log(`LLM reasoning_effort=${payload.reasoning_effort} rejected by ${config.model}; omitted`);
         continue;
       }
+      if ((status === 400 || status === 422) && payload.stream && responseFormat && /\bstream/i.test(failure.body || "")) {
+        unsupportedStream.add(modelKey);
+        body.stream = false;
+        DeepRead.log(`LLM streaming rejected by ${config.model}; asking for whole replies`);
+        continue;
+      }
       if (terminalTool && payload.tool_choice && (status === 400 || status === 422)) {
         retryAsJSON = true;
         if (/\btools?\b|tool[ _-]choice|function[ _-]call/i.test(failure.body || "")) {
@@ -259,18 +266,122 @@ DeepRead.LLM = (function () {
     return body;
   }
 
-  async function complete(opts = {}) {
-    const config = cfgOf(opts.config);
-    const body = baseBody(config, opts, false);
-    const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
-    return request({ body, config, signal: opts.signal, timeoutMs, responseFormat: opts.responseFormat }, async (response) => {
-      const raw = await response.json();
-      const message = raw && raw.choices && raw.choices[0] && raw.choices[0].message;
-      const content = stripThink(contentToString(message && message.content));
-      const result = { content, raw };
-      if (raw && raw.usage) result.usage = raw.usage;
-      return result;
+  /** Calls `take` with the data of each server-sent event until it returns true or the reply ends. */
+  async function readEvents(response, take) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "", done = false;
+    const processEvent = (eventText) => {
+      const data = eventText.split("\n").filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).replace(/^ /, "")).join("\n").trim();
+      if (!data) return;
+      if (data === "[DONE]") {
+        done = true;
+        return;
+      }
+      let json;
+      try {
+        json = JSON.parse(data);
+      }
+      catch (e) {
+        return;
+      }
+      if (json && json.error) {
+        const err = new Error(`LLM stream error: ${typeof json.error === "string" ? json.error : (json.error.message || JSON.stringify(json.error))}`);
+        err.status = Number(json.error.code) || 500;
+        throw err;
+      }
+      take(json);
+    };
+    const drain = (final) => {
+      buffer = buffer.replace(/\r\n?/g, "\n");
+      let idx;
+      while ((idx = buffer.indexOf("\n\n")) >= 0) {
+        const ev = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        processEvent(ev);
+        if (done) return;
+      }
+      if (final && buffer.trim()) {
+        processEvent(buffer);
+        buffer = "";
+      }
+    };
+    try {
+      while (!done) {
+        const { value, done: finished } = await reader.read();
+        if (finished) break;
+        buffer += decoder.decode(value, { stream: true });
+        drain(false);
+      }
+      if (!done) {
+        buffer += decoder.decode();
+        drain(true);
+      }
+    }
+    finally {
+      try {
+        await reader.cancel();
+      }
+      catch (e) { /* ignore */ }
+    }
+  }
+
+  /** The reply of a stream in the form a whole one has. `onText` gets what is written so far. */
+  async function gather(response, onText) {
+    let content = "", finish = null;
+    const calls = [];
+    await readEvents(response, (json) => {
+      const choice = json?.choices?.[0], delta = choice?.delta || choice?.message;
+      if (choice?.finish_reason) finish = choice.finish_reason;
+      if (!delta) return;
+      content += contentToString(delta.content);
+      for (const [i, part] of [...(delta.tool_calls || []), ...(delta.function_call ? [{ index: 0, function: delta.function_call }] : [])].entries()) {
+        const call = (calls[part.index ?? i] ||= { type: "function", function: { name: "", arguments: "" } });
+        if (part.id) call.id = part.id;
+        if (part.function?.name && call.function.name !== part.function.name) call.function.name += part.function.name;
+        if (typeof part.function?.arguments === "string") call.function.arguments += part.function.arguments;
+      }
+      const written = calls.length ? calls.filter(Boolean).map((call) => call.function.arguments).join("\n") : visibleText(content).text;
+      if (written) onText(written);
     });
+    const tools = calls.filter(Boolean);
+    return { choices: [{ message: { role: "assistant", content, ...(tools.length ? { tool_calls: tools } : {}) }, finish_reason: finish }] };
+  }
+
+  /**
+   * One whole reply. With `onText` it is streamed where the service can do that: onText gets the text of the
+   * reply, or of its tool call, as it grows. Nothing else changes, and a new try starts from the beginning.
+   */
+  async function complete(opts = {}) {
+    const config = cfgOf(opts.config), modelKey = `${config.baseURL}\n${config.model}`;
+    const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
+    const ask = (streamed) => {
+      const body = baseBody(config, opts, streamed);
+      return request({ body, config, signal: opts.signal, timeoutMs, responseFormat: opts.responseFormat }, async (response) => {
+        const whole = !body.stream || /\bjson\b/i.test(response.headers?.get?.("content-type") || "");
+        const raw = whole ? await response.json() : await gather(response, opts.onText);
+        const message = raw && raw.choices && raw.choices[0] && raw.choices[0].message;
+        const content = stripThink(contentToString(message && message.content));
+        const result = { content, raw };
+        if (raw && raw.usage) result.usage = raw.usage;
+        if (!whole && !content && !message.tool_calls) result.empty = true;
+        return result;
+      });
+    };
+    if (typeof opts.onText !== "function" || unsupportedStream.has(modelKey)) return ask(false);
+    try {
+      const result = await ask(true);
+      if (!result.empty) return result;
+      unsupportedStream.add(modelKey);
+      DeepRead.log(`LLM stream of ${config.model} was empty; asking for whole replies`);
+    }
+    catch (error) {
+      // Reported inside the stream, where it could not be tried again.
+      if (!/^LLM stream error/.test(error?.message || "") || opts.signal?.aborted) throw error;
+      DeepRead.log("LLM stream broke off; asking for the whole reply", error.message);
+    }
+    return ask(false);
   }
 
   /** Visible text of a (possibly partial) stream, hiding a leading <think> block. */
@@ -292,12 +403,8 @@ DeepRead.LLM = (function () {
     const body = baseBody(config, opts, true);
     const onDelta = typeof opts.onDelta === "function" ? opts.onDelta : null;
     return request({ body, config, signal: opts.signal, timeoutMs: opts.timeoutMs || 0 }, async (response) => {
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
       let full = "";
       let emitted = "";
-      let done = false;
 
       const emit = () => {
         const v = visibleText(full);
@@ -309,72 +416,14 @@ DeepRead.LLM = (function () {
         }
       };
 
-      const processEvent = (eventText) => {
-        const dataLines = [];
-        for (const line of eventText.split("\n")) {
-          if (!line || line.startsWith(":")) continue;
-          if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
-        }
-        if (!dataLines.length) return;
-        const data = dataLines.join("\n").trim();
-        if (!data) return;
-        if (data === "[DONE]") {
-          done = true;
-          return;
-        }
-        let json;
-        try {
-          json = JSON.parse(data);
-        }
-        catch (e) {
-          return;
-        }
-        if (json && json.error) {
-          const err = new Error(`LLM stream error: ${typeof json.error === "string" ? json.error : (json.error.message || JSON.stringify(json.error))}`);
-          err.status = Number(json.error.code) || 500;
-          throw err;
-        }
+      await readEvents(response, (json) => {
         const delta = json && json.choices && json.choices[0] && json.choices[0].delta;
         const piece = delta && contentToString(delta.content);
         if (piece) {
           full += piece;
           emit();
         }
-      };
-
-      const drain = (final) => {
-        buffer = buffer.replace(/\r\n?/g, "\n");
-        let idx;
-        while ((idx = buffer.indexOf("\n\n")) >= 0) {
-          const ev = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          processEvent(ev);
-          if (done) return;
-        }
-        if (final && buffer.trim()) {
-          processEvent(buffer);
-          buffer = "";
-        }
-      };
-
-      try {
-        while (!done) {
-          const { value, done: finished } = await reader.read();
-          if (finished) break;
-          buffer += decoder.decode(value, { stream: true });
-          drain(false);
-        }
-        if (!done) {
-          buffer += decoder.decode();
-          drain(true);
-        }
-      }
-      finally {
-        try {
-          await reader.cancel();
-        }
-        catch (e) { /* ignore */ }
-      }
+      });
 
       // Flush: if still pending (unclosed <think> or short prefix), expose the raw text.
       const v = visibleText(full);
