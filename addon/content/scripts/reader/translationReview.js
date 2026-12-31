@@ -29,7 +29,7 @@
     const draft = el("textarea",{name:"translation",rows:"6",lang:page.language});
     const tokens = el("p",{class:"dr-review-tokens"});
     const undo = el("button",{type:"button",name:"undo"},tr("撤销上次校译", "Undo last edit"));
-    const save = el("button",{type:"button",name:"save-translation"},tr("保存并重排", "Save and reflow"));
+    const save = el("button",{type:"button",name:"save-translation",class:"dr-primary"},tr("保存并重排", "Save and reflow"));
     view.append(
       el("label",{class:"dr-export-field"},tr("段落", "Passage"),picker),source,
       el("label",{class:"dr-review-draft"},tr("译文", "Translation"),draft),tokens,
@@ -50,8 +50,35 @@
       save.disabled = !changed;
       if (changed) status.textContent = DeepRead.ParallelInline.reasonText("changed") + tr("。没有问题就直接保存。", ". Save it as it is if it still fits.");
     }
-    picker.addEventListener("change",populatePassage);
+    // What was typed is kept when another passage is looked at, and asked about before closing.
+    const drafts = new Map();
+    let at = picker.value, agreed = false;
+    const edited = (i) => { const unit = units[Number(i)], text = draft.value.trim(); return !!unit && !!text && text !== shown(unit).translation.trim(); };
+    const keepDraft = () => { if (edited(at)) drafts.set(at,draft.value); else drafts.delete(at); };
+    picker.addEventListener("change",() => {
+      keepDraft();
+      at = picker.value;
+      status.textContent = "";
+      populatePassage();
+      if (drafts.has(at)) {
+        draft.value = drafts.get(at);
+        draft.dispatchEvent(new (doc.defaultView.Event)("input"));
+      }
+    });
+    function leave() {
+      if (view.disabled) return;
+      keepDraft();
+      if (drafts.size && !agreed) {
+        agreed = true;
+        const first = [...drafts.keys()][0];
+        if (first !== at) { picker.value = first; picker.dispatchEvent(new (doc.defaultView.Event)("change")); }
+        status.textContent = tr(`有 ${drafts.size} 段修改还没保存。先保存，或再点一次「关闭」放弃。`, `${drafts.size} passage(s) are not saved. Save them, or close again to discard.`);
+        return;
+      }
+      dialog.close();
+    }
     draft.addEventListener("input",() => {
+      agreed = false;
       const unit = units[Number(picker.value)];
       const dirty = !!draft.value.trim() && (draft.value.trim() !== (unit && shown(unit).translation) || shown(unit).review === "changed");
       save.disabled = !dirty;
@@ -67,6 +94,7 @@
       view.disabled = true;
       try {
         await reader.reviseTranslation(page,units[Number(picker.value)],draft.value,restore);
+        drafts.delete(picker.value);
         populatePassage();
         status.textContent = restore ? tr("已撤销。", "Edit undone.") : tr("已保存并重排本页。", "Saved and reflowed this page.");
       } catch (error) {
@@ -134,19 +162,18 @@
     populateTerms();
 
     const footer = el("div",{class:"dr-options-actions"},
-      el("button",{type:"button",onclick:() => { if (!view.disabled) dialog.close(); }},tr("关闭", "Close")));
+      el("button",{type:"button",onclick:leave},tr("关闭", "Close")));
     dialog.append(heading,emptyHint,view,glossary,status,footer);
-    DeepRead.util.wireDialogBackdrop(dialog, () => { if (!view.disabled) dialog.close(); });
+    DeepRead.util.wireDialogBackdrop(dialog, leave);
     dialog.addEventListener("cancel",(event) => {
-      if (view.disabled) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
+      event.preventDefault();
+      event.stopPropagation();
+      leave();
     });
     dialog.addEventListener("close",() => {
       dialog.remove();
       if (reader.reviewDialog === dialog) { reader.reviewDialog = null; reader.queueAuto(); }
-      if (reader.root) (reader.reviewButton || reader.exportControl).focus({preventScroll:true});
+      if (reader.root) reader.focusControl(reader.reviewButton);
     },{once:true});
     reader.root.append(dialog);
     dialog.showModal();

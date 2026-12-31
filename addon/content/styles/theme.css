@@ -73,6 +73,9 @@
 }
 .deepread-card-menu button:hover, .deepread-card-menu button:focus { background: var(--dr-accent-soft); color: var(--dr-accent); }
 .deepread-card-menu button:focus-visible { outline: 2px solid var(--dr-accent); outline-offset: -2px; }
+.deepread-card-menu button:disabled { opacity: 0.45; cursor: default; background: transparent; color: inherit; }
+.deepread-card-menu.dr-with-marks button::before { content: ""; flex: 0 0 auto; width: 1.4em; }
+.deepread-card-menu.dr-with-marks [aria-checked="true"]::before { content: "✓"; }
 .deepread-card-menu .dr-danger { color: var(--dr-danger); }
 .deepread-card-menu hr { border: 0; border-top: 1px solid var(--dr-border); margin: 5px; }
 @media (prefers-reduced-motion: reduce) {

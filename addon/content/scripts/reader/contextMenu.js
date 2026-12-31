@@ -64,6 +64,11 @@
     return (items || []).some((item) => !!item && !item.deleted && (item.isAttachment?.() || item.isRegularItem?.()));
   }
 
+  function tasksLabel() {
+    const { running, queued } = DeepRead.BatchQueue.getStatus();
+    return tr("翻译任务列表", "Translation tasks") + (running ? tr(`（正在翻译 ${running} · 排队 ${queued}）`, ` (${running} running, ${queued} waiting)`) : "") + "…";
+  }
+
   function attachToWindow(win) {
     const doc = win?.document;
     if (!doc || doc.getElementById("dr-ctx-item-menu")) return;
@@ -97,7 +102,14 @@
         const atts = await DeepRead.BatchQueue.resolveAttachments(selectedItems(win));
         if (atts[0]) DeepRead.BatchQueue.openAndCompare(atts[0], win);
       });
+      let doing = null; // the task of the selected paper, as the menu showed it
       trItem.addEventListener("command", async () => {
+        const now = doing && DeepRead.BatchQueue.find(doing.id);
+        if (now?.state === "running") return DeepRead.TaskUI.openWindow(win);
+        if (now?.state === "queued") {
+          DeepRead.BatchQueue.promote(now.id);
+          return DeepRead.Toast?.show?.(doc, tr("已排到最前面，空出位置就开始翻。", "It is the next one now."), "info");
+        }
         const atts = await DeepRead.BatchQueue.resolveAttachments(selectedItems(win));
         if (atts[0]) await DeepRead.BatchQueue.translateOne(atts[0], win);
       });
@@ -136,6 +148,8 @@
         // Set immediate default visibility before async cache lookup.
         const multi = items.length >= 2;
         noPdfItem.hidden = true;
+        doing = null;
+        tasksItem.setAttribute("label", tasksLabel());
         syncItem.hidden = false;
         openItem.hidden = trItem.hidden = reItem.hidden = sep.hidden = expItem.hidden = multi;
         batchItem.hidden = !multi;
@@ -161,6 +175,14 @@
               ? tr("翻译全文（已全部译完）", "Translate PDF (already complete)")
               : tr("翻译全文（后台）", "Translate PDF (background)"));
           expItem.disabled = info.translatedPages === 0;
+          reItem.hidden = info.translatedPages === 0;
+          doing = DeepRead.BatchQueue.activeFor(info.key).find((task) => task.state !== "interrupted") || null;
+          if (doing) {
+            trItem.setAttribute("label", doing.state === "queued" ? tr("正在排队 · 优先翻译这篇", "Waiting. Translate it next")
+              : doing.pageTotal ? tr(`正在翻译 ${doing.pageDone}/${doing.pageTotal} 页 · 查看任务`, `Translating ${doing.pageDone}/${doing.pageTotal}. Show the task`) : tr("正在翻译 · 查看任务", "Translating. Show the task"));
+            reItem.hidden = true;
+            expItem.disabled = true;
+          }
         } else if (atts.length >= 2) {
           openItem.hidden = trItem.hidden = reItem.hidden = sep.hidden = expItem.hidden = true;
           batchItem.hidden = false;
@@ -209,6 +231,7 @@
       const onColShowing = (event) => {
         if (event.target !== colMenu) return;
         menu.hidden = !selectedCollection(win);
+        tasksCol.setAttribute("label", tasksLabel());
       };
       colMenu.addEventListener("popupshowing", onColShowing);
       xulCleanup.push(() => {

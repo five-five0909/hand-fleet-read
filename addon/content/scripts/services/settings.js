@@ -21,7 +21,7 @@
   const FORMAT = "hand-fleet-read-settings", VERSION = 1;
   const FILE = "settings.json", PREVIOUS = "settings.previous.json";
   const PROFILE = "llm.profile:", KEYS = "llm.profileKeys:";
-  const INTERNAL = new Set(["llm.profiles", "cache.revision", "sync.lastAt", "lastVersion"]);
+  const INTERNAL = new Set(["llm.profiles", "cache.revision", "sync.lastAt", "lastVersion", "tasks.window", "tasks.buttonKnown"]);
   // The active profile is copied to these options for the runtime; with profiles they are not options of their own.
   const COPIED = ["baseURL", "apiKey", "model", "models", "modelOptions", "jsonMode", "temperature", "concurrency", "extraHeaders"];
   const isCopy = (key) => key.startsWith("llm.") && COPIED.includes(key.slice(4));

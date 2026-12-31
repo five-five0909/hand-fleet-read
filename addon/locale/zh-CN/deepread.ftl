@@ -79,6 +79,10 @@ deepread-pref-llm-concurrency-32 =
 deepread-pref-llm-concurrency-64 =
     .label = 64（最快）
 deepread-pref-llm-concurrency-hint = 同时发出的翻译请求数。越大越快，但不能超过服务商的上限；提示 HTTP 429 时请调小。
+deepread-pref-tasks-parallel = 同时翻译几篇
+deepread-pref-tasks-parallel-hint = 批量翻译时一起进行的文献数。它们共用上面的并发数，先开始的优先；每篇会占用一个 PDF 标签页的内存。
+deepread-pref-nav =
+    .aria-label = 设置分区
 deepread-pref-llm-extraheaders = 额外请求头 (JSON，可选)
 
 deepread-pref-parser-provider = 解析服务

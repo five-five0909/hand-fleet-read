@@ -419,6 +419,17 @@ Three more entries in `DeepRead.Modules.LIST` (prefs `view.skim`, `view.lookup`,
 `services/batchQueue.js` holds the list and runs it, `reader/taskUI.js` shows it (window `content/tasks.xhtml`, card,
 prompts, dialogs). States and their exits are listed at the top of `batchQueue.js`.
 
+- **Ways to the window**: `TaskUI.addButton(win)` puts `#dr-tasks-button` into Zotero's own box for closed progress windows
+  (`#zotero-pq-buttons`, beside the sync button), shown while the list is not empty. Do not store references on that node:
+  `toolbarbutton` has an `icon` property of its own. The card (`renderCard`) steps aside for the window, for reader tabs and for the
+  prompt of a single failed paper. Prompts, toasts and the card are children of `.dr-task-dock`.
+- **Rows are updated in place** and `setActions` keeps every button that is still wanted: a waiting paper that moves up
+  loses one button, and rebuilding the rest closed the menu opened from it.
+- **What a paper says**: `onStatus(text, { step: true })` is ordinary progress and only a tooltip while pages are translated;
+  without `step` it is a remark (a retry) that stays readable for `TIMES.said`. `timeLeft()` divides the pages left by the pace of the
+  last 60 pages that were not in the cache; it is 0 (nothing is shown) after a pause and until 6 pages took 45 s.
+- **Comparison bar**: `foldBar()` gives the least used buttons the class `dr-folded` until the bar fits into one row. They stay in the
+  document; `openMore()` lists them and clicks them. Use `focusControl(button)` to give the focus back.
 - **Requests** of a task pass its `gate` (`translationTransport(limit, signal, gate)`): `wait()` holds the page loop while the
   queue is paused, `begin()/end()` take and return a place in the pool that all papers of the queue share, and count
   for the "waiting for the model" line and the stall check. The pool never exceeds `llm.concurrency` and serves the paper
@@ -446,5 +457,5 @@ prompts, dialogs). States and their exits are listed at the top of `batchQueue.j
   never settle; `Session._gone` rejects instead.
 - **Errors** are put into words only in `util.describeError` (`hold` = every paper would fail) and `util.errorDetail`
   (redacted original).
-- Tests: `test/taskQueue.test.mjs`; `test/e2e/taskQueue.js`, `test/e2e/parallelQueue.js` and `test/e2e/tabUnload.js` with `node test/build-task-pdfs.mjs DIR` (`DEEPREAD_E2E_DIR`) and
+- Tests: `test/taskQueue.test.mjs`; `test/e2e/taskQueue.js`, `test/e2e/parallelQueue.js`, `test/e2e/taskWindow.js` (no server needed) and `test/e2e/tabUnload.js` with `node test/build-task-pdfs.mjs DIR` (`DEEPREAD_E2E_DIR`) and
   `node test/fake-faults.mjs --port N` (`E2E_LLM_URL=http://127.0.0.1:N/v1`).

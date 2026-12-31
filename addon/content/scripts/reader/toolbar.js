@@ -17,7 +17,7 @@
 .deepread-toolbar .dr-parallel-button[aria-pressed="true"] { color:var(--dr-accent,#2459a9); background:var(--dr-accent-soft,#eaf1fc); }
 .deepread-toast { position: fixed; right: 16px; bottom: 16px; z-index: 2147483002; max-width: min(380px, calc(100vw - 32px)); box-sizing: border-box; padding: 10px 14px;
   border-radius: var(--dr-radius, 10px); background: #202939; color: #fff; font: 12.5px/1.5 -apple-system, BlinkMacSystemFont, sans-serif;
-  box-shadow: 0 6px 20px rgba(20,35,55,0.2); white-space: pre-wrap; }
+  box-shadow: 0 6px 20px rgba(20,35,55,0.2); white-space: pre-wrap; overflow-wrap: anywhere; cursor: pointer; }
 .deepread-toast.dr-error { background: #9f2b27; }
 .deepread-toast.dr-warning { background: #8b5710; }
 `;
@@ -48,9 +48,13 @@
       if (!doc || !message) return;
       injectCSS(doc);
       doc.querySelector(".deepread-toast")?.remove();
-      const toast = h(doc, "div", { class: `deepread-toast dr-${type}` }, String(message));
-      (doc.body || doc.documentElement).append(toast);
-      setTimeout(() => toast.remove(), type === "error" ? Math.max(ms, 8000) : ms);
+      const text = String(message);
+      const toast = h(doc, "div", { class: `deepread-toast dr-${type}`, role: type === "error" ? "alert" : "status", title: DeepRead.bilingual("点击关闭", "Click to dismiss"), onclick: () => toast.remove() }, text);
+      // In the main window it stands above the progress card instead of covering it.
+      (doc.querySelector(".dr-task-dock") || doc.body || doc.documentElement).append(toast);
+      // Long enough to be read: about 12 Chinese characters a second, and not while the pointer is on it.
+      const gone = () => { if (toast.matches(":hover")) setTimeout(gone, 1000); else toast.remove(); };
+      setTimeout(gone, Math.max(type === "error" ? 8000 : 0, ms, text.length * 85 + 1500));
     },
   };
 

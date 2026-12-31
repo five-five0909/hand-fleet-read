@@ -598,6 +598,7 @@
       this.spotAt = -1;
       if (spots.length) this.status.dataset.jump = "true";
       else delete this.status.dataset.jump;
+      delete this.status.dataset.tasks;
       if (tone) this.status.dataset.tone = tone;
       else delete this.status.dataset.tone;
     }
@@ -620,8 +621,11 @@
     }
 
     sayBackground() {
-      this.setStatus(tr("正在后台翻译这篇文献，已译好的页会直接显示。要停止请到翻译任务窗口。",
-        "This paper is being translated in the background; finished pages appear here. Stop it in the task list."), "busy");
+      this.setStatus(tr("正在后台翻译这篇文献，已译好的页会直接显示。点这里打开任务列表，可以查看进度或停止。",
+        "This paper is being translated in the background; finished pages appear here. Click to see its progress or stop it in the task list."), "busy");
+      this.status.dataset.tasks = "true";
+      const { done = 0, total = 0 } = this.backgroundAt || {};
+      if (total) this.showProgress(done, total, tr("页", "pages"));
     }
 
     emitStage(page, step, detail = "", extra = {}) {
@@ -634,7 +638,8 @@
       this.stageLog ??= [];
       this.stageLog.push(event);
       if (this.stageLog.length > 40) this.stageLog.shift();
-      if (text && this.status) this.status.textContent = text;
+      // An open view of a paper translated in the background shows how many pages are done, not which passage of which page.
+      if (text && this.status && !(this.background && this.root)) this.status.textContent = text;
       this._onStage?.(event);
     }
 
@@ -915,7 +920,10 @@
       this.status.addEventListener("pointerenter", () => {
         this.status.title = this.status.textContent + (this.status.dataset.jump ? tr("\n点一下跳到这一段。", "\nClick to go to the passage.") : "");
       });
-      this.status.addEventListener("click", () => { if (this.status.dataset.jump) void this.nextSpot(); });
+      this.status.addEventListener("click", () => {
+        if (this.status.dataset.jump) void this.nextSpot();
+        else if (this.status.dataset.tasks) DeepRead.TaskUI.openWindow(this.session.reader._window);
+      });
       metaRow.append(this.status);
       this.progress = h(doc, "progress", "dr-translation-progress");
       this.progress.setAttribute("aria-label", tr("翻译进度", "Translation progress"));
@@ -1024,6 +1032,7 @@
       this.autoButton.disabled = true;
       this.bookButton = button(actionsRow, "dr-parallel-book", tr("翻译全文", "Translate all pages"), () => {
         if (this.exportJob) this.exportJob.abort();
+        else if (this.background) DeepRead.TaskUI.openWindow(this.session.reader._window);
         else this.translateAll();
       });
       this.bookButton.disabled = true;
@@ -1054,15 +1063,12 @@
       this.restoreButton.title = tr("恢复最近一次重译前的本页译文；当前页译文将被替换。", "Replace this page with its latest pre-retranslation backup.");
       this.restoreButton.hidden = true;
       const tail = h(doc, "span", "dr-bar-tail");
-      this.settingsButton = button(tail, "dr-parallel-settings", "⚙", () => {
-        try {
-          if (typeof Zotero !== "undefined" && Zotero.Utilities?.Internal?.openPreferences) {
-            Zotero.Utilities.Internal.openPreferences(DeepRead.prefPaneID);
-          }
-        } catch (error) {
-          DeepRead.log("Could not open preferences", String(error));
-        }
-      });
+      this.moreButton = button(tail, "dr-parallel-more", "⋯", () => this.openMore());
+      this.moreButton.title = tr("更多", "More");
+      this.moreButton.setAttribute("aria-label", this.moreButton.title);
+      this.moreButton.setAttribute("aria-haspopup", "menu");
+      this.moreButton.hidden = true;
+      this.settingsButton = button(tail, "dr-parallel-settings", "⚙", () => DeepRead.TaskUI.openSettings());
       this.settingsButton.title = tr("打开 hand-fleet-read 设置", "Open hand-fleet-read settings");
       this.settingsButton.setAttribute("aria-label", this.settingsButton.title);
       this.back = button(tail, "dr-parallel-close", tr("退出对照", "Close comparison"), () => this.close());
@@ -1071,9 +1077,11 @@
       root.append(bar);
       host.append(root);
       host.classList.add("dr-native-active");
-      this.barObserver = new doc.defaultView.ResizeObserver(() =>
-        host.style.setProperty("--dr-native-bar", root.offsetHeight + "px")
-      );
+      this.actionsRow = actionsRow;
+      this.barObserver = new doc.defaultView.ResizeObserver(() => {
+        this.foldBar();
+        host.style.setProperty("--dr-native-bar", root.offsetHeight + "px");
+      });
       this.barObserver.observe(root);
       host.style.setProperty("--dr-native-bar", root.offsetHeight + "px");
       this.status.textContent = tr("正在打开原生对照…", "Opening parallel views…");
@@ -1095,8 +1103,42 @@
       }
     }
 
+    /**
+     * The bar keeps to one row. In a narrow window the buttons used least move to the menu behind "⋯";
+     * they stay in place without being shown, so nothing else has to know about it.
+     */
+    foldBar() {
+      const row = this.actionsRow;
+      if (!row?.clientWidth) return;
+      const wraps = () => this.back.offsetTop - this.viewMode.offsetTop > 12;
+      const last = [this.googleButton, this.settingsButton, this.reviewButton, this.exportControl, this.restoreButton, this.autoButton, this.retranslateButton];
+      for (const button of last) button.classList.remove("dr-folded");
+      this.moreButton.hidden = true;
+      for (const button of last) {
+        if (!wraps()) break;
+        this.moreButton.hidden = false;
+        button.classList.add("dr-folded");
+      }
+      if (this.moreButton.hidden) DeepRead.UI.closeMenu(this.doc, this.moreButton);
+    }
+
+    openMore() {
+      const folded = [this.autoButton, this.retranslateButton, this.reviewButton, this.exportControl, this.restoreButton, this.googleButton, this.settingsButton]
+        .filter((button) => button.classList.contains("dr-folded") && !button.hidden);
+      DeepRead.UI.openMenu(this.moreButton, folded.map((button) => ({
+        id: button.className.split(" ")[0], label: button.getAttribute("aria-label") || button.textContent, title: button.title, disabled: button.disabled,
+        checked: button.hasAttribute("aria-pressed") ? button.getAttribute("aria-pressed") === "true" : undefined, action: () => button.click()
+      })), { label: this.moreButton.title });
+    }
+
+    /** After a dialog: back to the button that opened it, or to the menu it is in now. */
+    focusControl(button) {
+      (button.classList.contains("dr-folded") ? this.moreButton : button).focus({ preventScroll: true });
+    }
+
     close(navigate = true, restore = true) {
       if (!this.root) return;
+      DeepRead.UI.closeMenu(this.doc);
       DeepRead.AutoSync?.closed(this.page?.fingerprint);
       this.setAuto(false);
       clearTimeout(this._prefSyncTimer);
@@ -1230,7 +1272,11 @@
         const native = this.native;
         if (!native?.ready) return;
         if (!fromViewer) native.navigate(index);
-        if (this.background && !this.page) this.sayBackground();
+        if (this.background && !this.page) {
+          this.sayBackground();
+          this.nameBookButton();
+          this.bookButton.disabled = false;
+        }
         if (this.book || this.page?.busy) return;
         if (this.pageIndex !== index || !this.surface?.page) {
           if (this.prefetchJob) {
@@ -2272,9 +2318,7 @@
       if (errors.length) throw errors.find((e) => !e?.incomplete) || errors[0];
       if (signal.aborted || (!totals.translated && !totals.kept)) return;
       const sec = ((Date.now() - pageStartedAt) / 1000).toFixed(1);
-      const parts = [tr(`新译 ${totals.translated}`, `new ${totals.translated}`), tr(`缓存 ${cachedUnits}`, `cached ${cachedUnits}`)];
-      if (totals.kept) parts.push(tr(`代码保留 ${totals.kept}`, `code kept ${totals.kept}`));
-      this.emitStage(page, "done", tr(`完成（${parts.join(" · ")} · ${sec}s）`, `Done (${parts.join(" · ")} · ${sec}s)`));
+      this.emitStage(page, "done", tr(`译完，用时 ${sec} 秒`, `Done in ${sec} s`), { translated: totals.translated, cached: cachedUnits, kept: totals.kept });
     }
 
     async translatePassages(page, units, { signal, concurrency, glossary, selection, request, context, totals, quiet }) {
@@ -2338,7 +2382,7 @@
           } else if (ev.step === "code-skip") {
             this.emitStage(page, "code-skip", tr(`识别代码块 ${ev.count} 处，原样保留`, `Kept ${ev.count} code block(s) verbatim`));
           } else if (ev.step === "batch") {
-            this.emitStage(page, "batch", tr(`批次 ${ev.index}/${ev.total}（${ev.units} 段 · ${modelName}）`, `Batch ${ev.index}/${ev.total} (${ev.units} units · ${modelName})`));
+            this.emitStage(page, "batch", tr(`正在翻译第 ${ev.index}/${ev.total} 批`, `Translating batch ${ev.index}/${ev.total}`), { units: ev.units, model: modelName });
           } else if (ev.step === "repair") {
             this.emitStage(page, "repair", tr(`校验修复 ${ev.count} 段…`, `Repairing ${ev.count} unit(s)…`));
           } else if (ev.step === "retain") {
@@ -2950,6 +2994,7 @@
       if (this.modelPick) this.modelPick.disabled = this.effortPick.disabled = !units;
       if (this.editionPick) this.editionPick.disabled = !units || busy || !!this.pageJob || !!this.passages;
       this.noteJob();
+      this.nameBookButton();
       if (this.reviewButton) {
         this.reviewButton.disabled = !units || busy;
       }
@@ -2960,6 +3005,13 @@
       this.restoreButton.hidden = !this.page?.hasBackup;
       this.restoreButton.disabled = !units || busy;
       this.retranslateButton.disabled = this.exportControl.disabled = !units || busy;
+    }
+
+    /** While the task list does the work, the button leads there. */
+    nameBookButton() {
+      const elsewhere = tr("查看任务", "Show task");
+      if (this.background) this.bookButton.textContent = elsewhere;
+      else if (this.bookButton.textContent === elsewhere) this.bookButton.textContent = tr("翻译全文", "Translate all pages");
     }
 
     async savePDF(scope = "page", path, options = {}) {
@@ -3343,13 +3395,15 @@
       this.retryParse.disabled = !!this.book || !!this.exportJob || !!page.busy;
       const parse = this.needsParse();
       this.bookButton.disabled = !!page.busy;
+      // Nothing is left to do here, so the button need not stand out.
+      this.pageButton.toggleAttribute("data-done", !parse && !pending && !redo);
       if (this.pageJob) this.showProgress(translated - redo, total, tr("处", "units"));
       const position = tr(`第 ${page.index + 1} / ${this.count} 页`, `Page ${page.index + 1} / ${this.count}`);
       const parser = DeepRead.prefs.parserConfig();
       const used = page.partial?.provider;
       const label = used && used !== DeepRead.RangeParser.layoutKey()
         ? tr(`沿用本文已有版面（${decodeURIComponent(used.replace(/^paddleocr:/u, ""))}）`, `Using this paper's saved layout (${decodeURIComponent(used.replace(/^paddleocr:/u, ""))})`)
-        : parser.provider === "paddleocr" ? parser.paddleModel : parser.provider;
+        : parser.provider === "paddleocr" ? parser.paddleModel : { builtin: tr("内置文字层", "Built-in text layer"), grobid: "GROBID" }[parser.provider] || "MinerU";
       this.setStatus(
         position + " · " + label + " · " + (parse ? tr("待解析", "Awaiting parsing")
           : total ? tr(`已译 ${translated}/${total} 处`, `${translated}/${total} translated`)
@@ -3479,18 +3533,26 @@
       this.choosing = true; // the edition is not settled yet
       const prevOnStage = this._onStage;
       this._onStage = (ev) => {
-        if (ev?.text) onStatus?.(ev.text);
+        if (ev?.text) onStatus?.(ev.text, { step: true });
       };
       const sink = {
         _text: "",
         dataset: {},
         get textContent() { return this._text; },
-        set textContent(v) { this._text = String(v || ""); onStatus?.(this._text); }
+        set textContent(v) { this._text = String(v || ""); onStatus?.(this._text, { step: true }); }
       };
       // The view can be opened and closed at any time meanwhile; an open one keeps its own status line.
       this.closedStatus = sink;
       if (!this.root) this.status = sink;
-      else if (this.page?.units) this.refreshExport();
+      else if (this.page?.units) {
+        this.refreshExport();
+        this.sayBackground();
+      }
+      const report = (progress) => {
+        this.backgroundAt = progress;
+        onProgress?.(progress);
+        if (this.root) this.showProgress(progress.done, progress.total, tr("页", "pages"));
+      };
       const backedUp = new Map();
       const doBackup = DeepRead.prefs.get("cache.backupOnRetranslate") !== false;
       const rollbackEmptyPages = async () => {
@@ -3577,9 +3639,11 @@
         this.prepareUnits(refPage);
         const limit = Math.max(1, Math.floor(DeepRead.prefs.llmConfig().concurrency));
         const request = translationTransport(limit, signal, gate);
-        onPhase?.("translate");
+        onPhase?.("terms");
         this.termWarning = false;
         const glossary = await this.paperTerms(refPage, signal, true, request, fresh);
+        onPhase?.("translate");
+        if (this.root) this.sayBackground();
         if (signal.aborted) return { status: "aborted", visited: 0, total: count, failedPages: [], skipped: false };
         const { figures, tables } = this.translationScope;
         const workers = pagesAtOnce(limit, count);
@@ -3594,9 +3658,9 @@
               // A page that fails or stays incomplete is retried automatically (3 tries in total). The first
               // try resets the page when retranslating; later tries continue from what was already saved.
               await DeepRead.Retry.run(async (attempt) => {
-                onProgress?.({ done: visited, total: count, pageIndex: index });
-                onStatus?.(tr(`第 ${index + 1}/${count} 页`, `Page ${index + 1}/${count}`));
-                let saved;
+                report({ done: visited, total: count, pageIndex: index });
+                onStatus?.(tr(`第 ${index + 1}/${count} 页`, `Page ${index + 1}/${count}`), { step: true });
+                let saved, cached = true;
                 const again = restart && attempt === 1 && !redone.has(index) && !ready.has(index);
                 const reset = again ? await this.resetPage(fingerprint, language, index, { backup: doBackup, since }) : null;
                 if (reset?.backedUp?.length) backedUp.set(index, reset.generation);
@@ -3627,6 +3691,7 @@
                 } else if (restart && !again && !page.units.some((u) => isDue(page, u))) {
                   // An earlier try already finished this page.
                 } else {
+                  cached = false;
                   try {
                     await this.translateUnits(page, signal, pageConcurrency, glossary, null, request, partials);
                   } catch (error) {
@@ -3641,7 +3706,7 @@
                 visited++;
                 failures.ok(page);
                 onPage?.(index);
-                onProgress?.({ done: visited, total: count, pageIndex: index });
+                report({ done: visited, total: count, pageIndex: index, cached });
               }, {
                 signal,
                 onRetry: (next, total) => {
@@ -3686,11 +3751,13 @@
         this._onStage = prevOnStage;
         this.closedStatus = blankStatus();
         if (this.status === sink) this.status = this.closedStatus;
-        this.book = this.background = this.settled = null;
+        this.book = this.background = this.settled = this.backgroundAt = null;
         this.choosing = false;
         if (restart) this.paper = null;
         // A view opened meanwhile has no current page yet.
         if (this.root) {
+          this.hideProgress();
+          this.nameBookButton();
           if (this.page?.units) this.updateStatus();
           this.native?.schedule();
           void this.fillEditions();

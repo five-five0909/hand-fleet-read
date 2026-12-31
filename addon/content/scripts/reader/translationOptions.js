@@ -102,6 +102,7 @@
       reparse = button("reparse", ""),
       translate = button("translate", tr("翻译所选页", "Translate selected pages")),
       save = button("save", tr("导出已有译文", "Export translated pages"));
+    (retranslate ? translate : save).className = "dr-primary";
     layout.parentElement.hidden = destination.parentElement.hidden = redoLabel.hidden = save.hidden = retranslate;
     reparse.hidden = !retranslate || !reader.canReparse;
     reparse.title = tr("版面有问题（丢字、串栏、段落错位）时用。只重新识别版面，不调用翻译模型。",
@@ -203,7 +204,7 @@
         reader.optionsDialog = null;
         reader.queueAuto();
       }
-      if (reader.root) (retranslate ? reader.retranslateButton : reader.exportControl).focus({ preventScroll: true });
+      if (reader.root) reader.focusControl(retranslate ? reader.retranslateButton : reader.exportControl);
     });
     function parseAgain() {
       const count = pages().length;

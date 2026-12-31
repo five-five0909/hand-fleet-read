@@ -1594,10 +1594,65 @@
     show();
   }
 
+  /** Papers at a time: the same option as in the task window. */
+  function wireParallel() {
+    var menu = $("deepread-pref-tasks-parallel"), queue = Zotero.DeepRead && Zotero.DeepRead.BatchQueue;
+    if (!menu || !queue) return;
+    var tr = Zotero.DeepRead.bilingual;
+    var popup = menu.querySelector("menupopup");
+    for (var n = queue.PARALLEL.min; n <= queue.PARALLEL.max; n++) {
+      var item = document.createXULElement("menuitem");
+      item.setAttribute("label", n === queue.PARALLEL.preset ? tr(n + "（默认）", n + " (default)") : String(n));
+      item.setAttribute("value", String(n));
+      popup.append(item);
+    }
+    var show = function () { menu.value = String(queue.papersAtOnce()); };
+    menu.addEventListener("command", function () { queue.setPapersAtOnce(Number(menu.value)); });
+    prefObservers.push(Zotero.Prefs.registerObserver("deepread.tasks.parallel", show));
+    show();
+  }
+
+  function goTo(id) {
+    var heading = $(id), nav = $("deepread-pref-nav");
+    if (!heading) return;
+    heading.style.scrollMarginTop = ((nav ? nav.offsetHeight : 0) + 8) + "px";
+    heading.scrollIntoView({ block: "start" });
+  }
+  /** The page is long: its sections in one row that stays in view. */
+  function wireSections() {
+    var nav = $("deepread-pref-nav"), root = $("deepread-pref-root");
+    if (!nav || !Zotero.DeepRead) return;
+    var tr = Zotero.DeepRead.bilingual;
+    [["deepread-pref-llm-title", tr("翻译 API", "Translation API")], ["deepread-pref-parser-title", tr("文档解析", "Parsing")], ["deepread-pref-prompt-title", tr("提示词", "Prompt")],
+      ["deepread-pref-reading-title", tr("阅读", "Reading")], ["deepread-cache-title", tr("缓存", "Cache")], ["deepread-sync-title", tr("云端同步", "Cloud sync")],
+      ["deepread-settings-title", tr("设置备份", "Settings backup")]].forEach(function (entry) {
+      if (!$(entry[0])) return;
+      var link = html("button", "deepread-pref-nav-item", entry[1]);
+      link.type = "button";
+      link.addEventListener("click", function () { goTo(entry[0]); });
+      nav.append(link);
+    });
+    var title = root.querySelector("h1");
+    if (title && !title.closest("groupbox")) nav.before(title);
+    // Opened because something has to be corrected: show that part.
+    var follow = function () {
+      var D = Zotero.DeepRead, target = D && D.prefSection;
+      if (!target || !root.getClientRects().length) return;
+      D.prefSection = "";
+      setTimeout(function () { goTo(target); }, 60);
+    };
+    window.addEventListener("focus", follow);
+    window.addEventListener("unload", function () { window.removeEventListener("focus", follow); }, { once: true });
+    setTimeout(follow, 0);
+    setTimeout(follow, 400);
+  }
+
   function init() {
     var root = $("deepread-pref-root");
     if (!root || root.dataset.deepreadInit === "1") return;
     root.dataset.deepreadInit = "1";
+    wireSections();
+    wireParallel();
 
     var preset = $("deepread-pref-llm-preset");
     if (preset) {

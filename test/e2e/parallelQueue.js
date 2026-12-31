@@ -50,15 +50,24 @@ E2E.run = async function () {
     await start(papers);
     await until(() => Q.getStatus().running === 3 && Q.getStatus().requests >= 4, "three papers at work");
     check("three papers are translated at a time, the others wait", states() === "running,running,running,queued,queued", states());
-    const list = D.TaskUI.openWindow(win);
+    let list = D.TaskUI.openWindow(win);
     await until(() => list.document.querySelectorAll(".dr-task").length === 5, "rows");
     const button = (action) => list.document.querySelector(`.dr-tasks-parallel [data-action="${action}"]`);
-    const summary = () => list.document.querySelector(".dr-tasks-summary").textContent;
-    check("the window says how many and how many requests", /正在翻译 3 · 排队 2/.test(summary()) && /请求 \d\/6/.test(summary()) && /3 篇/.test(list.document.querySelector(".dr-tasks-parallel").textContent), summary());
-    const card = doc.querySelector(".dr-batch-card");
+    const summary = () => list.document.querySelector(".dr-tasks-bar").textContent;
+    check("the window says how many and how many requests", /正在翻译 3 篇/.test(summary()) && /排队 2/.test(summary()) && /请求 \d\/6/.test(summary()) && /3 篇/.test(list.document.querySelector(".dr-tasks-parallel").textContent), summary());
+    // The card steps aside while the window is open. Closed, the button beside Zotero's sync button stays.
+    check("no card beside the open window", !doc.querySelector(".dr-batch-card"));
+    list.close();
+    const card = await until(() => doc.querySelector(".dr-batch-card"), "the card");
+    const shortcut = doc.getElementById("dr-tasks-button");
+    check("the closed window leaves a button with the number of papers and a hint", !shortcut.hidden && /^5$/.test(shortcut.textContent) && /正在翻译 3 篇/.test(shortcut.getAttribute("tooltiptext")) && /点这个图标/.test(doc.querySelector(".dr-task-hint")?.textContent), shortcut.textContent);
     check("so does the card in the corner", /同时翻译 3 篇/.test(card.textContent) && titles.slice(0, 3).every((t) => card.textContent.includes(t)) && !card.querySelector('[data-action="skip"]'), card.textContent);
-    await shot(list, "window");
     await shot(win, "card");
+    shortcut.doCommand();
+    list = D.TaskUI.openWindow(win);
+    await until(() => list.document.querySelectorAll(".dr-task").length === 5, "rows again");
+    check("the button opens it again", !doc.querySelector(".dr-task-hint"));
+    await shot(list, "window");
 
     // 2. The number is changed in the window, while they run.
     button("more").click();

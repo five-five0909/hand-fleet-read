@@ -39,7 +39,7 @@ function env({ open, book = async () => DONE, files = new Map(), infos = {}, par
   };
   const scope = vm.createContext({ DeepRead: D, Zotero: zotero, console, setTimeout, clearTimeout, AbortController, crypto,
     IOUtils: io, PathUtils: { join: (...p) => p.join("/"), parent: (p) => p.replace(/\/[^/]*$/, "") } });
-  for (const file of ["util.js", "services/retry.js", "services/batchQueue.js"]) vm.runInContext(fs.readFileSync(root + file, "utf8"), scope, { filename: file });
+  for (const file of ["util.js", "services/pageRange.js", "services/retry.js", "services/batchQueue.js"]) vm.runInContext(fs.readFileSync(root + file, "utf8"), scope, { filename: file });
   D.util.errorDetail = D.util.errorDetail.bind(D.util);
   D.Retry.DELAYS.fill(2);
   Object.assign(D.BatchQueue.TIMES, { open: 120, init: 120, stall: 150, unwind: 100, tick: 10, slower: 30, faster: 60 });
@@ -249,6 +249,83 @@ for (const [error, kind] of [[http(402), "balance"], [http(429, '{"error":{"code
   await until(() => never.Q.getStatus().mode === "done", "done");
   assert.equal(runs, 6, "three goes per paper");
   assert.match(never.shown[0][2], /标签页被关闭/);
+}
+// ---- What the task window needs --------------------------------------------
+{ // A paper can be moved to the front of those that wait. What runs is not disturbed.
+  const sent = [], e = env({ book: steady(sent, 6) }), id = (n) => e.Q.tasks().find((t) => t.key === "1_" + n).id;
+  e.Q.enqueue([paper(1), paper(2), paper(3), paper(4)]);
+  await until(() => e.state(1) === "running", "running");
+  e.Q.promote(id(4));
+  e.Q.promote(id(3));
+  e.Q.promote(id(1)); // runs already
+  assert.equal(e.Q.tasks().map((t) => t.title).join(), "P1,P3,P4,P2");
+  await until(() => e.Q.getStatus().mode === "done", "done");
+  assert.deepEqual([...new Set(sent)], [1, 3, 4, 2]);
+}
+{ // "Stop all" can be taken back: only what it stopped, not what was stopped before.
+  const sent = [], e = env({ book: steady(sent, 5) });
+  e.Q.enqueue([paper(1), paper(2), paper(3)]);
+  await until(() => sent.length > 1, "requests");
+  e.Q.stopTask(e.Q.tasks()[2].id);
+  e.Q.stop();
+  await until(() => e.Q.getStatus().mode === "stopped", "stopped");
+  assert.equal(e.Q.getStatus().halted, 2);
+  e.Q.stop(); // nothing runs: the offer stays
+  assert.equal(e.Q.resumeHalted(), 2);
+  await until(() => e.Q.getStatus().mode === "done", "done");
+  assert.deepEqual([e.state(1), e.state(2), e.state(3)], ["done", "done", "stopped"]);
+  assert.equal(e.Q.getStatus().halted, 0);
+}
+{ // The remaining time: nothing while there is little to go by, then in proportion. Pages from the cache do not count.
+  let free, step = () => {};
+  const e = env({ book: async (id, { signal, onProgress, onPhase }) => { onPhase("translate"); step = (done, cached) => onProgress({ done, total: 30, cached }); await new Promise((r) => { free = r; signal.addEventListener("abort", r); }); return DONE; } });
+  Object.assign(e.Q.PACE, { least: 4, span: 40 });
+  e.Q.enqueue([paper(1, { totalPages: 30 }), paper(2, { totalPages: 30 }), paper(3, { totalPages: 0 })]);
+  await until(() => e.state(1) === "running" && free, "running");
+  for (let i = 1; i <= 10; i++) step(i, true);
+  await later(60);
+  assert.equal(e.Q.getStatus().left, 0, "cached pages say nothing about the speed");
+  for (let i = 11; i <= 15; i++) { step(i, false); await later(20); }
+  const { left } = e.Q.getStatus(); // 15 pages here, 30 there, 30 for the unknown one, about 25 ms each
+  assert.ok(left > 75 * 15 && left < 75 * 60, String(left));
+  const task = e.Q.tasks()[0];
+  assert.match(e.Q.activityText(task), /^还剩 15 页$/);
+  e.Q.pause();
+  assert.equal(e.Q.getStatus().left, 0, "no promise while paused");
+  e.Q.stop();
+}
+{ // The line of a paper: what is left. A remark stays readable for a while among the ordinary progress.
+  let say, phase;
+  const e = env({ book: async (id, { signal, onStatus, onPhase, onProgress }) => { say = onStatus; phase = onPhase; onProgress({ done: 0, total: 3 }); await new Promise((r) => signal.addEventListener("abort", r)); return { status: "aborted" }; } });
+  e.Q.enqueue([paper(1)]);
+  await until(() => phase, "running");
+  const task = e.Q.tasks()[0], line = () => e.Q.activityText(task);
+  phase("parse");
+  say("PaddleOCR 识别中 24/44");
+  assert.equal(line(), "PaddleOCR 识别中 24/44");
+  assert.equal(JSON.stringify(e.Q.parseProgress(task)), '{"done":24,"total":44}');
+  phase("translate");
+  assert.equal(e.Q.parseProgress(task), null);
+  say("第 2/3 页 · 正在翻译第 1/4 批", { step: true });
+  assert.equal(line(), "还剩 3 页");
+  assert.equal(task.step, "第 2/3 页 · 正在翻译第 1/4 批");
+  say("第 2 页未译完，正在自动重试（2/3）…");
+  say("第 3/3 页", { step: true });
+  assert.match(line(), /正在自动重试/);
+  e.Q.TIMES.said = 5;
+  await later(20);
+  assert.equal(line(), "还剩 3 页");
+  assert.equal(e.Q.pageList([5, 7, 8, 9]), "5, 7-9");
+  e.Q.stop();
+}
+{ // Tidying up can be limited to one kind.
+  const e = env({ book: async (id) => { if (id === 2) throw http(500); return DONE; } });
+  e.Q.enqueue([paper(1), paper(2)]);
+  await until(() => e.Q.getStatus().mode === "done", "done", 5000);
+  e.Q.clearFinished(["done"]);
+  assert.deepEqual([e.state(1), e.state(2)], ["", "failed"]);
+  e.Q.clearFinished();
+  assert.equal(e.Q.tasks().length, 0);
 }
 // ---- Several papers at a time ---------------------------------------------
 /** Like a real run: many requests want to leave at once, at most `limit` may. */

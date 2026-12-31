@@ -61,7 +61,7 @@ const llm = (active, ...list) => ({ "llm.profiles": JSON.stringify(list), "llm.a
   let saved = A.file();
   // Every declared option is there, except bookkeeping and what the active profile already says.
   const missing = [...defaults.keys()].filter((key) => !(key in saved.settings));
-  assert.deepEqual(missing.sort(), ["cache.revision", "lastVersion", "llm.apiKey", "llm.baseURL", "llm.concurrency", "llm.extraHeaders", "llm.jsonMode", "llm.model", "llm.modelOptions", "llm.models", "llm.profiles", "llm.temperature", "sync.lastAt"].sort());
+  assert.deepEqual(missing.sort(), ["cache.revision", "lastVersion", "llm.apiKey", "llm.baseURL", "llm.concurrency", "llm.extraHeaders", "llm.jsonMode", "llm.model", "llm.modelOptions", "llm.models", "llm.profiles", "llm.temperature", "sync.lastAt", "tasks.buttonKnown", "tasks.window"].sort());
   assert.equal(saved.settings["llm.profile:p1"].model, "deepseek-chat");
   assert.equal(saved.settings["llm.profileKeys:p1"].apiKey, "sk-p1");
   assert.equal(fs.statSync(A.path).mode & 0o777, 0o600);

@@ -5,6 +5,7 @@
 		<html:link rel="localization" href="deepread.ftl"/>
 	</linkset>
 
+	<html:nav id="deepread-pref-nav" data-l10n-id="deepread-pref-nav"/>
 	<vbox class="main-section">
 		<!-- Channel 1: reading API -->
 		<groupbox aria-labelledby="deepread-pref-llm-title">
@@ -95,6 +96,13 @@
 				</menulist>
 			</hbox>
 			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-llm-concurrency-hint"/>
+			<hbox align="center" class="deepread-pref-row">
+				<label data-l10n-id="deepread-pref-tasks-parallel" control="deepread-pref-tasks-parallel"/>
+				<menulist id="deepread-pref-tasks-parallel" native="true">
+					<menupopup/>
+				</menulist>
+			</hbox>
+			<html:div class="deepread-pref-hint" data-l10n-id="deepread-pref-tasks-parallel-hint"/>
 			<hbox align="center" class="deepread-pref-row">
 				<label data-l10n-id="deepread-pref-llm-extraheaders" control="deepread-pref-llm-extraheaders"/>
 				<html:input id="deepread-pref-llm-extraheaders" type="text" class="deepread-pref-input" placeholder="{&quot;X-Title&quot;: &quot;hand-fleet-read&quot;}"/>

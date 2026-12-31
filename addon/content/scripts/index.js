@@ -105,15 +105,18 @@
     windows.add(win);
     win.MozXULElement.insertFTLIfNeeded("deepread.ftl");
     DeepRead.ContextMenu?.onWindowLoad(win);
+    DeepRead.TaskUI?.addButton(win);
   };
 
   DeepRead.onMainWindowUnload = function (win) {
     windows.delete(win);
+    DeepRead.TaskUI?.removeButton(win);
   };
 
   DeepRead.shutdown = async function () {
     DeepRead.log("shutting down");
     await DeepRead.BatchQueue?.shutdown();
+    DeepRead.TaskUI?.stop();
     DeepRead.ContextMenu?.unregister();
     DeepRead.Session.destroyAll();
     DeepRead.LLM?.shutdown();

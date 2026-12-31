@@ -45,6 +45,7 @@
       menu.className = "deepread-card-menu";
       menu.id = `deepread-card-menu-${++menuID}`;
       menu.setAttribute("role", "menu");
+      if (items.some((item) => item && item.checked !== undefined)) menu.classList.add("dr-with-marks");
       menu.setAttribute("aria-label", label);
       anchor.setAttribute("aria-expanded", "true");
       anchor.setAttribute("aria-controls", menu.id);
@@ -67,7 +68,10 @@
         const button = doc.createElementNS(NS, "button");
         button.textContent = item.label;
         button.type = "button";
-        button.setAttribute("role", "menuitem");
+        button.setAttribute("role", item.checked === undefined ? "menuitem" : "menuitemcheckbox");
+        if (item.checked !== undefined) button.setAttribute("aria-checked", String(!!item.checked));
+        button.disabled = !!item.disabled;
+        if (item.title) button.title = item.title;
         button.dataset.action = item.id;
         button.tabIndex = -1;
         if (item.danger) button.className = "dr-danger";
@@ -102,7 +106,7 @@
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
         if (!menu.contains(event.target)) return;
         if (event.key === "Tab") { close(); return; }
-        const buttons = [...menu.querySelectorAll("button")];
+        const buttons = [...menu.querySelectorAll("button:enabled")];
         const at = buttons.indexOf(doc.activeElement);
         let next;
         if (event.key === "ArrowDown") next = (at + 1) % buttons.length;
@@ -114,7 +118,7 @@
       const observer = new win.MutationObserver(() => { if (!anchor.isConnected) close(false); });
       observer.observe(doc.documentElement, { childList: true, subtree: true });
       cleanup.push(() => observer.disconnect());
-      menu.querySelector("button")?.focus({ preventScroll: true });
+      menu.querySelector("button:enabled")?.focus({ preventScroll: true });
     },
   };
 })();

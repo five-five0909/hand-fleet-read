@@ -32,8 +32,10 @@
     unwind: 10e3,       // cleaning up after a stop, before the same paper may start again
     tick: 1e3,
     slower: 3e3,        // refusals within this time belong to the same wave
-    faster: 10e3        // without a refusal for so long, a few more requests are tried
+    faster: 10e3,       // without a refusal for so long, a few more requests are tried
+    said: 12e3          // a remark such as "retrying" stays readable for so long among the ordinary progress
   };
+  const PACE = { pages: 60, least: 6, span: 45e3 }; // the last pages the remaining time is estimated from
   const PARALLEL = { min: 1, max: 8, preset: 3 }; // papers at a time; each keeps a PDF tab open
   const KEEP_FINISHED = 100;
   const ACTIVE = new Set(["queued", "running", "interrupted"]);
@@ -356,9 +358,11 @@
     };
   }
 
-  async function inspectAttachments(attachments) {
+  /** `onEach` hears how many were looked at and may return false to end it. */
+  async function inspectAttachments(attachments, onEach = null) {
     const raw = [];
     for (const att of attachments) {
+      if (onEach?.(raw.length) === false) break;
       raw.push(await inspectAttachment(att));
     }
     return dedupeByFingerprint(raw);
@@ -368,7 +372,7 @@
   const tasks = [];
   const listeners = new Set();
   const unwinding = new Map(); // paper key -> a stopped run that is still cleaning up
-  const queue = { paused: false, hold: null, pumping: false, ended: "idle", waiters: new Set(), run: new Set(), lastCause: "", wake() {} };
+  const queue = { paused: false, hold: null, pumping: false, ended: "idle", waiters: new Set(), run: new Set(), lastCause: "", pace: [], halted: new Set(), wake() {} };
   const runs = new Map(); // task id -> { task, controller, order, stalled, requeue, reader, round, lost }, in the order they were started
   const owners = new Map(); // PDF fingerprint -> the run that translates it
   let started = 0, exporting = Promise.resolve();
@@ -485,7 +489,7 @@
   function makeTask(fields) {
     return {
       id: crypto.randomUUID(), key: "", title: "", item: null, restart: false, exportDual: false, source: "background", range: "",
-      state: "queued", phase: "", status: "", note: "", idle: false, pageDone: 0, pageTotal: 0, redone: [], restartAt: 0, failedPages: [], failure: null,
+      state: "queued", phase: "", status: "", said: 0, step: "", note: "", idle: false, pageDone: 0, pageTotal: 0, redone: [], restartAt: 0, failedPages: [], failure: null,
       addedAt: Date.now(), startedAt: 0, finishedAt: 0, activity: 0, gate: null, stop: null, ...fields
     };
   }
@@ -498,10 +502,12 @@
       detail: DeepRead.util.errorDetail(error, { Zotero: Zotero.version, model: cfg.model, parser: DeepRead.prefs?.parserConfig?.().provider, page, time: new Date().toISOString() })
     };
   }
+  /** "5, 7-9" for [5, 7, 8, 9]. */
+  const pageList = (pages) => (pages.length ? DeepRead.PageRange.format(pages.map((page) => page - 1)).replace(/,\s*/gu, ", ") : "");
   const failureText = (task) => {
     const { failure: f, failedPages: pages } = task;
     if (!f) return "";
-    return (pages.length ? tr(`第 ${pages.join(", ")} 页未完成：`, `Pages ${pages.join(", ")} incomplete: `) : "") + f.reason + f.hint + f.note;
+    return (pages.length ? tr(`第 ${pageList(pages)} 页未完成：`, `Pages ${pageList(pages)} incomplete: `) : "") + f.reason + f.hint + f.note;
   };
 
   /** One line about what is going on right now. */
@@ -526,7 +532,25 @@
       const idle = seconds(task.activity);
       if (idle >= 20 && task.phase !== "parse") return tr(`已 ${idle} 秒没有新进展，满 ${TIMES.stall / 60e3} 分钟会自动结束这一篇`, `No progress for ${idle} s; ends by itself after ${TIMES.stall / 60e3} minutes`);
     }
-    return task.status || tr("准备中…", "Preparing…");
+    // Which passage of which page is of no use when several pages run side by side: say what is left.
+    if (task.phase !== "translate" || (task.status && Date.now() - task.said < TIMES.said)) return task.status || tr("准备中…", "Preparing…");
+    const left = task.pageTotal - task.pageDone;
+    return (task.pageTotal && left > 0 ? tr(`还剩 ${left} 页`, `${left} page(s) left`) : tr("正在收尾", "Finishing")) + (active ? tr(` · ${active} 个请求进行中`, ` · ${active} request(s) under way`) : "");
+  }
+  /** Pages read by the parsing service, as it reports them in its status line. */
+  function parseProgress(task) {
+    const [, done, total] = (task.state === "running" && task.phase === "parse" && /(\d+)\s*\/\s*(\d+)/.exec(task.status)) || [];
+    return Number(total) ? { done: Number(done), total: Number(total) } : null;
+  }
+
+  /** Milliseconds until the queue has ended, or 0 while there is nothing to go by. */
+  function timeLeft() {
+    const { pace } = queue;
+    if (queue.paused || pace.length < PACE.least || Date.now() - pace[0] < PACE.span) return 0;
+    const waiting = tasks.filter((task) => task.source === "background" && (task.state === "queued" || task.state === "running"));
+    const known = tasks.filter((task) => task.pageTotal), usual = known.reduce((sum, task) => sum + task.pageTotal, 0) / (known.length || 1);
+    const pages = waiting.reduce((sum, task) => sum + (task.pageTotal ? Math.max(0, task.pageTotal - task.pageDone) : usual), 0);
+    return pages * (Date.now() - pace[0]) / (pace.length - 1);
   }
 
   // ---- Remembering the list ----------------------------------------------
@@ -659,21 +683,25 @@
         const live = () => runs.get(task.id) === run && !controller.signal.aborted;
         work = session.comparison.runBackgroundBook({
           restart: task.restart, redone: new Set(task.redone), since: task.restartAt, signal, gate: task.gate,
-          onPhase: (phase) => { task.phase = phase; touch(task); },
+          onPhase: (phase) => { Object.assign(task, { phase, status: "", step: "" }); touch(task); changed(); },
           onPage: (index) => {
             if (!live() || !task.restart || task.redone.includes(index)) return;
             task.redone.push(index);
             scheduleSave();
           },
-          onProgress: ({ done, total }) => {
+          onProgress: ({ done, total, cached = false }) => {
             if (!live()) return;
             if (done !== task.pageDone) touch(task);
+            if (done > task.pageDone && !cached) queue.pace = [...queue.pace, Date.now()].slice(-PACE.pages);
             Object.assign(task, { pageDone: done, pageTotal: total });
             changed();
           },
-          onStatus: (text) => {
-            if (!live() || !text || text === task.status) return;
-            task.status = text;
+          // `step`: ordinary progress. Anything else is worth reading.
+          onStatus: (text, { step = false } = {}) => {
+            const quiet = step && task.phase === "translate";
+            if (!live() || !text || text === (quiet ? task.step : task.status)) return;
+            if (quiet) task.step = text;
+            else Object.assign(task, { status: text, said: Date.now() });
             touch(task);
             changed();
           }
@@ -721,7 +749,7 @@
     run.ended = new Promise((resolve) => { run.end = resolve; });
     runs.set(task.id, run);
     task.gate = makeGate(task, run);
-    Object.assign(task, { state: "running", phase: "open", status: "", note: "", idle: false, startedAt: Date.now(), finishedAt: 0, failure: null, failedPages: [] });
+    Object.assign(task, { state: "running", phase: "open", status: "", step: "", note: "", idle: false, startedAt: Date.now(), finishedAt: 0, failure: null, failedPages: [] });
     touch(task);
     changed({ save: true });
     tick();
@@ -804,6 +832,7 @@
 
   function hold(failure) {
     queue.paused = true;
+    queue.pace = [];
     queue.hold = failure;
     // Requests under way are still used. The others would meet the same cause.
     for (const run of runs.values()) if (run.task.state === "running") run.requeue = true;
@@ -838,6 +867,7 @@
   async function pump() {
     if (queue.pumping) return queue.wake();
     queue.pumping = true;
+    queue.pace = [];
     queue.ended = "";
     try {
       for (;;) {
@@ -924,6 +954,7 @@
   function pause() {
     if (!queue.pumping || queue.paused) return;
     queue.paused = true;
+    queue.pace = [];
     changed();
   }
   function release() {
@@ -953,8 +984,21 @@
     if (!tasks.some((t) => t.state === "queued")) release(); // nothing left to wait for
   }
   function stop() {
-    for (const task of tasks.filter((t) => t.source === "background" && (t.state === "queued" || t.state === "running"))) stopTask(task.id);
+    const list = tasks.filter((t) => t.source === "background" && (t.state === "queued" || t.state === "running"));
+    if (list.length) queue.halted = new Set(list.map((task) => task.id));
+    for (const task of list) stopTask(task.id);
     release();
+  }
+  /** What "stop all" ended and nobody has gone on with: one click brings it back. */
+  const halted = () => tasks.filter((task) => task.state === "stopped" && queue.halted.has(task.id));
+  const resumeHalted = () => retry(halted().map((task) => task.id));
+  /** Before everything else that waits. */
+  function promote(id) {
+    const task = find(id);
+    if (task?.state !== "queued") return;
+    const first = tasks.findIndex((t) => t.state === "queued");
+    tasks.splice(first, 0, ...tasks.splice(tasks.indexOf(task), 1));
+    changed({ save: true });
   }
   const oldest = () => [...runs.values()].find((run) => run.task.state === "running")?.task || null;
   const skipCurrent = () => stopTask(oldest()?.id);
@@ -977,8 +1021,8 @@
     tasks.splice(tasks.indexOf(task), 1);
     changed({ save: true });
   }
-  function clearFinished() {
-    for (const task of tasks.filter((t) => !ACTIVE.has(t.state))) tasks.splice(tasks.indexOf(task), 1);
+  function clearFinished(states = null) {
+    for (const task of tasks.filter((t) => !ACTIVE.has(t.state) && (!states || states.includes(t.state)))) tasks.splice(tasks.indexOf(task), 1);
     changed({ save: true });
   }
 
@@ -1110,6 +1154,7 @@
       totalCount: run.length, currentIndex: Math.max(0, shown ? run.indexOf(shown) : run.length - count("queued")),
       completed: run.filter((task) => task.state === "done" && !task.idle).length,
       skipped: run.filter((task) => task.state === "done" && task.idle).length + count("stopped"),
+      stopped: count("stopped"), halted: halted().length, left: timeLeft(),
       failed: bad.length, failedMessages: bad.map(failureText),
       queued: count("queued"), running: count("running"), requests: pool.active, requestLimit: room(), slowed: !!pool.cut, pageDone: shown?.pageDone || 0, pageTotal: shown?.pageTotal || 0
     };
@@ -1127,18 +1172,19 @@
     notifyTimer = 0;
     tasks.length = 0;
     queue.run.clear();
+    queue.halted.clear();
     queue.ended = "idle";
     DeepRead.TaskUI?.shutdown();
     await pending;
   }
 
   DeepRead.BatchQueue = {
-    TIMES, PARALLEL, papersAtOnce, setPapersAtOnce, get running() { return runs.size; }, tasks: () => [...tasks], find, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    activityText, failureText, failureOf, currentConfigLabel, displayTitle, activeWindow,
+    TIMES, PACE, PARALLEL, papersAtOnce, setPapersAtOnce, get running() { return runs.size; }, tasks: () => [...tasks], find, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    activityText, parseProgress, pageList, failureText, failureOf, currentConfigLabel, displayTitle, activeWindow,
     resolveAttachments, collectCollectionItems, dedupeByFingerprint, summarizeStatuses, statusLabel, inspectAttachment, inspectAttachments,
     translateOne, retranslateOne, openAndCompare, exportItemDual, enqueue, track, pageFailed, itemOf,
     showPreflightDialog: (options) => DeepRead.TaskUI.preflight(options),
-    pause, resume, stop, stopTask, skipCurrent, retry, retryFailed, remove, clearFinished,
+    pause, resume, stop, stopTask, skipCurrent, promote, resumeHalted, activeFor, retry, retryFailed, remove, clearFinished,
     restore, resumeInterrupted, dismissInterrupted, getStatus, shutdown
   };
 })();

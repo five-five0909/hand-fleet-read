@@ -79,6 +79,10 @@ deepread-pref-llm-concurrency-32 =
 deepread-pref-llm-concurrency-64 =
     .label = 64 (fastest)
 deepread-pref-llm-concurrency-hint = Translation requests sent at the same time. Higher is faster, up to your provider's limit. Lower it if you see HTTP 429.
+deepread-pref-tasks-parallel = Papers at a time
+deepread-pref-tasks-parallel-hint = How many papers of a batch are translated side by side. They share the concurrency above, the first one started comes first. Each takes the memory of a PDF tab.
+deepread-pref-nav =
+    .aria-label = Sections
 deepread-pref-llm-extraheaders = Extra headers (JSON, optional)
 
 deepread-pref-parser-provider = Parser service
