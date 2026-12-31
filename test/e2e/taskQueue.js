@@ -78,14 +78,14 @@ E2E.run = async function () {
     await settled();
     check("checking it costs nothing and settles it", (await sent()) === paid && task(A).idle && (await entry(A)).status === "done", task(A).note);
 
-    // 3. A wrong key: held at the first paper, all kept; continues after the fix.
+    // 3. A wrong key: held at once, both papers under way are kept (each has sent a few requests by then); continues after the fix.
     await set("401");
     let before = await sent();
     await add([B, C]);
     await until(() => Q.getStatus().hold, "hold");
     await sleep(1200);
     const wasted = (await sent()) - before;
-    check("a wrong key stops the queue instead of failing every paper", mode() === "paused" && task(B).state === "queued" && task(C).state === "queued" && wasted <= 8, { wasted });
+    check("a wrong key stops the queue instead of failing every paper", mode() === "paused" && task(B).state === "queued" && task(C).state === "queued" && wasted <= 16, { wasted });
     check("the prompt says what is wrong and where to fix it", /API Key 无效/.test(popText("held")) && !!doc.querySelector('.dr-task-pop [data-action="settings"]') && /2 篇都还在/.test(popText("held")));
     check("the key is not in the copied details", !Q.getStatus().hold.detail.includes("test-key") && Q.getStatus().hold.detail.includes("401"), Q.getStatus().hold.detail);
     await shot(win, "held");

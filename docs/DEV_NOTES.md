@@ -419,8 +419,17 @@ Three more entries in `DeepRead.Modules.LIST` (prefs `view.skim`, `view.lookup`,
 `services/batchQueue.js` holds the list and runs it, `reader/taskUI.js` shows it (window `content/tasks.xhtml`, card,
 prompts, dialogs). States and their exits are listed at the top of `batchQueue.js`.
 
-- **Requests** of a task pass its `gate` (`translationTransport(limit, signal, gate)`): `wait()` holds them while the
-  queue is paused, `begin()/end()` count them for the "waiting for the model" line and the stall check.
+- **Requests** of a task pass its `gate` (`translationTransport(limit, signal, gate)`): `wait()` holds the page loop while the
+  queue is paused, `begin()/end()` take and return a place in the pool that all papers of the queue share, and count
+  for the "waiting for the model" line and the stall check. The pool never exceeds `llm.concurrency` and serves the paper
+  that was started first. A 429 halves it (`slower`), 10 s without one adds a quarter.
+- **Several papers** (`tasks.parallel`, 3 by default). Six papers of 9-15 pages, a model of the usual speed, 64 requests: 121 s one
+  after the other (18 requests in use on average), 71 s with 2, 57 s with 3, 53 s with 5, 49 s with 8; memory at most 1.4, 1.6, 1.8,
+  2.5 and 2.3 GB. Pages of figures share the OCR workers, exports run one at a time, and a second entry with the same PDF waits
+  for the first (`alone`). When the queue is held, the other runs finish the requests under way and go back to the queue
+  (`requeue`): they would go on with the old settings.
+- **Connections**: Gecko opens 6 to a server, and over HTTP/1.1 (`http://`, or no ALPN) each carries one request.
+  `LLM.allowConnections` raises that in the default branch while the plugin runs.
 - **Pause between requests, not between pages.** Simulated with 4 pages side by side and 8 requests at a time: 0 more
   requests after a pause and quiet after 7 s, against 34 more requests and 34 s when only the page loop waits.
 - **Time limits** (`TIMES`): opening took 0.6 s for both a 4 page and a 1500 page PDF, so 60 s is generous. The stall limit
@@ -437,5 +446,5 @@ prompts, dialogs). States and their exits are listed at the top of `batchQueue.j
   never settle; `Session._gone` rejects instead.
 - **Errors** are put into words only in `util.describeError` (`hold` = every paper would fail) and `util.errorDetail`
   (redacted original).
-- Tests: `test/taskQueue.test.mjs`; `test/e2e/taskQueue.js` and `test/e2e/tabUnload.js` with `node test/build-task-pdfs.mjs DIR` (`DEEPREAD_E2E_DIR`) and
+- Tests: `test/taskQueue.test.mjs`; `test/e2e/taskQueue.js`, `test/e2e/parallelQueue.js` and `test/e2e/tabUnload.js` with `node test/build-task-pdfs.mjs DIR` (`DEEPREAD_E2E_DIR`) and
   `node test/fake-faults.mjs --port N` (`E2E_LLM_URL=http://127.0.0.1:N/v1`).

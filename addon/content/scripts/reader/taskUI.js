@@ -148,11 +148,16 @@
     doc.title = tr("翻译任务 · hand-fleet-read", "Translation tasks · hand-fleet-read");
     const summary = el(doc, "div", { class: "dr-tasks-summary", role: "status" });
     const actions = el(doc, "div", { class: "dr-task-actions" });
+    const { min, max } = Q().PARALLEL;
+    const less = el(doc, "button", { type: "button", class: "dr-task-btn", "data-action": "fewer", "aria-label": tr("少一篇", "One less"), onclick: () => Q().setPapersAtOnce(Q().papersAtOnce() - 1) }, "−");
+    const more = el(doc, "button", { type: "button", class: "dr-task-btn", "data-action": "more", "aria-label": tr("多一篇", "One more"), onclick: () => Q().setPapersAtOnce(Q().papersAtOnce() + 1) }, "+");
+    const number = el(doc, "span", { class: "dr-tasks-number", "aria-live": "polite" });
+    const parallel = el(doc, "div", { class: "dr-tasks-parallel", role: "group" }, el(doc, "span", {}, tr("同时翻译", "At a time")), less, number, more);
     const holdText = el(doc, "span"), holdActions = el(doc, "div", { class: "dr-task-actions" });
     const hold = el(doc, "div", { class: "dr-tasks-hold", role: "alert" }, holdText, holdActions);
     const list = el(doc, "ul", { class: "dr-tasks-list" });
     const empty = el(doc, "div", { class: "dr-tasks-empty" }, tr("还没有翻译任务。在文献上点右键，选「hand-fleet-read → 翻译全文」。", "No translation tasks yet. Right-click a paper and choose hand-fleet-read → Translate PDF."));
-    doc.body.replaceChildren(el(doc, "div", { class: "dr-tasks-bar" }, summary, actions), hold, list, empty);
+    doc.body.replaceChildren(el(doc, "div", { class: "dr-tasks-bar" }, summary, parallel, actions), hold, list, empty);
     const rows = new Map();
     const order = { running: 0, queued: 1, interrupted: 2 };
     const render = () => {
@@ -162,7 +167,15 @@
       const count = (...states) => tasks.filter((t) => states.includes(t.state)).length;
       const parts = [[count("running"), tr("正在翻译", "running")], [count("queued"), tr("排队", "waiting")], [count("interrupted"), tr("上次未完成", "unfinished")],
         [count("failed", "partial"), tr("没译完", "incomplete")], [count("done"), tr("完成", "done")], [count("stopped"), tr("已停止", "stopped")]];
-      setText(summary, parts.filter(([n]) => n).map(([n, label]) => `${label} ${n}`).join(" · "));
+      if (status.running) parts.push([`${status.requests}/${status.requestLimit}`, tr("请求", "requests")]);
+      setText(summary, parts.filter(([n]) => n).map(([n, label]) => `${label} ${n}`).join(" · ") + (status.slowed ? tr("（模型服务限流，已自动放慢）", " (slowed down: the service limits requests)") : ""));
+      const atOnce = Q().papersAtOnce();
+      setText(number, tr(`${atOnce} 篇`, String(atOnce)));
+      less.disabled = atOnce <= min;
+      more.disabled = atOnce >= max;
+      const about = tr(`最多同时翻译几篇。所有文献合起来仍不超过设置里的「并发数」（现在 ${status.requestLimit} 个请求），先开始的优先；每篇会占用一个 PDF 标签页的内存。`,
+        `How many papers are translated at a time. Together they keep to the concurrency in the settings (now ${status.requestLimit} requests); the first one started comes first. Each takes the memory of a PDF tab.`);
+      if (parallel.title !== about) parallel.title = about;
       const going = status.mode === "running" || paused;
       setActions(actions, [
         going && (paused ? { id: "resume", label: tr("继续", "Resume"), primary: true, run: () => Q().resume() } : { id: "pause", label: tr("暂停", "Pause"), run: () => Q().pause() }),
@@ -233,32 +246,38 @@
     if (!doc) return;
     if (!card.node?.isConnected) card.node = buildCard(doc);
     const { node } = card;
-    const single = status.totalCount === 1, at = Math.min(status.currentIndex + 1, status.totalCount);
+    const single = status.totalCount === 1, several = going && status.running > 1, ended = status.totalCount - status.queued - status.running;
+    const at = Math.min(status.currentIndex + 1, status.totalCount);
     const [label, tone] = mode === "paused" ? [status.hold ? tr("已暂停 · 需要处理", "Paused · action needed") : tr("已暂停", "Paused"), status.hold ? "dr-error" : "dr-paused"]
+      : several ? [tr(`同时翻译 ${status.running} 篇`, `${status.running} at a time`), ""]
       : going ? [single ? tr("后台翻译", "Translating") : tr(`批量 ${at}/${status.totalCount}`, `Batch ${at}/${status.totalCount}`), ""]
         : status.failed ? [tr("完成（有失败）", "Done w/ errors"), "dr-error"] : mode === "stopped" ? [tr("已停止", "Stopped"), "dr-paused"] : [tr("已完成", "Done"), "dr-done"];
-    setText(node.badge, card.collapsed && going && status.pageTotal ? `${label} · ${status.pageDone}/${status.pageTotal}` : label);
+    setText(node.badge, card.collapsed && several ? `${label} · ${ended}/${status.totalCount}` : card.collapsed && going && status.pageTotal ? `${label} · ${status.pageDone}/${status.pageTotal}` : label);
     setClass(node.badge, ("dr-batch-badge " + tone).trim());
     setClass(node, "dr-batch-card" + (card.collapsed ? " dr-collapsed" : ""));
     for (const part of [node.name, node.fold, node.sub, node.actions]) show(part, !card.collapsed);
     show(node.bar, !card.collapsed && going);
     if (card.collapsed) return;
-    const name = going ? task?.title || tr(`还有 ${status.queued} 篇在等`, `${status.queued} waiting`)
+    const name = several ? tr(`已结束 ${ended}/${status.totalCount} 篇 · 排队 ${status.queued} 篇`, `${ended}/${status.totalCount} ended · ${status.queued} waiting`) : going ? task?.title || tr(`还有 ${status.queued} 篇在等`, `${status.queued} waiting`)
       : tr(`完成 ${status.completed} · 跳过 ${status.skipped} · 没译完 ${status.failed}`, `Done ${status.completed} · Skipped ${status.skipped} · Incomplete ${status.failed}`);
     setText(node.name, name);
     if (node.name.title !== name) node.name.title = name;
     const pages = status.pageTotal ? tr(`${status.pageDone}/${status.pageTotal} 页 · `, `${status.pageDone}/${status.pageTotal} · `) : "";
     const last = going ? null : Q().tasks().filter((t) => t.finishedAt).sort((a, b) => b.finishedAt - a.finishedAt)[0];
-    setText(node.sub, going ? (status.hold ? status.hold.reason + status.hold.hint : task ? pages + Q().activityText(task) : "")
+    // Shares of all papers: one page number for several of them would jump back and forth.
+    const under = several ? Q().tasks().filter((t) => t.state === "running" && t.source === "background") : [];
+    setText(node.sub, several && !status.hold ? under.map((t) => `${t.title.length > 26 ? t.title.slice(0, 25) + "…" : t.title}${t.pageTotal ? ` ${t.pageDone}/${t.pageTotal}` : ""}`).join("\n")
+      : going ? (status.hold ? status.hold.reason + status.hold.hint : task ? pages + Q().activityText(task) : "")
       : single && last ? (last.idle ? tr("这篇之前已经全部译完，没有重复翻译。", "This paper was already complete; nothing was translated again.") : "") : "");
     show(node.sub, !!node.sub.textContent);
-    const width = (status.pageTotal ? Math.min(100, Math.round(status.pageDone * 100 / status.pageTotal)) : 4) + "%";
+    const whole = several && (ended + under.reduce((sum, t) => sum + (t.pageTotal ? Math.min(1, t.pageDone / t.pageTotal) : 0), 0)) / status.totalCount;
+    const width = (several ? Math.max(2, Math.round(whole * 100)) : status.pageTotal ? Math.min(100, Math.round(status.pageDone * 100 / status.pageTotal)) : 4) + "%";
     if (node.fill.style.width !== width) node.fill.style.width = width;
     const list = { id: "list", label: tr("任务列表", "Task list"), run: () => openWindow() };
     setActions(node.actions, going ? [
       mode === "paused" ? { id: "resume", label: tr("继续", "Resume"), primary: true, run: () => Q().resume() } : { id: "pause", label: tr("暂停", "Pause"), run: () => Q().pause() },
       status.hold?.action === "settings" && { id: "settings", label: tr("打开设置", "Settings"), run: openSettings },
-      !single && task && { id: "skip", label: tr("跳过这篇", "Skip"), run: () => Q().skipCurrent() },
+      !single && !several && task && { id: "skip", label: tr("跳过这篇", "Skip"), run: () => Q().skipCurrent() },
       { id: "stop", label: single ? tr("停止", "Stop") : tr("全部停止", "Stop all"), run: () => Q().stop() }, list
     ] : [
       status.failed > 0 && { id: "retry", label: tr("重试没译完的", "Retry incomplete"), primary: true, run: () => Q().retryFailed() }, list,
@@ -302,7 +321,7 @@
     if (!pops.has("failed")) recent.length = 0;
     recent.push(task.id);
     const list = recent.map((id) => Q().find(id)).filter((t) => t && ["failed", "partial"].includes(t.state));
-    const others = Q().getStatus().queued;
+    const now = Q().getStatus(), others = now.queued + now.running;
     const goesOn = others ? { muted: tr(`其余 ${others} 篇继续翻译，不受影响。`, `The other ${others} paper(s) continue.`) } : null;
     const tasks = { id: "list", label: tr("任务列表", "Task list"), run: () => openWindow(win) };
     if (list.length > 1) {

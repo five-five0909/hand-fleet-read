@@ -1,5 +1,5 @@
 /* OpenAI-compatible Chat Completions client. License: AGPL-3.0-or-later */
-/* global DeepRead, fetch, AbortController, TextDecoder, setTimeout, clearTimeout */
+/* global DeepRead, Services, fetch, AbortController, TextDecoder, setTimeout, clearTimeout */
 
 DeepRead.LLM = (function () {
   const DEFAULT_TIMEOUT_MS = 240000;
@@ -23,6 +23,30 @@ DeepRead.LLM = (function () {
   function isConfigured(config) {
     const c = cfgOf(config) || {};
     return !!(String(c.baseURL || "").trim() && String(c.model || "").trim());
+  }
+
+  /**
+   * Gecko opens 6 connections to a server and 32 to a proxy. Over HTTP/1.1 each carries one request, so with a
+   * higher concurrency the others would wait inside Zotero, with their time running. Raised for as long as the
+   * plugin runs, in the default branch: nothing is written to the profile, and a value of the user's own wins.
+   */
+  const CONNECTIONS = ["server", "proxy"].map((end) => "network.http.max-persistent-connections-per-" + end);
+  const connections = new Map(); // preference -> its value before
+  function allowConnections(wanted) {
+    if (typeof Services === "undefined" || !Services.prefs?.getDefaultBranch) return;
+    const defaults = Services.prefs.getDefaultBranch("");
+    for (const name of CONNECTIONS) {
+      try {
+        const now = defaults.getIntPref(name);
+        if (now >= wanted) continue;
+        if (!connections.has(name)) connections.set(name, now);
+        defaults.setIntPref(name, wanted);
+      } catch (e) { DeepRead.log("Could not raise the number of connections", String(e)); }
+    }
+  }
+  function shutdown() {
+    for (const [name, value] of connections) try { Services.prefs.getDefaultBranch("").setIntPref(name, value); } catch {}
+    connections.clear();
   }
 
   function abortError() {
@@ -122,9 +146,11 @@ DeepRead.LLM = (function () {
    * `handle(response, ctx)` consumes a successful response and returns the result;
    * it runs while the timeout is still armed.
    */
-  async function request({ body, config, signal, timeoutMs, responseFormat }, handle) {
+  async function request({ body, config, signal, timeoutMs, responseFormat, onLimited }, handle) {
     const url = `${config.baseURL}/chat/completions`;
     const headers = buildHeaders(config);
+    // Twice: a paper in the reader can be translated beside the queue, each with this many requests.
+    allowConnections((Number(config.concurrency) || 1) * 2);
     const modelKey = `${config.baseURL}\n${config.model}`;
     const terminalTool = body.tool_choice?.type === "function" && !!responseFormat;
     // PDF translation has a complete schema. Honour the selected response mode
@@ -229,6 +255,7 @@ DeepRead.LLM = (function () {
           continue;
         }
       }
+      if (status === 429) onLimited?.();
       if (status === 429 && rateRetries < 3) {
         rateRetries++;
         const wait = retryAfterMs(response);
@@ -352,13 +379,14 @@ DeepRead.LLM = (function () {
   /**
    * One whole reply. With `onText` it is streamed where the service can do that: onText gets the text of the
    * reply, or of its tool call, as it grows. Nothing else changes, and a new try starts from the beginning.
+   * `onLimited` is called whenever the service refuses the request because there are too many (429).
    */
   async function complete(opts = {}) {
     const config = cfgOf(opts.config), modelKey = `${config.baseURL}\n${config.model}`;
     const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
     const ask = (streamed) => {
       const body = baseBody(config, opts, streamed);
-      return request({ body, config, signal: opts.signal, timeoutMs, responseFormat: opts.responseFormat }, async (response) => {
+      return request({ body, config, signal: opts.signal, timeoutMs, responseFormat: opts.responseFormat, onLimited: opts.onLimited }, async (response) => {
         const whole = !body.stream || /\bjson\b/i.test(response.headers?.get?.("content-type") || "");
         const raw = whole ? await response.json() : await gather(response, opts.onText);
         const message = raw && raw.choices && raw.choices[0] && raw.choices[0].message;
@@ -526,5 +554,5 @@ DeepRead.LLM = (function () {
     }
   }
 
-  return { complete, stream, testConnection, listModels, modelCatalog, batchLimits, isConfigured, EFFORTS, CONTEXT_CHOICES, formatTokens, effortLabel, _modeCache: modeCache };
+  return { complete, stream, shutdown, testConnection, listModels, modelCatalog, batchLimits, isConfigured, EFFORTS, CONTEXT_CHOICES, formatTokens, effortLabel, _modeCache: modeCache };
 })();

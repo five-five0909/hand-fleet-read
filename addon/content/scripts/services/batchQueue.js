@@ -1,15 +1,19 @@
 /*
  * The list of translation tasks: what runs in the background, what waits, how it ended.
- * One paper at a time. reader/taskUI.js shows it.
+ * Several papers at a time (tasks.parallel). reader/taskUI.js shows it.
  *
  *   state        meaning                           leaves through
  *   queued       waits for its turn                its turn, stop
- *   running      being translated                  end, stop, a cause that hits every paper (back to queued)
+ *   running      being translated                  end, stop, a cause that hits every paper (it and the others back to queued)
  *   interrupted  Zotero was closed before the end  resume, stop
  *   done         every page is translated          retranslate, remove
  *   partial      some pages are missing            retry, remove
  *   failed       nothing new was translated        retry, remove
  *   stopped      ended by the user                 resume, remove
+ *
+ * A paper goes through its steps by itself: open, parse, terms, pages, export. What they share is the pool of
+ * model requests: all papers together keep to the limit in the settings, and the paper started first is served
+ * first. The next ones use what it leaves free, so none waits for a service that has nothing to do.
  *
  * Pausing belongs to the queue, not to a paper: no request leaves until it is resumed; replies
  * already paid for are still saved. Every wait ends by itself (TIMES) and at once on stop.
@@ -26,8 +30,11 @@
     stall: 300e3,       // no reply, no page, nothing: longer than the 240 s one request may take
     parse: 31 * 60e3,   // the parsing services end themselves after 30 minutes
     unwind: 10e3,       // cleaning up after a stop, before the same paper may start again
-    tick: 1e3
+    tick: 1e3,
+    slower: 3e3,        // refusals within this time belong to the same wave
+    faster: 10e3        // without a refusal for so long, a few more requests are tried
   };
+  const PARALLEL = { min: 1, max: 8, preset: 3 }; // papers at a time; each keeps a PDF tab open
   const KEEP_FINISHED = 100;
   const ACTIVE = new Set(["queued", "running", "interrupted"]);
 
@@ -361,8 +368,10 @@
   const tasks = [];
   const listeners = new Set();
   const unwinding = new Map(); // paper key -> a stopped run that is still cleaning up
-  const queue = { paused: false, hold: null, pumping: false, ended: "idle", waiters: new Set(), run: new Set(), lastCause: "" };
-  let current = null; // { task, controller, stalled }
+  const queue = { paused: false, hold: null, pumping: false, ended: "idle", waiters: new Set(), run: new Set(), lastCause: "", wake() {} };
+  const runs = new Map(); // task id -> { task, controller, order, stalled, requeue, reader, round, lost }, in the order they were started
+  const owners = new Map(); // PDF fingerprint -> the run that translates it
+  let started = 0, exporting = Promise.resolve();
   let closed = false; // after shutdown nothing may overwrite the saved list
   let win = null, notifyTimer = 0, tickTimer = 0, saveTimer = 0, saving = Promise.resolve();
 
@@ -382,31 +391,95 @@
     }, 40);
   }
 
-  /** What a running task is waiting for, and whether requests may leave. */
-  function makeGate(task, pausable) {
+  // ---- Requests of all papers ---------------------------------------------
+  const pool = { active: 0, waiting: [], cut: 0, at: 0 };
+  const requestLimit = () => Math.max(1, Math.floor(Number(DeepRead.prefs?.llmConfig?.().concurrency) || 8));
+  const room = () => Math.min(pool.cut || Infinity, requestLimit());
+
+  function admit() {
+    while (!queue.paused && pool.active < room()) {
+      let next = null;
+      for (const entry of pool.waiting) if (!entry.run.requeue && (!next || entry.run.order < next.run.order)) next = entry;
+      if (!next) return;
+      pool.waiting.splice(pool.waiting.indexOf(next), 1);
+      pool.active++;
+      next.go(true);
+    }
+  }
+  /** Resolves to true with a place in the pool, or to false when the run was ended first. */
+  function place(run, signal) {
+    return new Promise((resolve) => {
+      if (signal?.aborted) return resolve(false);
+      const quit = () => { pool.waiting.splice(pool.waiting.indexOf(entry), 1); entry.go(false); };
+      const entry = { run, go: (granted) => { signal?.removeEventListener("abort", quit); resolve(granted); } };
+      signal?.addEventListener("abort", quit, { once: true });
+      pool.waiting.push(entry);
+      admit();
+    });
+  }
+  function leave() {
+    pool.active--;
+    if (pool.cut && Date.now() - pool.at > TIMES.faster) {
+      pool.cut += Math.max(1, pool.cut >> 2);
+      pool.at = Date.now();
+      if (pool.cut >= requestLimit()) pool.cut = 0;
+    }
+    admit();
+  }
+  /** The service refused a request because there were too many. Returns false when there is only one left. */
+  function slower() {
+    if (Date.now() - pool.at < TIMES.slower && pool.cut) return true;
+    const now = Math.min(room(), Math.max(1, pool.active));
+    if (now <= 1) return false;
+    pool.cut = Math.max(1, now >> 1);
+    pool.at = Date.now();
+    DeepRead.log?.(`Too many requests for the service; going on with ${pool.cut}`);
+    changed();
+    return true;
+  }
+
+  /** What a running task is waiting for, and whether requests may leave. `run`: a paper of the queue; none for a run in the reader. */
+  function makeGate(task, run = null) {
     const open = new Map();
     let id = 0;
-    return {
+    const gate = {
       sent: 0,
+      held: 0, // requests that wait for a place in the pool
       get active() { return open.size; },
       get oldest() { return open.size ? Math.min(...open.values()) : 0; },
+      /** Until the queue is no longer paused. */
       wait(signal) {
-        if (!pausable || !queue.paused || signal?.aborted) return Promise.resolve();
+        if (!run || !(queue.paused || run.requeue) || signal?.aborted) return Promise.resolve();
         return new Promise((resolve) => {
           const go = () => { queue.waiters.delete(go); signal?.removeEventListener("abort", go); resolve(); };
           queue.waiters.add(go);
           signal?.addEventListener("abort", go, { once: true });
         }).then(() => this.wait(signal));
       },
-      begin() {
+      /** Before a request leaves. Resolves to its number, or to 0 when the run was ended meanwhile. */
+      async begin(signal) {
+        if (run) {
+          this.held++;
+          const granted = await place(run, signal);
+          this.held--;
+          if (granted && signal?.aborted) leave();
+        }
+        if (signal?.aborted) return 0;
         this.sent++;
         open.set(++id, Date.now());
         touch(task);
         changed();
         return id;
       },
-      end(request) { open.delete(request); touch(task); changed(); }
+      end(request) {
+        if (!open.delete(request)) return;
+        if (run) leave();
+        touch(task);
+        changed();
+      }
     };
+    if (run) gate.slower = slower;
+    return gate;
   }
 
   function makeTask(fields) {
@@ -449,6 +522,7 @@
           (waited >= 90 ? tr("。模型较慢，可停止后调低思考强度或换模型", ". It is slow; try a lower reasoning effort or another model") : "");
       }
     } else {
+      if (gate?.held) return tr(`并发数 ${room()} 已用满，前面的文献让出名额后继续`, `All ${room()} requests are in use by the papers before it`);
       const idle = seconds(task.activity);
       if (idle >= 20 && task.phase !== "parse") return tr(`已 ${idle} 秒没有新进展，满 ${TIMES.stall / 60e3} 分钟会自动结束这一篇`, `No progress for ${idle} s; ends by itself after ${TIMES.stall / 60e3} minutes`);
     }
@@ -508,23 +582,53 @@
     clearTimeout(tickTimer);
     if (!tasks.some((task) => task.state === "running")) return;
     tickTimer = setTimeout(tick, TIMES.tick);
-    const idle = !!current && !current.task.gate.active;
-    // The tab is gone. Pages already read are finished first and a parser still at work is let
-    // finish too: both are paid for. Then the paper is opened again.
-    if (idle && current.reader && current.task.phase !== "parse" && isGone(current.reader)) current.round?.abort();
-    if (idle && !queue.paused) {
-      const { task } = current;
-      if (Date.now() - task.activity > (task.phase === "parse" ? TIMES.parse : TIMES.stall)) {
-        current.stalled = true;
-        current.controller.abort();
+    for (const run of [...runs.values()]) {
+      const { task } = run, busy = task.phase === "parse";
+      if (task.gate.active) continue;
+      // Pages already read are finished first and a parser still at work is let finish too: both are paid for.
+      if (run.requeue) {
+        // The queue is held for a reason that hits every paper: this one goes back to it, with the settings of then.
+        if (!busy && task.phase !== "export") run.controller.abort();
+        continue;
+      }
+      // The tab is gone. The paper is opened again.
+      if (run.reader && !busy && isGone(run.reader)) run.round?.abort();
+      if (queue.paused || task.gate.held || run.follows) continue;
+      if (Date.now() - task.activity > (busy ? TIMES.parse : TIMES.stall)) {
+        run.stalled = true;
+        run.controller.abort();
       }
     }
     changed();
   }
 
-  /** One go at a paper with one tab. Sets `current.lost` when that tab disappeared underneath. */
-  async function translate(task, controller) {
-    const round = new AbortController(), { signal } = round, target = activeWindow(win), run = current;
+  /**
+   * Two entries can hold the same PDF. One after the other, the second finds everything translated; side by
+   * side both would be paid for. So the second waits until the first has ended.
+   */
+  async function alone(run, reader, signal) {
+    if (DeepRead.prefs?.get?.("cache.shareByFingerprint") === false) return;
+    let prints = [];
+    try { prints = Array.from((reader._iframeWindow?.wrappedJSObject || reader._iframeWindow).PDFViewerApplication.pdfDocument.fingerprints || []); } catch {}
+    const print = String(prints[0] || "");
+    if (!print) return;
+    try {
+      while (owners.has(print) && owners.get(print) !== run) {
+        run.follows = owners.get(print);
+        run.task.status = tr(`和《${run.follows.task.title}》是同一个 PDF，等它译完直接用，不重复翻译`, `Same PDF as “${run.follows.task.title}”; waiting to use its text`);
+        changed();
+        await limited(run.follows.ended, { signal });
+      }
+    } finally {
+      run.follows = null;
+      touch(run.task);
+    }
+    owners.set(print, run);
+  }
+
+  /** One go at a paper with one tab. Sets `run.lost` when that tab disappeared underneath. */
+  async function translate(run) {
+    const { task, controller } = run, round = new AbortController(), { signal } = round, target = activeWindow(win);
     const forward = () => round.abort();
     controller.signal.addEventListener("abort", forward, { once: true });
     if (controller.signal.aborted) round.abort();
@@ -551,7 +655,8 @@
         if (!session) throw new Error(tr("无法初始化阅读器会话", "Could not initialize reader session"));
         await limited(session.init(), { signal, ms: TIMES.init });
         session.comparison ||= new DeepRead.ParallelReader(session);
-        const live = () => current?.controller === controller;
+        await alone(run, handle.reader, signal);
+        const live = () => runs.get(task.id) === run && !controller.signal.aborted;
         work = session.comparison.runBackgroundBook({
           restart: task.restart, redone: new Set(task.redone), since: task.restartAt, signal, gate: task.gate,
           onPhase: (phase) => { task.phase = phase; touch(task); },
@@ -601,12 +706,21 @@
     const finished = tasks.filter((t) => !ACTIVE.has(t.state)).sort((a, b) => b.finishedAt - a.finishedAt);
     for (const old of finished.slice(KEEP_FINISHED)) tasks.splice(tasks.indexOf(old), 1);
     changed({ save: true });
+    queue.wake();
   }
+  /** Back to the queue: what is saved is kept, the rest is done when it goes on. */
+  function putBack(task, failure = null) {
+    Object.assign(task, { state: "queued", phase: "", status: "", failure });
+    changed({ save: true });
+  }
+  const outageOf = (failure) => (["network", "server", "limit", "parser-server", "parser-limit"].includes(failure.kind) ? failure.kind : "");
 
   async function runTask(task) {
     const controller = new AbortController();
-    current = { task, controller, stalled: false };
-    task.gate = makeGate(task, true);
+    const run = { task, controller, order: ++started, stalled: false, requeue: false, follows: null, reader: null, round: null, lost: false };
+    run.ended = new Promise((resolve) => { run.end = resolve; });
+    runs.set(task.id, run);
+    task.gate = makeGate(task, run);
     Object.assign(task, { state: "running", phase: "open", status: "", note: "", idle: false, startedAt: Date.now(), finishedAt: 0, failure: null, failedPages: [] });
     touch(task);
     changed({ save: true });
@@ -619,9 +733,9 @@
       for (let round = 1, idle = 0; ; round++) {
         const before = task.gate.sent;
         let problem = null;
-        try { result = await translate(task, controller); } catch (error) { problem = error; }
+        try { result = await translate(run); } catch (error) { problem = error; }
         if (controller.signal.aborted) throw problem || abortError();
-        const lost = (current.lost || problem?.kind === "closed") && result?.status !== "done";
+        const lost = (run.lost || problem?.kind === "closed") && result?.status !== "done";
         if (!problem && !lost) break;
         if (!lost && !(problem?.settingsChanged && round < 5)) throw problem;
         idle = task.gate.sent > before ? 0 : idle + 1;
@@ -635,6 +749,7 @@
       if (result.status === "aborted") throw abortError();
       if (result.status === "partial") {
         const failure = failureOf(result.error, { title: task.title, page: result.failedPages.join(", ") });
+        if (run.requeue && outageOf(failure)) return putBack(task);
         if (result.stoppedEarly) failure.hint += tr("连续几页都失败，已提前结束这一篇。", " Several pages in a row failed, so the rest of this paper was not tried.");
         // Pages without any text are no achievement.
         finish(task, result.visited > (result.originals || 0) ? "partial" : "failed", { failure, failedPages: result.failedPages });
@@ -647,7 +762,10 @@
         task.status = tr("正在导回双语 PDF 附件…", "Attaching bilingual PDF…");
         touch(task);
         changed();
-        try { await limited(exportItemDual(task.item, win), { signal: controller.signal, ms: TIMES.parse }); }
+        // One at a time: it draws every page in an open view.
+        const turn = exporting.then(() => (controller.signal.aborted ? null : exportItemDual(task.item, win)));
+        exporting = turn.catch(() => {});
+        try { await limited(turn, { signal: controller.signal, ms: TIMES.parse }); }
         catch (error) {
           if (controller.signal.aborted) throw error;
           // The translation itself is complete; only the attachment is missing.
@@ -656,67 +774,90 @@
       }
       finish(task, "done");
     } catch (error) {
-      if (controller.signal.aborted && !current.stalled) {
-        if (task.state === "running") finish(task, "stopped");
+      if (controller.signal.aborted && !run.stalled) {
+        if (task.state === "running") {
+          if (run.requeue) putBack(task);
+          else finish(task, "stopped");
+        }
         return;
       }
-      const reason = current.stalled ? Object.assign(new Error("No progress"), { kind: "stalled" }) : error;
+      const reason = run.stalled ? Object.assign(new Error("No progress"), { kind: "stalled" }) : error;
       const failure = failureOf(reason, { title: task.title });
       if (failure.hold) {
         // Every paper would fail like this one. Keep them all and wait for the user.
-        Object.assign(task, { state: "queued", phase: "", status: "", failure });
+        putBack(task, failure);
         hold(failure);
         return;
       }
+      // The queue is held for this already.
+      if (run.requeue && outageOf(failure)) return putBack(task);
       finish(task, "failed", { failure });
       failed(task);
     } finally {
-      current = null;
+      runs.delete(task.id);
+      for (const [print, owner] of owners) if (owner === run) owners.delete(print);
       task.gate = null;
+      run.end();
+      queue.wake();
     }
   }
 
   function hold(failure) {
     queue.paused = true;
     queue.hold = failure;
+    // Requests under way are still used. The others would meet the same cause.
+    for (const run of runs.values()) if (run.task.state === "running") run.requeue = true;
     changed({ save: true });
-    DeepRead.TaskUI?.held(failure, tasks.filter((task) => task.state === "queued").length, activeWindow(win));
+    DeepRead.TaskUI?.held(failure, tasks.filter((task) => task.state === "queued" || runs.get(task.id)?.requeue).length, activeWindow(win));
   }
 
   function failed(task) {
     DeepRead.TaskUI?.failed(task, activeWindow(win));
     // Two papers in a row that could not reach the service: the third would not either.
-    const outage = ["network", "server", "limit", "parser-server", "parser-limit"].includes(task.failure.kind) ? task.failure.kind : "";
+    const outage = outageOf(task.failure);
     const repeated = outage && outage === queue.lastCause;
     queue.lastCause = outage;
-    if (repeated && tasks.some((t) => t.state === "queued")) {
+    if (repeated && tasks.some((t) => t.state === "queued" || (t.state === "running" && t.source === "background"))) {
       queue.lastCause = "";
       hold({ ...task.failure, hint: tr("连续两篇都因为这个失败，剩下的先留着。", "Two papers in a row failed like this; the others are kept.") + task.failure.hint });
     }
   }
 
+  const papersAtOnce = () => {
+    const n = Math.round(Number(DeepRead.prefs?.get?.("tasks.parallel")));
+    return n >= PARALLEL.min ? Math.min(PARALLEL.max, n) : PARALLEL.preset;
+  };
+  function setPapersAtOnce(n) {
+    DeepRead.prefs.set("tasks.parallel", Math.max(PARALLEL.min, Math.min(PARALLEL.max, Math.round(n))));
+    queue.wake(); // More start now. With fewer, those that run are finished first.
+    changed();
+  }
+  /** The next paper. One that is being translated already, here or in the reader, has to end first. */
+  const nextTask = () => tasks.find((task) => task.state === "queued" && !tasks.some((other) => other.key === task.key && other.state === "running"));
+
   async function pump() {
-    if (queue.pumping) return;
+    if (queue.pumping) return queue.wake();
     queue.pumping = true;
     queue.ended = "";
     try {
       for (;;) {
-        while (queue.paused && tasks.some((t) => t.state === "queued")) await new Promise((resolve) => {
-          const go = () => { queue.waiters.delete(go); resolve(); };
-          queue.waiters.add(go);
-        });
-        const task = tasks.find((t) => t.state === "queued");
-        if (!task) break;
-        await runTask(task).catch((e) => {
-          DeepRead.log?.("Task failed unexpectedly", String(e));
-          finish(task, "failed", { failure: failureOf(e) });
-        });
+        while (!queue.paused && runs.size < papersAtOnce()) {
+          const task = nextTask();
+          if (!task) break;
+          runTask(task).catch((e) => {
+            DeepRead.log?.("Task failed unexpectedly", String(e));
+            finish(task, "failed", { failure: failureOf(e) });
+          });
+        }
+        if (!runs.size && !tasks.some((task) => task.state === "queued")) break;
+        await new Promise((resolve) => { queue.wake = resolve; });
       }
     } finally {
       queue.pumping = false;
       queue.paused = false;
       queue.hold = null;
       queue.lastCause = "";
+      pool.cut = 0;
       DeepRead.TaskUI?.dismissHeld();
       const run = tasks.filter((task) => queue.run.has(task.id));
       queue.ended = run.length && run.every((task) => task.state === "stopped") ? "stopped" : "done";
@@ -787,6 +928,8 @@
   }
   function release() {
     for (const go of [...queue.waiters]) go();
+    admit();
+    queue.wake();
   }
   function resume() {
     if (!queue.paused) return;
@@ -794,17 +937,17 @@
     queue.hold = null;
     DeepRead.TaskUI?.dismissHeld();
     for (const task of tasks) if (task.state === "queued") task.failure = null;
-    if (current) touch(current.task);
+    for (const { task } of runs.values()) touch(task);
     release();
     changed();
   }
 
-  /** Stops one paper; the queue goes on with the next. */
+  /** Stops one paper; the others go on. */
   function stopTask(id) {
     const task = find(id);
     if (!task || !ACTIVE.has(task.state)) return;
     if (task.source === "reader") return task.stop?.();
-    const running = current?.task === task ? current.controller : null;
+    const running = runs.get(id)?.controller;
     finish(task, "stopped");
     running?.abort();
     if (!tasks.some((t) => t.state === "queued")) release(); // nothing left to wait for
@@ -813,7 +956,8 @@
     for (const task of tasks.filter((t) => t.source === "background" && (t.state === "queued" || t.state === "running"))) stopTask(task.id);
     release();
   }
-  const skipCurrent = () => current && stopTask(current.task.id);
+  const oldest = () => [...runs.values()].find((run) => run.task.state === "running")?.task || null;
+  const skipCurrent = () => stopTask(oldest()?.id);
 
   /** Runs tasks again. A retranslation goes on where it ended instead of starting over. */
   function retry(ids) {
@@ -864,7 +1008,7 @@
       key, item: session.item, title: displayTitle(session.item), source: "reader", range, restart, restartAt: restart ? Date.now() : 0, state: "running", phase: "translate",
       status: tr("正在阅读器中翻译", "Translating in the reader"), pageTotal: total, startedAt: Date.now(), activity: Date.now(), stop: halt
     });
-    task.gate = makeGate(task, false);
+    task.gate = makeGate(task);
     tasks.push(task);
     const unpin = session.reader ? pin(session.reader) : null;
     changed({ save: true });
@@ -960,14 +1104,14 @@
     const run = tasks.filter((task) => queue.run.has(task.id));
     const count = (...states) => run.filter((task) => states.includes(task.state)).length;
     const bad = run.filter((task) => ["failed", "partial"].includes(task.state));
-    const shown = current?.task || null;
+    const shown = oldest();
     return {
       mode: mode(), hold: queue.hold, current: shown,
       totalCount: run.length, currentIndex: Math.max(0, shown ? run.indexOf(shown) : run.length - count("queued")),
       completed: run.filter((task) => task.state === "done" && !task.idle).length,
       skipped: run.filter((task) => task.state === "done" && task.idle).length + count("stopped"),
       failed: bad.length, failedMessages: bad.map(failureText),
-      queued: count("queued"), pageDone: shown?.pageDone || 0, pageTotal: shown?.pageTotal || 0
+      queued: count("queued"), running: count("running"), requests: pool.active, requestLimit: room(), slowed: !!pool.cut, pageDone: shown?.pageDone || 0, pageTotal: shown?.pageTotal || 0
     };
   }
 
@@ -976,7 +1120,7 @@
     const pending = closed ? null : save();
     closed = true;
     for (const task of tasks.filter((t) => t.source === "background" && ACTIVE.has(t.state))) task.state = "interrupted";
-    current?.controller.abort();
+    for (const run of runs.values()) run.controller.abort();
     release();
     clearTimeout(tickTimer);
     clearTimeout(notifyTimer);
@@ -989,7 +1133,7 @@
   }
 
   DeepRead.BatchQueue = {
-    TIMES, tasks: () => [...tasks], find, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    TIMES, PARALLEL, papersAtOnce, setPapersAtOnce, get running() { return runs.size; }, tasks: () => [...tasks], find, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     activityText, failureText, failureOf, currentConfigLabel, displayTitle, activeWindow,
     resolveAttachments, collectCollectionItems, dedupeByFingerprint, summarizeStatuses, statusLabel, inspectAttachment, inspectAttachments,
     translateOne, retranslateOne, openAndCompare, exportItemDual, enqueue, track, pageFailed, itemOf,

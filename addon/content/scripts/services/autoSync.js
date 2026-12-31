@@ -135,7 +135,9 @@
       checked.set(id, Date.now());
       schedule(id, 0);
       let limit;
-      await Promise.race([flush(), new Promise((resolve) => { limit = setTimeout(resolve, TIMES.wait); })]);
+      // A run for another paper may be under way; this one is in the next.
+      const mine = (async () => { if (current) await current; await flush(); })();
+      await Promise.race([mine, new Promise((resolve) => { limit = setTimeout(resolve, TIMES.wait); })]);
       clearTimeout(limit);
     },
     /** Called by the store after each write. */

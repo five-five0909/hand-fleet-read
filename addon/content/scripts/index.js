@@ -116,6 +116,7 @@
     await DeepRead.BatchQueue?.shutdown();
     DeepRead.ContextMenu?.unregister();
     DeepRead.Session.destroyAll();
+    DeepRead.LLM?.shutdown();
     DeepRead.UI.closeAll();
     DeepRead.Toolbar.unregister();
     for (const win of windows) {

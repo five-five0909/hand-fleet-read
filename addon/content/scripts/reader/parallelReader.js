@@ -49,10 +49,6 @@
     return best.count >= 7 ? best.rgb : null;
   }
 
-  /**
-   * Sends translation requests, at most `limit` at a time. `gate` belongs to a task in the task list:
-   * it holds requests back while the queue is paused and knows what is still being waited for.
-   */
   /** The strips between the printed lines of one passage. Tips of letters reach into them. */
   function lineGaps(rects, angle) {
     if (angle !== 0 || rects.length < 2) return [];
@@ -68,24 +64,38 @@
     return gaps;
   }
 
+  /**
+   * Sends translation requests, at most `limit` at a time. `gate` belongs to a task in the task list: it knows
+   * what is still being waited for. For a paper of the queue it also holds requests back while that is paused,
+   * and keeps all papers together to the limit.
+   */
   function translationTransport(limit, signal, gate = null) {
     let slots = limit;
     const config = DeepRead.prefs.llmConfig();
     const waiting = [];
-    const request = async (options) => {
+    const once = async (options) => {
       if (slots) slots--;
       else await new Promise((resolve) => waiting.push(resolve));
-      let sent = null;
+      let sent = 0;
       try {
-        await gate?.wait(signal);
+        sent = await gate?.begin(signal);
         if (signal.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
-        sent = gate?.begin();
-        return await DeepRead.LLM.complete({ ...options, config });
+        return await DeepRead.LLM.complete({ ...options, config, ...(gate?.slower ? { onLimited: gate.slower } : {}) });
       } finally {
         if (sent) gate.end(sent);
         const next = waiting.shift();
         if (next) next();
         else slots++;
+      }
+    };
+    // Several papers at a time can be too much for a service that would have managed one. That is no reason
+    // to give up pages: fewer requests leave, and the refused one is sent again.
+    const request = async (options) => {
+      for (let tries = 1; ; tries++) {
+        try { return await once(options); } catch (error) {
+          if (error?.status !== 429 || !gate?.slower || tries > 8 || signal.aborted || DeepRead.util.describeError(error).hold || !gate.slower()) throw error;
+          await DeepRead.Retry.pause(Math.min(10, tries * 2) * 1000, signal);
+        }
       }
     };
     // A job keeps the settings it began with. Whatever changes meanwhile is for the next one.

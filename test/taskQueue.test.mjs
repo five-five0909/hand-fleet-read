@@ -11,13 +11,13 @@ const until = async (fn, label, ms = 3000) => {
 const DONE = { status: "done", visited: 3, failedPages: [] };
 const http = (status, body = "") => Object.assign(new Error(`LLM HTTP ${status} : ${body}`), { status, body });
 
-function env({ open, book = async () => DONE, files = new Map(), infos = {} } = {}) {
+function env({ open, book = async () => DONE, files = new Map(), infos = {}, parallel = 1, limit = 8, prints = {} } = {}) {
   const toasts = [], shown = [], asked = [], closed = [], opened = [];
-  const reader = (id) => ({ itemID: id, type: "pdf", tabID: "tab" + id, _iframeWindow: { PDFViewerApplication: { pdfDocument: { numPages: 3 } } } });
-  const prefs = { "llm.apiKey": "secret-key-123" };
+  const reader = (id) => ({ itemID: id, type: "pdf", tabID: "tab" + id, _iframeWindow: { PDFViewerApplication: { pdfDocument: { numPages: 3, fingerprints: prints[id] ? [prints[id]] : [] } } } });
+  const prefs = { "tasks.parallel": parallel, "llm.apiKey": "secret-key-123" };
   const D = {
     version: "test", log() {}, bilingual: (zh) => zh, t: (k) => k,
-    prefs: { get: (k) => prefs[k], language: () => "zh", parserConfig: () => ({ provider: "builtin" }), llmConfig: () => ({ model: "m", extraHeaders: {} }) },
+    prefs: { get: (k) => prefs[k], set: (k, v) => { prefs[k] = v; }, language: () => "zh", parserConfig: () => ({ provider: "builtin" }), llmConfig: () => ({ model: "m", extraHeaders: {}, concurrency: limit }) },
     Store: { latestFingerprint: async () => "" },
     Editions: { progress: async ({ key }) => infos[key] || { translatedPages: 0, totalPages: 0, fingerprint: "" } },
     LLM: { isConfigured: () => env.configured !== false },
@@ -42,7 +42,7 @@ function env({ open, book = async () => DONE, files = new Map(), infos = {} } = 
   for (const file of ["util.js", "services/retry.js", "services/batchQueue.js"]) vm.runInContext(fs.readFileSync(root + file, "utf8"), scope, { filename: file });
   D.util.errorDetail = D.util.errorDetail.bind(D.util);
   D.Retry.DELAYS.fill(2);
-  Object.assign(D.BatchQueue.TIMES, { open: 120, init: 120, stall: 150, unwind: 100, tick: 10 });
+  Object.assign(D.BatchQueue.TIMES, { open: 120, init: 120, stall: 150, unwind: 100, tick: 10, slower: 30, faster: 60 });
   const Q = D.BatchQueue;
   return { D, Q, toasts, shown, asked, closed, opened, files, prefs, state: (id) => Q.tasks().filter((t) => t.key === "1_" + id).map((t) => t.state).join() };
 }
@@ -52,7 +52,8 @@ const steady = (sent, pages = 40, ms = 8) => async (id, { signal, gate, onProgre
   for (let i = 0; i < pages; i++) {
     await gate.wait(signal);
     if (signal.aborted) return { status: "aborted" };
-    const r = gate.begin();
+    const r = await gate.begin(signal);
+    if (!r) return { status: "aborted" };
     sent.push(id);
     await later(ms);
     gate.end(r);
@@ -237,7 +238,7 @@ for (const [error, kind] of [[http(402), "balance"], [http(429, '{"error":{"code
 { // The PDF tab disappears halfway: the paper is opened again. If that never helps, it ends with an explanation.
   let runs = 0;
   const gone = () => Object.assign(new Error("The PDF tab was closed"), { kind: "closed", noRetry: true });
-  const e = env({ book: async (id, { gate }) => { const r = gate.begin(); gate.end(r); if (++runs < 4) throw gone(); return DONE; } });
+  const e = env({ book: async (id, { gate }) => { const r = await gate.begin(); gate.end(r); if (++runs < 4) throw gone(); return DONE; } });
   e.Q.enqueue([paper(1)]);
   await until(() => e.state(1) === "done", "done");
   assert.equal(runs, 4);
@@ -248,5 +249,144 @@ for (const [error, kind] of [[http(402), "balance"], [http(429, '{"error":{"code
   await until(() => never.Q.getStatus().mode === "done", "done");
   assert.equal(runs, 6, "three goes per paper");
   assert.match(never.shown[0][2], /标签页被关闭/);
+}
+// ---- Several papers at a time ---------------------------------------------
+/** Like a real run: many requests want to leave at once, at most `limit` may. */
+const wide = (log, { requests = 12, ms = 12 } = {}) => async (id, { signal, gate, onProgress }) => {
+  let done = 0;
+  await Promise.all(Array.from({ length: requests }, async () => {
+    const r = await gate.begin(signal);
+    if (!r) return;
+    log.active++; log.max = Math.max(log.max, log.active); log.sent.push(id);
+    await later(ms);
+    log.active--; gate.end(r);
+    onProgress({ done: ++done, total: requests });
+  }));
+  return signal.aborted ? { status: "aborted" } : { status: "done", visited: requests, failedPages: [] };
+};
+const newLog = () => ({ active: 0, max: 0, sent: [] });
+{ // Three side by side; together they keep to the limit, which is used up, and the first one goes first.
+  const log = newLog(), e = env({ book: wide(log), parallel: 3, limit: 5 });
+  let most = 0;
+  e.Q.subscribe(() => { most = Math.max(most, e.Q.getStatus().running); });
+  e.Q.enqueue([1, 2, 3, 4, 5].map((id) => paper(id)));
+  await until(() => log.sent.length >= 5, "requests");
+  assert.deepEqual([1, 2, 3, 4, 5].map(e.state), ["running", "running", "running", "queued", "queued"]);
+  assert.match(e.Q.activityText(e.Q.tasks()[2]), /并发数 5 已用满/);
+  assert.deepEqual([e.Q.getStatus().requests, e.Q.getStatus().requestLimit], [5, 5]);
+  await until(() => e.Q.getStatus().mode === "done", "done");
+  assert.deepEqual([most, log.max, log.sent.length, e.Q.getStatus().completed], [3, 5, 60, 5]);
+  assert.ok(log.sent.slice(0, 12).every((id) => id === 1), "what the first paper leaves free is for the others, not the other way round");
+}
+{ // Waiting for a place among the requests is not a stall.
+  const log = newLog(), e = env({ book: wide(log, { requests: 30, ms: 12 }), parallel: 2, limit: 1 });
+  e.Q.enqueue([paper(1), paper(2)]);
+  await until(() => e.Q.getStatus().mode === "done", "done", 5000);
+  assert.deepEqual([e.state(1), e.state(2), log.max], ["done", "done", 1]);
+}
+{ // The number can be changed while they run: more start at once, with fewer nobody is thrown out.
+  const log = newLog(), e = env({ book: wide(log, { ms: 40 }), parallel: 1 });
+  const states = () => [1, 2, 3, 4].map(e.state).join();
+  e.Q.enqueue([1, 2, 3, 4].map((id) => paper(id)));
+  await until(() => log.sent.length, "requests");
+  assert.equal(states(), "running,queued,queued,queued");
+  e.Q.setPapersAtOnce(3);
+  await until(() => states() === "running,running,running,queued", "two more");
+  e.Q.setPapersAtOnce(0);
+  assert.equal(e.Q.papersAtOnce(), 1);
+  await later(20);
+  assert.equal(states(), "running,running,running,queued");
+  e.Q.stopTask(e.Q.tasks()[1].id);
+  await later(20);
+  assert.equal(states(), "running,stopped,running,queued", "stopping one leaves the others alone");
+  await until(() => e.Q.getStatus().mode === "done", "done");
+  assert.equal(states(), "done,stopped,done,done");
+  e.Q.setPapersAtOnce(99);
+  assert.equal(e.Q.papersAtOnce(), 8);
+}
+{ // Pause and stop reach all of them.
+  const log = newLog(), e = env({ book: wide(log, { requests: 40 }), parallel: 3, limit: 4 });
+  e.Q.enqueue([1, 2, 3, 4].map((id) => paper(id)));
+  await until(() => log.sent.length > 4, "requests");
+  e.Q.pause();
+  await later(30);
+  const at = log.sent.length;
+  await later(200); // longer than a stall
+  assert.deepEqual([log.sent.length, log.active, [1, 2, 3, 4].map(e.state).join()], [at, 0, "running,running,running,queued"]);
+  e.Q.resume();
+  await until(() => log.sent.length > at, "going on");
+  e.Q.stop();
+  await until(() => e.Q.getStatus().mode === "stopped", "stopped");
+  await later(20);
+  assert.deepEqual([[1, 2, 3, 4].map(e.state).join(), e.Q.getStatus().requests], ["stopped,stopped,stopped,stopped", 0]);
+}
+{ // A bad key with several under way: one prompt that counts all, nothing failed. What is under way is still used,
+  // and after the fix no run goes on with the old key.
+  let key = "old";
+  const sent = [], e = env({ parallel: 3, book: async (id, { signal, gate }) => {
+    const mine = key; // a run keeps the settings it began with
+    for (let i = 0; i < 4; i++) {
+      const r = await gate.begin(signal);
+      if (!r) return { status: "aborted" };
+      sent.push([id, mine]);
+      await later(id === 1 ? 5 : 50);
+      gate.end(r);
+      if (mine === "old" && id === 1) throw http(401);
+    }
+    return DONE;
+  } });
+  e.Q.enqueue([1, 2, 3, 4, 5].map((id) => paper(id)));
+  await until(() => e.Q.getStatus().hold, "held");
+  assert.deepEqual(e.shown, [["held", "key", 5]]);
+  key = "new";
+  e.Q.resume(); // at once, while the others are still waiting for their replies
+  const from = sent.length;
+  await until(() => e.Q.getStatus().mode === "done", "done");
+  assert.deepEqual([[1, 2, 3, 4, 5].map(e.state).join(), e.shown.length], ["done,done,done,done,done", 1]);
+  assert.ok(sent.slice(from).every(([, used]) => used === "new"), "nothing leaves with the old key");
+}
+{ // The service is down: two papers are reported, those beside them go back to the queue.
+  const e = env({ parallel: 3, book: async (id) => { await later(id * 5); throw new Error("LLM network error: NetworkError when attempting to fetch resource."); } });
+  e.Q.enqueue([1, 2, 3, 4].map((id) => paper(id)));
+  await until(() => e.Q.getStatus().hold && e.Q.running === 0, "held");
+  assert.deepEqual([1, 2, 3, 4].map(e.state), ["failed", "failed", "queued", "queued"]);
+  e.Q.stop();
+}
+{ // The same PDF twice: the second waits for the first instead of paying again. Another one is not held up.
+  const from = [], e = env({ parallel: 3, prints: { 1: "same", 2: "same", 3: "other" }, book: async (id) => { from.push([id, e.state(1)]); await later(80); return DONE; } });
+  e.Q.enqueue([1, 2, 3].map((id) => paper(id)));
+  await until(() => from.length === 2, "two runs");
+  assert.match(e.Q.activityText(e.Q.tasks()[1]), /同一个 PDF/);
+  await until(() => e.Q.getStatus().mode === "done", "done");
+  assert.deepEqual(from, [[1, "running"], [3, "running"], [2, "done"]]);
+}
+{ // Retranslating a paper that is being translated waits for its end, however many may run.
+  const seen = [], e = env({ parallel: 3, book: async (id, o) => { seen.push(["in", o.restart]); await later(30); seen.push(["out", o.restart]); return DONE; } });
+  e.Q.enqueue([paper(1)]);
+  await until(() => seen.length, "running");
+  e.Q.enqueue([paper(1)], { restart: true });
+  await until(() => e.Q.getStatus().mode === "done", "done");
+  assert.deepEqual(seen, [["in", false], ["out", false], ["in", true], ["out", true]]);
+  // The same behind a run in the reader.
+  const run = e.Q.track({ item: { ...paper(2).item, getField: () => "P2" } }, { total: 3, stop() {} });
+  e.Q.enqueue([paper(2)], { restart: true });
+  await later(30);
+  assert.deepEqual([seen.length, e.state(2)], [4, "running,queued"]);
+  run.finish({ state: "done" });
+  await until(() => seen.length === 6, "its turn");
+  await until(() => e.Q.getStatus().mode === "done", "done");
+}
+{ // Too many requests for the service: fewer leave, once per wave; without refusals it goes back up.
+  const log = newLog(), after = [];
+  const e = env({ parallel: 2, limit: 16, book: async (id, { signal, gate }) => {
+    if (id === 1) { await later(20); assert.equal(gate.slower(), true); gate.slower(); after.push(e.Q.getStatus().requestLimit); }
+    return wide(log, { requests: 80, ms: 8 })(id, { signal, gate, onProgress() {} });
+  } });
+  e.Q.enqueue([paper(1), paper(2)]);
+  await until(() => after.length, "refusal");
+  assert.deepEqual([...after, e.Q.getStatus().slowed], [8, true]);
+  await until(() => !e.Q.getStatus().slowed && log.sent.length, "back to the full number");
+  await until(() => e.Q.getStatus().mode === "done", "done");
+  assert.equal(log.sent.length, 160);
 }
 console.log("PASS taskQueue");

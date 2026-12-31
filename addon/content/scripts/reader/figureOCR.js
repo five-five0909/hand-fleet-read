@@ -575,18 +575,18 @@
   }
 
   // Each page read takes a worker of its own with a lot of memory, and many pages are translated at once.
-  // Counted for each open paper: pages of a closed one may never be finished.
-  const PAGES_AT_ONCE = 4, reading = new WeakMap();
+  // Counted for each open paper: pages of a closed one may never be finished. Papers translated side by side share it.
+  const reading = new WeakMap();
+  const pagesAtOnce = () => Math.max(1, Math.min(4, Math.floor(6 / Math.max(1, DeepRead.BatchQueue?.running || 1))));
   async function inTurn(session, read) {
     if (!reading.has(session)) reading.set(session, { active: 0, waiting: [] });
     const turn = reading.get(session);
-    if (turn.active >= PAGES_AT_ONCE) await new Promise((next) => turn.waiting.push(next));
+    if (turn.active >= pagesAtOnce()) await new Promise((next) => turn.waiting.push(next));
     else turn.active++;
     try { return await read(); }
     finally {
-      const next = turn.waiting.shift();
-      if (next) next();
-      else turn.active--;
+      turn.active--;
+      while (turn.waiting.length && turn.active < pagesAtOnce()) { turn.active++; turn.waiting.shift()(); }
     }
   }
 
