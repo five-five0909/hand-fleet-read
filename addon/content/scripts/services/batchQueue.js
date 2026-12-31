@@ -281,6 +281,29 @@
     };
   }
 
+  const unloadedTab = (tabs, id) => tabs?._tabs?.find((tab) => tab.type === "reader-unloaded" && tab.data?.itemID === id) || null;
+
+  /** Opens a paper in a tab without selecting it: the user stays where they are. */
+  async function openQuietly(attachment, tabs) {
+    // After a restart every tab is empty until it is selected. Zotero.Reader.open() selects such a tab and
+    // returns nothing, so it is filled here the way Zotero does it.
+    const tab = unloadedTab(tabs, attachment.id);
+    if (!tab) return Zotero.Reader.open(attachment.id, null, { openInWindow: false, openInBackground: true });
+    const type = tab.type;
+    tab.type = "reader-loading";
+    try {
+      const reader = await Zotero.Reader.open(attachment.id, null, {
+        tabID: tab.id, title: tab.title, tabIndex: tabs._tabs.indexOf(tab), secondViewState: tab.data.secondViewState,
+        allowDuplicate: true, preventJumpback: true, openInWindow: false, openInBackground: true
+      });
+      reader._initPromise?.then(() => tabs.markAsLoaded?.(tab.id)).catch(() => {});
+      return reader;
+    } catch (error) {
+      if (tab.type === "reader-loading") tab.type = type;
+      throw error;
+    }
+  }
+
   async function waitForReaderReady(reader, signal = null) {
     const app = () => (reader._iframeWindow?.wrappedJSObject || reader._iframeWindow)?.PDFViewerApplication;
     await limited(reader._initPromise, { signal, ms: TIMES.open });
@@ -298,21 +321,16 @@
     if (existing) {
       const unpin = pin(existing);
       try { await waitForReaderReady(existing, signal); } catch (error) { unpin(); throw error; }
-      return { reader: existing, temporary: false, prevTabID: null, unpin };
+      return { reader: existing, temporary: false, unpin };
     }
     const tabs = win?.Zotero_Tabs;
-    const prevTabID = tabs?.selectedID || null;
     // An unloaded tab of the user's is loaded again in place; it is not ours to close.
     const theirs = !!tabs?._tabs?.some((tab) => tab.data?.itemID === attachment.id);
-    // Ensure focus stays strictly on the library tab even on Zotero builds
-    // that ignore the background flag.
-    const keepFocus = () => { if (prevTabID && tabs?.selectedID !== prevTabID) try { tabs.select(prevTabID); } catch {} };
-    const opening = Promise.resolve(Zotero.Reader.open(attachment.id, null, { openInWindow: false, background: true }));
+    const opening = openQuietly(attachment, tabs);
     let reader = null, unpin = null;
     try {
       reader = await limited(opening, { signal, ms: TIMES.open });
       unpin = pin(reader);
-      keepFocus();
       await waitForReaderReady(reader, signal);
     } catch (error) {
       // Nobody waits for this tab any more, whenever it appears.
@@ -320,8 +338,7 @@
       if (!theirs) opening.then((late) => closeTemporaryReader(late, win), () => {});
       throw error;
     }
-    keepFocus();
-    return { reader, temporary: !theirs, prevTabID, unpin };
+    return { reader, temporary: !theirs, unpin };
   }
 
   function closeTemporaryReader(reader, win) {
@@ -861,8 +878,12 @@
     queue.wake(); // More start now. With fewer, those that run are finished first.
     changed();
   }
-  /** The next paper. One that is being translated already, here or in the reader, has to end first. */
-  const nextTask = () => tasks.find((task) => task.state === "queued" && !tasks.some((other) => other.key === task.key && other.state === "running"));
+  /**
+   * The next paper. One that is being translated already, here or in the reader, has to end first, and so has a
+   * stopped run of it: the end of that run would be taken for the end of the new one.
+   */
+  const nextTask = () => tasks.find((task) => task.state === "queued" && ![...runs.values()].some((run) => run.task.key === task.key)
+    && !tasks.some((other) => other.key === task.key && other.state === "running"));
 
   async function pump() {
     if (queue.pumping) return queue.wake();
@@ -1086,7 +1107,12 @@
   async function openAndCompare(attachment, preferredWin = null) {
     const target = activeWindow(preferredWin);
     try {
-      const reader = await limited(Zotero.Reader.open(attachment.id, null, { openInWindow: false }), { ms: TIMES.open });
+      let reader = await limited(Zotero.Reader.open(attachment.id, null, { openInWindow: false }), { ms: TIMES.open });
+      // Nothing is returned for a tab that Zotero has yet to load; it is selected and on its way.
+      for (const start = Date.now(); !(reader ||= findOpenReader(attachment.id));) {
+        if (Date.now() - start > TIMES.open) throw openTimeout();
+        await new Promise((r) => setTimeout(r, 60));
+      }
       await waitForReaderReady(reader);
       const session = DeepRead.Session.forReader(reader);
       if (!session) return;
@@ -1115,10 +1141,6 @@
       if (!wasOpen) {
         const btn = handle.reader._iframeWindow?.document?.querySelector(".dr-parallel-button") || null;
         await comparison.open(btn);
-        // Keep focus on the library tab even while exporting.
-        if (handle.prevTabID && win?.Zotero_Tabs?.selectedID !== handle.prevTabID) {
-          try { win.Zotero_Tabs.select(handle.prevTabID); } catch {}
-        }
       }
       const indices = Array.from({ length: comparison.count }, (_, i) => i);
       const desc = DeepRead.ParallelExport.description(comparison, indices, "parallel", false);

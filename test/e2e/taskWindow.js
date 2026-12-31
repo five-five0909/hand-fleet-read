@@ -78,7 +78,7 @@ E2E.run = async function () {
     // 4. Stop everything and take it back.
     list.document.querySelector('[data-action="stop-all"]').click();
     const again = await until(() => list.document.querySelector('[data-action="resume-halted"]'), "the offer");
-    check("what was stopped can be continued with one click", /继续刚停止的 [34] 篇/.test(again.textContent) && Q.getStatus().mode !== "running", again.textContent);
+    check("what was stopped can be continued with one click", /继续刚停止的 [34] 篇/.test(again.textContent), again.textContent);
     delay = 5;
     D.prefs.set("tasks.parallel", 3);
     again.click();

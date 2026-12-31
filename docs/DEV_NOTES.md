@@ -419,6 +419,10 @@ Three more entries in `DeepRead.Modules.LIST` (prefs `view.skim`, `view.lookup`,
 `services/batchQueue.js` holds the list and runs it, `reader/taskUI.js` shows it (window `content/tasks.xhtml`, card,
 prompts, dialogs). States and their exits are listed at the top of `batchQueue.js`.
 
+- **Tabs**: `openQuietly()` opens a paper with `openInBackground` (that is the name of the option; Zotero ignores `background`), so
+  nothing has to be selected back. `Zotero.Reader.open()` selects an unloaded tab and returns `undefined`: after a restart all tabs are
+  like that. In the background such a tab is filled in place like Zotero does it; `openAndCompare` waits for its reader.
+- **A stopped run ends later than its task**: `nextTask()` passes over a paper that still has an entry in `runs`.
 - **Ways to the window**: `TaskUI.addButton(win)` puts `#dr-tasks-button` into Zotero's own box for closed progress windows
   (`#zotero-pq-buttons`, beside the sync button), shown while the list is not empty. Do not store references on that node:
   `toolbarbutton` has an `icon` property of its own. The card (`renderCard`) steps aside for the window, for reader tabs and for the
